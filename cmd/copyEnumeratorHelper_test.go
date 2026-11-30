@@ -634,6 +634,287 @@ func newFlatPrefetchTestClient(t *testing.T, transport policy.Transporter) *cont
 	return client
 }
 
+func TestListBlobsRetries503PreservePage(t *testing.T) {
+	for _, mode := range []string{"xml", "arrow", "hierarchy"} {
+		t.Run(mode, func(t *testing.T) {
+			captureCrawlLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+				defer cancel()
+				failures := map[string]int{"": 2, "resume/+=": 25, "last/=+": 1}
+				calls := make(map[string]int)
+				lastAttempt := make(map[string]time.Time)
+				client, err := container.NewClientWithNoCredential("https://example.blob.core.windows.net/c", &container.ClientOptions{
+					ClientOptions: azcore.ClientOptions{
+						Retry: policy.RetryOptions{MaxRetries: -1},
+						Transport: flatListTestTransport(func(req *http.Request) (*http.Response, error) {
+							q := req.URL.Query()
+							assert.Equal(t, "root/", q.Get("prefix"))
+							assert.Contains(t, q.Get("include"), "metadata")
+							assert.Contains(t, q.Get("include"), "tags")
+							if mode == "arrow" {
+								assert.Equal(t, "root/m", q.Get("startFrom"))
+								assert.Equal(t, "root/n", q.Get("endBefore"))
+								assert.Contains(t, strings.Join(req.Header["accept"], ","), "application/vnd.apache.arrow.stream")
+							}
+							if mode == "hierarchy" {
+								assert.Equal(t, "/", q.Get("delimiter"))
+							}
+							marker := q.Get("marker")
+							if previous, ok := lastAttempt[marker]; ok {
+								assert.GreaterOrEqual(t, time.Since(previous), time.Second)
+								assert.LessOrEqual(t, time.Since(previous), time.Minute)
+							}
+							lastAttempt[marker] = time.Now()
+							calls[marker]++
+							if calls[marker] <= failures[marker] {
+								return &http.Response{
+									StatusCode: http.StatusServiceUnavailable,
+									Header:     http.Header{"X-Ms-Error-Code": {"ServerBusy"}},
+									Body:       io.NopCloser(strings.NewReader("<Error><Code>ServerBusy</Code></Error>")),
+									Request:    req,
+								}, nil
+							}
+							var names []string
+							var next string
+							switch marker {
+							case "":
+								names, next = []string{"ma"}, "resume/+="
+							case "resume/+=":
+								next = "last/=+"
+							case "last/=+":
+								names = []string{"mb"}
+							default:
+								return nil, fmt.Errorf("unexpected marker %q", marker)
+							}
+							contentType := "application/xml"
+							var body []byte
+							if mode == "arrow" {
+								contentType = "application/vnd.apache.arrow.stream"
+								body = flatTestArrowPage(t, names, "root/", next)
+							} else {
+								var xml strings.Builder
+								xml.WriteString("<EnumerationResults><Blobs>")
+								for _, name := range names {
+									fmt.Fprintf(&xml, "<Blob><Name>root/%s</Name><Properties><Last-Modified>Sun, 13 Sep 2020 12:26:40 GMT</Last-Modified><Etag>etag</Etag><Content-Length>1</Content-Length><BlobType>BlockBlob</BlobType></Properties></Blob>", name)
+								}
+								fmt.Fprintf(&xml, "</Blobs><NextMarker>%s</NextMarker></EnumerationResults>", next)
+								body = []byte(xml.String())
+							}
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Header:     http.Header{"Content-Type": {contentType}},
+								Body:       io.NopCloser(bytes.NewReader(body)),
+								Request:    req,
+							}, nil
+						}),
+					},
+				})
+				require.NoError(t, err)
+				traverser := &blobTraverser{ctx: ctx, recursive: true, flatListingEnabled: mode == "arrow", s2sPreserveSourceTags: true}
+				var paths []string
+				process := func(obj StoredObject) error {
+					paths = append(paths, obj.relativePath)
+					return nil
+				}
+				if mode == "hierarchy" {
+					err = traverser.parallelList(client, "c", "root/", "", noPreProccessor, process, nil)
+				} else {
+					var bounds *flatListRange
+					if mode == "arrow" {
+						bounds = &flatListRange{start: "m", end: "n"}
+					}
+					err = traverser.serialListRange(client, "c", "root/", "", noPreProccessor, process, nil, bounds)
+				}
+				if !buildmode.HighPerf() {
+					require.ErrorContains(t, err, "503")
+					require.Empty(t, paths)
+					require.Equal(t, map[string]int{"": 1}, calls, "standard profile must not retry after the SDK returns 503")
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, []string{"ma", "mb"}, paths)
+				require.Equal(t, map[string]int{"": 3, "resume/+=": 26, "last/=+": 2}, calls)
+			})
+		})
+	}
+}
+
+func TestListBlobsRetryStopsOnOtherErrors(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests, http.StatusInternalServerError} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			captureCrawlLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				var calls int
+				client, err := container.NewClientWithNoCredential("https://example.blob.core.windows.net/c", &container.ClientOptions{
+					ClientOptions: azcore.ClientOptions{
+						Retry: policy.RetryOptions{MaxRetries: -1},
+						Transport: flatListTestTransport(func(req *http.Request) (*http.Response, error) {
+							calls++
+							code := status
+							if buildmode.HighPerf() && calls == 1 {
+								code = http.StatusServiceUnavailable
+							}
+							return &http.Response{
+								StatusCode: code,
+								Header:     http.Header{},
+								Body:       io.NopCloser(strings.NewReader("")),
+								Request:    req,
+							}, nil
+						}),
+					},
+				})
+				require.NoError(t, err)
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				traverser := &blobTraverser{ctx: ctx, recursive: true}
+				err = traverser.serialListRange(client, "c", "", "", noPreProccessor, func(StoredObject) error {
+					t.Error("failed pages must not emit objects")
+					return nil
+				}, nil, nil)
+				var responseErr *azcore.ResponseError
+				require.ErrorAs(t, err, &responseErr)
+				require.Equal(t, status, responseErr.StatusCode)
+				wantCalls := 1
+				if buildmode.HighPerf() {
+					wantCalls = 2
+				}
+				require.Equal(t, wantCalls, calls)
+			})
+		})
+	}
+}
+
+func TestListBlobsDirectoryProbeRetries503(t *testing.T) {
+	for _, tc := range []struct {
+		path          string
+		cancelListing bool
+	}{{"c/", false}, {"c/dir", false}, {"c/", true}, {"c/dir", true}} {
+		t.Run(fmt.Sprintf("%s/cancel=%t", tc.path, tc.cancelListing), func(t *testing.T) {
+			captureCrawlLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				var calls int
+				client, err := service.NewClientWithNoCredential("https://example.blob.core.windows.net", &service.ClientOptions{
+					ClientOptions: azcore.ClientOptions{
+						Retry: policy.RetryOptions{MaxRetries: -1},
+						Transport: flatListTestTransport(func(req *http.Request) (*http.Response, error) {
+							response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Request: req}
+							body := "<EnumerationResults><Blobs><Blob><Name>dir/file</Name></Blob></Blobs></EnumerationResults>"
+							if req.Method == http.MethodHead {
+								response.StatusCode = http.StatusNotFound
+								body = ""
+							} else {
+								assert.Equal(t, "list", req.URL.Query().Get("comp"))
+								calls++
+								if calls <= 3 {
+									response.StatusCode = http.StatusServiceUnavailable
+									body = "<Error><Code>ServerBusy</Code></Error>"
+								}
+								if calls == 3 && tc.cancelListing {
+									cancel()
+								}
+							}
+							response.Body = io.NopCloser(strings.NewReader(body))
+							return response, nil
+						}),
+					},
+				})
+				require.NoError(t, err)
+				traverser := &blobTraverser{ctx: ctx, serviceClient: client, rawURL: strings.TrimSuffix(client.URL(), "/") + "/" + tc.path}
+				isDir, err := traverser.IsDirectory(true)
+				if !buildmode.HighPerf() {
+					require.Equal(t, 1, calls, "standard profile must retain its existing probe failure behavior")
+					if tc.path == "c/" {
+						require.ErrorContains(t, err, "503")
+						require.True(t, isDir)
+					} else {
+						require.NoError(t, err)
+						require.False(t, isDir)
+					}
+					return
+				}
+				if tc.cancelListing {
+					require.ErrorIs(t, err, context.Canceled)
+					require.Equal(t, 3, calls)
+					return
+				}
+				require.NoError(t, err)
+				require.True(t, isDir)
+				require.Equal(t, 4, calls)
+			})
+		})
+	}
+}
+
+func TestListBlobsRetryCancellation(t *testing.T) {
+	if !buildmode.HighPerf() {
+		t.Skip("extended 503 retries are only enabled in the high-perf profile")
+	}
+	for _, inFlight := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inFlight=%t", inFlight), func(t *testing.T) {
+			captureCrawlLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var calls int
+				started := make(chan struct{})
+				client, err := container.NewClientWithNoCredential("https://example.blob.core.windows.net/c", &container.ClientOptions{
+					ClientOptions: azcore.ClientOptions{
+						Retry: policy.RetryOptions{MaxRetries: -1},
+						Transport: flatListTestTransport(func(req *http.Request) (*http.Response, error) {
+							calls++
+							if inFlight && calls == 2 {
+								close(started)
+								<-req.Context().Done()
+								return nil, req.Context().Err()
+							}
+							if !inFlight && calls == 1 {
+								close(started)
+							}
+							return &http.Response{
+								StatusCode: http.StatusServiceUnavailable,
+								Header:     http.Header{},
+								Body:       io.NopCloser(strings.NewReader("")),
+								Request:    req,
+							}, nil
+						}),
+					},
+				})
+				require.NoError(t, err)
+				traverser := &blobTraverser{ctx: ctx, recursive: true, flatListingEnabled: true}
+				done := make(chan error, 1)
+				go func() {
+					done <- traverser.serialListRange(client, "c", "", "", noPreProccessor, func(StoredObject) error {
+						t.Error("failed pages must not emit objects")
+						return nil
+					}, nil, nil)
+				}()
+				if inFlight {
+					select {
+					case <-started:
+					case err := <-done:
+						t.Fatalf("listing stopped instead of retrying: %v", err)
+					}
+				} else {
+					<-started
+				}
+				synctest.Wait()
+				start := time.Now()
+				cancel()
+				require.ErrorIs(t, <-done, context.Canceled)
+				require.Zero(t, time.Since(start), "cancellation must interrupt backoff and join prefetch")
+				wantCalls := 1
+				if inFlight {
+					wantCalls = 2
+				}
+				require.Equal(t, wantCalls, calls)
+			})
+		})
+	}
+}
+
 func TestFlatListPrefetchOverlapAndBound(t *testing.T) {
 	for _, legacyFlag := range []string{"", "false", "true"} {
 		for _, eligible := range []bool{false, true} {

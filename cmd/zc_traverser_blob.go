@@ -23,6 +23,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"runtime"
@@ -173,8 +174,9 @@ func (t *blobTraverser) IsDirectory(isSource bool) (isDirectory bool, err error)
 		if blobURLParts.ContainerName != "" && blobURLParts.BlobName == "" {
 			// If it's a container, let's ensure that container exists. Listing is a safe assumption to be valid, because how else would we enumerate?
 			containerClient := t.serviceClient.NewContainerClient(blobURLParts.ContainerName)
-			p := containerClient.NewListBlobsFlatPager(nil)
-			_, err = p.NextPage(t.ctx)
+			_, err = listBlobsWithRetry(t.ctx, func() (container.ListBlobsFlatResponse, error) {
+				return containerClient.NewListBlobsFlatPager(nil).NextPage(t.ctx)
+			})
 
 			if bloberror.HasCode(err, bloberror.AuthorizationPermissionMismatch) {
 				// Maybe we don't have the ability to list? Can we get container properties as a fallback?
@@ -206,9 +208,13 @@ func (t *blobTraverser) IsDirectory(isSource bool) (isDirectory bool, err error)
 	containerClient := t.serviceClient.NewContainerClient(blobURLParts.ContainerName)
 	searchPrefix := strings.TrimSuffix(blobURLParts.BlobName, common.AZCOPY_PATH_SEPARATOR_STRING) + common.AZCOPY_PATH_SEPARATOR_STRING
 	maxResults := int32(1)
-	pager := containerClient.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{Prefix: &searchPrefix, MaxResults: &maxResults})
-	resp, err := pager.NextPage(t.ctx)
+	resp, err := listBlobsWithRetry(t.ctx, func() (container.ListBlobsFlatResponse, error) {
+		return containerClient.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{Prefix: &searchPrefix, MaxResults: &maxResults}).NextPage(t.ctx)
+	})
 	if err != nil {
+		if t.ctx.Err() != nil {
+			return false, t.ctx.Err()
+		}
 		if azcopyScanningLogger != nil {
 			msg := fmt.Sprintf("Failed to check if the destination is a folder or a file (Azure Files). Assuming the destination is a file: %s", err)
 			azcopyScanningLogger.Log(common.LogError, msg)
@@ -441,24 +447,29 @@ func (t *blobTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 func (t *blobTraverser) parallelList(containerClient *container.Client, containerName string, searchPrefix string,
 	extraSearchPrefix string, preprocessor objectMorpher, processor objectProcessor, filters []ObjectFilter) error {
 	emptyPrefix := true
+	workerContext, cancelWorkers := context.WithCancel(t.ctx)
+	defer cancelWorkers()
 
 	// Define how to enumerate its contents
 	// This func must be thread safe/goroutine safe
 	enumerateOneDir := func(dir parallel.Directory, enqueueDir func(parallel.Directory), enqueueOutput func(parallel.DirectoryEntry, error)) error {
 		currentDirPath := dir.(string)
 
-		pager := containerClient.NewListBlobsHierarchyPager("/", &container.ListBlobsHierarchyOptions{
+		options := &container.ListBlobsHierarchyOptions{
 			Prefix:  &currentDirPath,
 			Include: container.ListBlobsInclude{Metadata: true, Tags: t.s2sPreserveSourceTags, Deleted: t.include.Deleted(), Snapshots: t.include.Snapshots(), Versions: t.include.Versions()},
-		})
+		}
 		var marker *string
 
 		// The traverser emits objects in raw service order (files and sub-dirs as the hierarchy
 		// listing returns them) via enqueueOutput. Any ordering the streaming merge-join needs is
 		// done in its own producer (folders-only heap), so the traverser does no per-page sorting.
 
-		for pager.More() {
-			lResp, err := pager.NextPage(t.ctx)
+		for {
+			options.Marker = marker
+			lResp, err := listBlobsWithRetry(workerContext, func() (container.ListBlobsHierarchyResponse, error) {
+				return containerClient.NewListBlobsHierarchyPager("/", options).NextPage(workerContext)
+			})
 			if err != nil {
 				return fmt.Errorf("cannot list files due to reason %s", err)
 			}
@@ -609,13 +620,14 @@ func (t *blobTraverser) parallelList(containerClient *container.Client, containe
 				azcopyScanningLogger.Log(common.LogDebug, msg)
 			}
 			marker = lResp.NextMarker
+			if marker == nil || *marker == "" {
+				break
+			}
 		}
 		return nil
 	}
 
 	// initiate parallel scanning, starting at the root path
-	workerContext, cancelWorkers := context.WithCancel(t.ctx)
-	defer cancelWorkers()
 	// Random dequeue is only used for mover-high-perf Blob/BlobFS<->Blob/BlobFS transfers: it helps
 	// avoid partition hotspotting when writing to Azure Blob Storage. The source side here is always
 	// Blob or BlobFS (this is the blob traverser); check the destination side too so we don't affect
@@ -793,6 +805,32 @@ type flatListPage struct {
 	err      error
 }
 
+// fetch must create a fresh pager at the same marker: SDK pagers cache failed fetches permanently.
+func listBlobsWithRetry[T any](ctx context.Context, fetch func() (T, error)) (T, error) {
+	var zero T
+	backoff := 2 * time.Second
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		response, err := fetch()
+		var responseErr *azcore.ResponseError
+		if !buildmode.HighPerf() || !errors.As(err, &responseErr) || responseErr.StatusCode != http.StatusServiceUnavailable {
+			return response, err
+		}
+		delay := backoff/2 + time.Duration(rand.Int64N(int64(backoff/2)))
+		WarnStdoutAndScanningLog(fmt.Sprintf("[ListBlobsRetry] status=503 retry=%d delay=%s; retrying the same page after SDK retries were exhausted", attempt, delay))
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return zero, ctx.Err()
+		case <-timer.C:
+		}
+		backoff = min(2*backoff, time.Minute)
+	}
+}
+
 func (t *blobTraverser) serialList(containerClient *container.Client, containerName string, searchPrefix string,
 	extraSearchPrefix string, preprocessor objectMorpher, processor objectProcessor, filters []ObjectFilter) error {
 	if t.flatListingEnabled {
@@ -864,13 +902,19 @@ func (t *blobTraverser) serialListRange(containerClient *container.Client, conta
 			options.EndBefore = &end
 		}
 	}
-	pager := containerClient.NewListBlobsFlatPager(options)
+	exhausted := false
 	fetchPage := func(ctx context.Context) (flatListPage, bool) {
-		if !pager.More() {
+		if exhausted {
 			return flatListPage{}, false
 		}
 		page := flatListPage{}
-		page.response, page.err = pager.NextPage(ctx)
+		page.response, page.err = listBlobsWithRetry(ctx, func() (container.ListBlobsFlatResponse, error) {
+			return containerClient.NewListBlobsFlatPager(options).NextPage(ctx)
+		})
+		if page.err == nil {
+			options.Marker = page.response.NextMarker
+			exhausted = options.Marker == nil || *options.Marker == ""
+		}
 		return page, true
 	}
 	nextPage := func() (flatListPage, bool) { return fetchPage(listCtx) }
@@ -878,7 +922,7 @@ func (t *blobTraverser) serialListRange(containerClient *container.Client, conta
 		ctx, cancel := context.WithCancel(listCtx)
 		pages := make(chan flatListPage)
 		// The unbuffered handoff permits only one page ahead, including in-flight work.
-		// Only this goroutine accesses the pager; the consumer retains ordered processing.
+		// Only this goroutine advances the marker; the consumer retains ordered processing.
 		go func() {
 			defer close(pages)
 			for ctx.Err() == nil {
