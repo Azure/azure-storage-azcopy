@@ -54,6 +54,7 @@ type EnumerateOneDirFunc func(dir Directory, enqueueDir func(Directory), enqueue
 
 // Crawl crawls an abstract directory tree, using the supplied enumeration function.  May be use for whatever
 // that function can enumerate (i.e. not necessarily a local file system, just anything tree-structured)
+// Callers must consume the returned results until the channel closes, or cancel ctx when stopping early.
 func Crawl(ctx context.Context, root Directory, worker EnumerateOneDirFunc, parallelism int) <-chan CrawlResult {
 	c := &crawler{
 		unstartedDirs: make([]Directory, 0, 1024),
@@ -103,7 +104,11 @@ func (c *crawler) workerLoop(ctx context.Context, wg *sync.WaitGroup, workerInde
 	for mayHaveMore && ctx.Err() == nil {
 		mayHaveMore, err = c.processOneDirectory(ctx, workerIndex)
 		if err != nil {
-			c.output <- CrawlResult{err: err}
+			select {
+			case c.output <- CrawlResult{err: err}:
+			case <-ctx.Done():
+				return
+			}
 			// output the error, but we don't necessarily stop the enumeration (e.g. it might be one unreadable dir)
 		}
 	}

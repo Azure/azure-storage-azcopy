@@ -34,7 +34,6 @@ import (
 	"os"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Azure/azure-storage-azcopy/v10/common"
@@ -595,8 +594,6 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 			cca.destination.Value,
 			orchestratorOptions.ToStringMap()))
 
-	var crawlWg sync.WaitGroup // WaitGroup for all directory processing tasks
-
 	// syncOneDir processes a single directory by creating source and destination traversers,
 	// enumerating files, comparing them, and scheduling transfers. It also discovers
 	// subdirectories and enqueues them for further processing.
@@ -604,8 +601,6 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 		dir parallel.Directory,
 		enqueueDir func(parallel.Directory),
 		enqueueOutput func(parallel.DirectoryEntry, error)) error {
-		defer crawlWg.Done() // Signal this task is done when it finishes
-
 		// Track that this directory entered the processing queue
 		defer totalDirectoriesProcessed.Add(1)
 
@@ -843,7 +838,6 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 
 		// Enqueue discovered subdirectories for processing
 		for _, sub_dir := range stra.sub_dirs {
-			crawlWg.Add(1) // IMPORTANT: Add to WaitGroup *before* enqueuing
 			enqueueDir(minimalStoredObject{
 				relativePath:           sub_dir.relativePath,
 				changeTime:             sub_dir.changeTime,
@@ -903,28 +897,27 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 	}
 	defer cleanupFunc()
 
-	crawlWg.Add(1) // Add the root directory to the WaitGroup
-
 	// Start parallel crawling with specified concurrency
-	parallel.Crawl(mainCtx, root, syncOneDir, int(crawlParallelism))
+	results := parallel.Crawl(mainCtx, root, syncOneDir, int(crawlParallelism))
 
-	// Cancellation-aware wait
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		crawlWg.Wait() // Wait for all goroutines in background
-	}()
-
-	select {
-	case <-done:
-		// All goroutines completed normally
-		syncOrchestratorLog(common.LogInfo, "All sync traversers exited.")
-
-	case <-mainCtx.Done():
-		// Cancellation occurred
+	// syncOneDir already reports directory errors. Drain results so error sends cannot block workers.
+crawlLoop:
+	for {
+		select {
+		case _, ok := <-results:
+			if !ok {
+				break crawlLoop
+			}
+		case <-mainCtx.Done():
+			syncOrchestratorLog(common.LogInfo, "Orchestrator cancellation detected.")
+			return nil
+		}
+	}
+	if mainCtx.Err() != nil {
 		syncOrchestratorLog(common.LogInfo, "Orchestrator cancellation detected.")
 		return nil
 	}
+	syncOrchestratorLog(common.LogInfo, "All sync traversers exited.")
 
 	// Always try to finalize the enumerator. This will set cancellation complete and dispatch final part
 	syncOrchestratorLog(common.LogInfo, "Finalizing enumerator.")
