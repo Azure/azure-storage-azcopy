@@ -12,6 +12,8 @@ param dailyQuotaGb = '0.1'
 param appInsightsDailyCapGb = 1
 // The 0.1 GB/day cap keeps ingestion under about $7/month.
 param monthlyBudget = 50
+// The month the budget was created; its start date can't change on later deployments.
+param budgetStartDate = '2026-11-01T00:00:00Z'
 // Hitting the cap means E2E telemetry is being dropped, which can fail telemetry validation.
 // Alerts go only to sharankur while the test setup stabilizes; add azcopydev@microsoft.com once it has.
 param capAlertEmails = [

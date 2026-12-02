@@ -58,7 +58,7 @@ param capAlertActionGroupIds array = []
 @minValue(0)
 param monthlyBudget int = 0
 
-@description('Start of the budget. A monthly budget rejects a start date before the current month, so this defaults to the current month and redeploys keep working.')
+@description('Start of the budget. A new budget can\'t start before the current month, and an existing budget\'s start date can\'t change, so each environment pins the month its budget was created; the default (the current month) only suits a first deployment.')
 param budgetStartDate string = '${utcNow('yyyy')}-${utcNow('MM')}-01T00:00:00Z'
 
 @description('Optional object ID of the E2E workload identity. When provided, grants only the read/query roles required by telemetry validation.')

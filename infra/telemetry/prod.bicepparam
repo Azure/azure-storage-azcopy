@@ -23,6 +23,8 @@ param appInsightsDailyCapGb = 650
 // Pay-as-you-go at $2.30/GB: ~215 GB/day is about $15k/month of ingestion plus ~$0.7k of export
 // ($0.10/GB). The budget alerts at 80% and 100% of $7,500 spent and when the month's forecast passes it.
 param monthlyBudget = 7500
+// The month the budget was created (Ev2 run 32328, 2026-11-20); its start date can't change on later deployments.
+param budgetStartDate = '2026-11-01T00:00:00Z'
 // Cap and budget alerts go only to sharankur for now; add rajpathak, shnayak, srilanka and
 // azcopydev@microsoft.com once the new caps and budget have settled.
 param capAlertEmails = [
