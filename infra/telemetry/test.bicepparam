@@ -35,6 +35,39 @@ param kustoDatabaseAdmins = [
     principalType: 'User'
     tenantId: '72f988bf-86f1-41af-91ab-2d7cd011db47'
   }
+  {
+    // AP-XDataMove (AME)
+    principalId: '27481453-793e-4fe5-9923-f077ba9f06ed'
+    principalType: 'Group'
+    tenantId: '33e01921-4d64-4f8c-a055-5bdaffd5e33d'
+  }
+]
+// Same XDataMove team access as prod (see prod.bicepparam).
+param kustoDatabaseViewers = [
+  {
+    // TM-XDataMove (AME)
+    principalId: '8f281328-3fe9-4982-922d-30f9cbc2606c'
+    principalType: 'Group'
+    tenantId: '33e01921-4d64-4f8c-a055-5bdaffd5e33d'
+  }
+  {
+    // TM-XDataMove (Corp)
+    principalId: '5a9467e3-a9b8-44af-9efb-4fbc78e48d41'
+    principalType: 'Group'
+    tenantId: '72f988bf-86f1-41af-91ab-2d7cd011db47'
+  }
+  {
+    // AP-XDataMove (Corp)
+    principalId: '1581b753-86c6-42f6-9eaf-fc27567cde31'
+    principalType: 'Group'
+    tenantId: '72f988bf-86f1-41af-91ab-2d7cd011db47'
+  }
+  {
+    // CRG-tmxdatamovet-ac5x-Reader-prx3 (Corp): CoreIdentity entitlement TM-XDataMove-Telemetry, the Grafana viewers
+    principalId: '6f1f46c4-d261-483e-8168-68d0e6f58bb1'
+    principalType: 'Group'
+    tenantId: '72f988bf-86f1-41af-91ab-2d7cd011db47'
+  }
 ]
 // Test traffic is tiny; batch briefly so E2E events reach Kusto within a minute or two.
 param kustoIngestionBatchingTime = '00:00:30'

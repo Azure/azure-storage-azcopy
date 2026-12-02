@@ -88,6 +88,9 @@ param kustoIngestionBatchingTime string = '00:05:00'
 @description('Kusto database admins: objects with principalId, principalType (User, Group or App; App uses the application ID) and tenantId.')
 param kustoDatabaseAdmins array = []
 
+@description('Kusto database viewers (query access), shaped like kustoDatabaseAdmins.')
+param kustoDatabaseViewers array = []
+
 @description('Partitions of the export Event Hub. Fixed at creation on the Standard tier.')
 @minValue(1)
 @maxValue(32)
@@ -333,6 +336,7 @@ module kustoExport 'kusto-export.bicep' = if (!empty(kustoClusterResourceId)) {
     kustoStagingRetentionDays: kustoStagingRetentionDays
     kustoIngestionBatchingTime: kustoIngestionBatchingTime
     kustoDatabaseAdmins: kustoDatabaseAdmins
+    kustoDatabaseViewers: kustoDatabaseViewers
     eventHubPartitionCount: exportEventHubPartitionCount
     eventHubMaxThroughputUnits: exportEventHubMaxThroughputUnits
     eventHubRetentionHours: exportEventHubRetentionHours

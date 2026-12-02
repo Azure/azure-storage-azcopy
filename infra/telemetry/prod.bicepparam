@@ -38,14 +38,49 @@ param disableIngestion = false
 // Confirmed in the AME portal (2026-11-18): the cluster's system-assigned identity, which reads the
 // Event Hub, is enabled (principal 95233fe0-b157-4f3f-a65c-246d75078ab3).
 param kustoClusterResourceId = '/subscriptions/ccd84cb7-896e-441a-8981-8b48ac987b1c/resourceGroups/rg-sm-ur-prd-common/providers/Microsoft.Kusto/clusters/sm-prd-westeurope'
-// TODO: replace with a security group of the release approvers: the database holds raw per-job events,
-// and Kusto schema scripts need the deploying approver to be an admin. The approver whose rollout
-// creates the database becomes an admin automatically, and can then run backfill.ps1.
+// AP-XDataMove (AME) administers the database; the deploying approver must be an admin for Kusto schema
+// scripts, and the approver whose rollout creates the database becomes one automatically.
 param kustoDatabaseAdmins = [
   {
     // sharankur@microsoft.com
     principalId: '234aee49-ff5b-4d36-9228-3c261158d363'
     principalType: 'User'
+    tenantId: '72f988bf-86f1-41af-91ab-2d7cd011db47'
+  }
+  {
+    // AP-XDataMove (AME)
+    principalId: '27481453-793e-4fe5-9923-f077ba9f06ed'
+    principalType: 'Group'
+    tenantId: '33e01921-4d64-4f8c-a055-5bdaffd5e33d'
+  }
+]
+// Query access for the XDataMove team: the AME group for @ame.gbl sign-ins, the Corp groups for
+// @microsoft.com ones. Kusto roles are per database, so cluster access alone doesn't cover this one.
+// The storagemoverprod Grafana queries this database as the signed-in viewer (current-user auth), so
+// its viewers (the TM-XDataMove-Telemetry entitlement group) need query access here too.
+param kustoDatabaseViewers = [
+  {
+    // TM-XDataMove (AME)
+    principalId: '8f281328-3fe9-4982-922d-30f9cbc2606c'
+    principalType: 'Group'
+    tenantId: '33e01921-4d64-4f8c-a055-5bdaffd5e33d'
+  }
+  {
+    // TM-XDataMove (Corp)
+    principalId: '5a9467e3-a9b8-44af-9efb-4fbc78e48d41'
+    principalType: 'Group'
+    tenantId: '72f988bf-86f1-41af-91ab-2d7cd011db47'
+  }
+  {
+    // AP-XDataMove (Corp)
+    principalId: '1581b753-86c6-42f6-9eaf-fc27567cde31'
+    principalType: 'Group'
+    tenantId: '72f988bf-86f1-41af-91ab-2d7cd011db47'
+  }
+  {
+    // CRG-tmxdatamovet-ac5x-Reader-prx3 (Corp): CoreIdentity entitlement TM-XDataMove-Telemetry, the Grafana viewers
+    principalId: '6f1f46c4-d261-483e-8168-68d0e6f58bb1'
+    principalType: 'Group'
     tenantId: '72f988bf-86f1-41af-91ab-2d7cd011db47'
   }
 ]
