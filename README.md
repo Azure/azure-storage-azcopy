@@ -26,7 +26,29 @@ AzCopy V10 presents easy-to-use commands that are optimized for high performance
 
 :white_check_mark: Recover from failures by restarting previous jobs.
 
+## Storage Mover manifest library port (not enabled)
+
+`cmd.NewManifestResolver` resolves explicit exact paths and literal subtrees
+beneath one configured source scope. It retains the stage2 credential contract
+(`common.CredentialInfo`), existing source clients, snapshot-aware URLs and local
+mount handling. Exact lookup failures never fall back to prefix enumeration.
+
+The host owns CSV acquisition, parsing, the bounded entry pool and one result
+consumer. `NewManifestTraverser` adapts that consumer to regular copy;
+`SyncEnumeratorOptions.Manifest` connects selected source/destination pairs to
+the existing stage2 comparison and plan scheduler. Required entry failures
+prevent successful finalization; Mirror and user filter composition are rejected.
+Local comparison retains stage2 metadata/symlink behavior. This port does not
+add C2C named credentials, Azure Files source comparison optimizations, flat
+listing, IOPS pacing or asynchronous plan dispatch.
+
+The agent still needs its normal Create/Resume/Abort wiring, persistent failure
+accounting, approved manifest acquisition contract and lab-only SAS integration.
+Adding this API or updating the dependency alone does not enable manifest jobs.
+Native non-manifest routes remain unchanged.
+
 ## Download AzCopy
+
 The latest binary for AzCopy along with installation instructions may be found
 [here](https://docs.microsoft.com/en-us/azure/storage/common/storage-use-azcopy-v10).
 

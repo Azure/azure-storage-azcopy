@@ -37,6 +37,8 @@ import (
 )
 
 type SyncEnumeratorOptions struct {
+	// Manifest is an explicit opt-in; it does not change native CLI list handling.
+	Manifest *ManifestSyncOptions
 	// ErrorChannel is a channel for sending errors encountered during enumeration.
 	ErrorChannel chan TraverserErrorItemInfo
 
@@ -68,6 +70,22 @@ func NewSyncEnumeratorOptions(errorChannelSize int, options *SyncOrchestratorOpt
 // -------------------------------------- Implemented Enumerators -------------------------------------- \\
 
 func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOptions *SyncEnumeratorOptions) (enumerator *syncEnumerator, err error) {
+	if enumeratorOptions != nil && enumeratorOptions.Manifest != nil {
+		if enumeratorOptions.Manifest.Enumerate == nil {
+			return nil, errors.New("manifest enumeration callback is required")
+		}
+		if cca.deleteDestination != common.EDeleteDestination.False() || cca.mirrorMode {
+			return nil, ErrManifestMirror
+		}
+		if enumeratorOptions.SyncOrchOptions == nil {
+			return nil, errors.New("manifest sync requires explicit sync orchestrator options")
+		}
+		if len(cca.includePatterns) != 0 || len(cca.excludePatterns) != 0 ||
+			len(cca.excludePaths) != 0 || len(cca.includeRegex) != 0 || len(cca.excludeRegex) != 0 ||
+			len(cca.includeFileAttributes) != 0 || len(cca.excludeFileAttributes) != 0 {
+			return nil, errors.New("manifest selection cannot be combined with other filters")
+		}
+	}
 
 	if enumeratorOptions == nil {
 		enumeratorOptions = NewSyncDefaultEnumeratorOptions()
@@ -403,6 +421,10 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 	// Check protocol compatibility for File Shares
 	if err := validateProtocolCompatibility(ctx, cca.fromTo, cca.source, cca.destination, copyJobTemplate.SrcServiceClient, copyJobTemplate.DstServiceClient); err != nil {
 		return nil, err
+	}
+
+	if enumeratorOptions.Manifest != nil {
+		return cca.newManifestSyncEnumerator(ctx, enumeratorOptions, sourceTraverserOptions, destinationTraverserOptions, fpo, copyJobTemplate)
 	}
 
 	transferScheduler := newSyncTransferProcessor(cca, NumOfFilesPerDispatchJobPart, fpo, copyJobTemplate)

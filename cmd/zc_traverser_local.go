@@ -44,6 +44,7 @@ import (
 )
 
 type localTraverser struct {
+	manifest        *manifestTraversalState
 	fullPath        string
 	recursive       bool
 	stripTopDir     bool
@@ -277,6 +278,7 @@ func writeToErrorChannel(errorChannel chan<- TraverserErrorItemInfo, err ErrorFi
 }
 
 type WalkWithSymlinksOptions struct {
+	manifest                           *manifestTraversalState
 	SymlinkHandling                    common.SymlinkHandlingType
 	HardlinkHandling                   common.HardlinkHandlingType
 	ErrorChannel                       chan<- TraverserErrorItemInfo
@@ -295,6 +297,22 @@ type WalkWithSymlinksOptions struct {
 	CheckAncestorsForLoops bool
 
 	Recursive bool
+}
+
+func (o WalkWithSymlinksOptions) reportError(err ErrorFileInfo) {
+	if o.manifest != nil {
+		o.manifest.record(err.ErrorMessage())
+		return
+	}
+	writeToErrorChannel(o.ErrorChannel, err)
+}
+
+func (t *localTraverser) reportError(err ErrorFileInfo) {
+	if t.manifest != nil {
+		t.manifest.record(err.ErrorMessage())
+		return
+	}
+	writeToErrorChannel(t.errorChannel, err)
 }
 
 // WalkWithSymlinks is a symlinks-aware, parallelized, version of filePath.Walk.
@@ -335,10 +353,19 @@ func WalkWithSymlinks(
 		walkQueue = walkQueue[1:]
 		// walk contents of this queueItem in parallel
 		// (for simplicity of coding, we don't parallelize across multiple queueItems)
-		parallel.Walk(appCtx, queueItem.fullPath, EnumerationParallelism, EnumerationParallelStatFiles, func(filePath string, fileInfo os.FileInfo, fileError error) error {
+		parallelism := EnumerationParallelism
+		if options.manifest != nil {
+			parallelism = 1
+		}
+		parallel.Walk(appCtx, queueItem.fullPath, parallelism, EnumerationParallelStatFiles, func(filePath string, fileInfo os.FileInfo, fileError error) error {
+			if options.manifest != nil {
+				if err := appCtx.Err(); err != nil {
+					return err
+				}
+			}
 			if fileError != nil {
 				WarnStdoutAndScanningLog(fmt.Sprintf("Accessing '%s' failed with error: %s", filePath, fileError.Error()))
-				writeToErrorChannel(options.ErrorChannel, ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: fileError})
+				options.reportError(ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: fileError})
 				if options.IncrementEnumerationFailureCounter != nil {
 					options.IncrementEnumerationFailureCounter(common.EEntityType.File())
 				}
@@ -360,7 +387,7 @@ func WalkWithSymlinks(
 			if fileInfo == nil {
 				err := fmt.Errorf("fileInfo is nil for file %s", filePath)
 				WarnStdoutAndScanningLog(err.Error())
-				writeToErrorChannel(options.ErrorChannel, ErrorFileInfo{FilePath: filePath, FileInfo: nil, ErrorMsg: err})
+				options.reportError(ErrorFileInfo{FilePath: filePath, FileInfo: nil, ErrorMsg: err})
 				if options.IncrementEnumerationFailureCounter != nil {
 					// Assuming it's a file, since we don't know what else it could be
 					options.IncrementEnumerationFailureCounter(common.EEntityType.File())
@@ -374,7 +401,7 @@ func WalkWithSymlinks(
 
 					if err != nil {
 						WarnStdoutAndScanningLog(fmt.Sprintf("Failed to get absolute path of %s: %s", filePath, err))
-						writeToErrorChannel(options.ErrorChannel, ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
+						options.reportError(ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
 						if options.IncrementEnumerationCounter != nil {
 							options.IncrementEnumerationCounter(common.EEntityType.Symlink())
 						}
@@ -386,7 +413,7 @@ func WalkWithSymlinks(
 					skipped, err := getProcessingError(err)
 
 					if err != nil {
-						writeToErrorChannel(options.ErrorChannel, ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
+						options.reportError(ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
 						if options.IncrementEnumerationCounter != nil {
 							options.IncrementEnumerationCounter(common.EEntityType.Symlink())
 						}
@@ -407,7 +434,7 @@ func WalkWithSymlinks(
 						}
 
 						// Using errorChannel to log skipped files
-						writeToErrorChannel(options.ErrorChannel,
+						options.reportError(
 							ErrorFileInfo{
 								FilePath: filePath,
 								FileInfo: fileInfo,
@@ -432,7 +459,7 @@ func WalkWithSymlinks(
 				if err != nil {
 					err = fmt.Errorf("failed to resolve symlink %s: %w", filePath, err)
 					WarnStdoutAndScanningLog(err.Error())
-					writeToErrorChannel(options.ErrorChannel, ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
+					options.reportError(ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
 					if options.IncrementEnumerationFailureCounter != nil {
 						options.IncrementEnumerationFailureCounter(common.EEntityType.Symlink())
 					}
@@ -443,7 +470,7 @@ func WalkWithSymlinks(
 				if err != nil {
 					err = fmt.Errorf("failed to get absolute path of symlink result %s: %w", filePath, err)
 					WarnStdoutAndScanningLog(err.Error())
-					writeToErrorChannel(options.ErrorChannel, ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
+					options.reportError(ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
 					if options.IncrementEnumerationFailureCounter != nil {
 						options.IncrementEnumerationFailureCounter(common.EEntityType.Symlink())
 					}
@@ -454,7 +481,7 @@ func WalkWithSymlinks(
 				if err != nil {
 					err = fmt.Errorf("failed to get absolute path of %s: %w", filePath, err)
 					WarnStdoutAndScanningLog(err.Error())
-					writeToErrorChannel(options.ErrorChannel, ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
+					options.reportError(ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
 					if options.IncrementEnumerationFailureCounter != nil {
 						options.IncrementEnumerationFailureCounter(common.EEntityType.Symlink())
 					}
@@ -465,7 +492,7 @@ func WalkWithSymlinks(
 				if err != nil {
 					err = fmt.Errorf("failed to get properties of symlink target at %s: %w", result, err)
 					WarnStdoutAndScanningLog(err.Error())
-					writeToErrorChannel(options.ErrorChannel, ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
+					options.reportError(ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
 					if options.IncrementEnumerationFailureCounter != nil {
 						options.IncrementEnumerationFailureCounter(common.EEntityType.Symlink())
 					}
@@ -481,7 +508,7 @@ func WalkWithSymlinks(
 							skipped, err := getProcessingError(err)
 
 							if err != nil {
-								writeToErrorChannel(options.ErrorChannel, ErrorFileInfo{FilePath: filePath, FileInfo: rStat, ErrorMsg: err})
+								options.reportError(ErrorFileInfo{FilePath: filePath, FileInfo: rStat, ErrorMsg: err})
 								if options.IncrementEnumerationFailureCounter != nil {
 									options.IncrementEnumerationFailureCounter(common.EEntityType.Folder())
 								}
@@ -507,7 +534,7 @@ func WalkWithSymlinks(
 						finalSlPath, err := filepath.Abs(common.GenerateFullPath(fullPath, computedRelativePath))
 						if err != nil {
 							err = fmt.Errorf("Failed to get absolute path of %s: %s", common.GenerateFullPath(fullPath, computedRelativePath), err.Error())
-							writeToErrorChannel(options.ErrorChannel, ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
+							options.reportError(ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
 							if options.IncrementEnumerationFailureCounter != nil {
 								options.IncrementEnumerationFailureCounter(common.EEntityType.Symlink())
 							}
@@ -522,7 +549,7 @@ func WalkWithSymlinks(
 						if ok, err := checkSymlinkCausesDirectoryLoop(finalSlPath); err != nil {
 							err = fmt.Errorf("checkSymlinkCausesDirectoryLoop failed with error: %v", err)
 							WarnStdoutAndScanningLog(err.Error())
-							writeToErrorChannel(options.ErrorChannel, ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
+							options.reportError(ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
 							if options.IncrementEnumerationFailureCounter != nil {
 								options.IncrementEnumerationFailureCounter(common.EEntityType.Symlink())
 							}
@@ -530,7 +557,7 @@ func WalkWithSymlinks(
 						} else if ok {
 							err = fmt.Errorf("[Directory Loop Detected] %s -> %s, skipping", finalSlPath, result)
 							WarnStdoutAndScanningLog(err.Error())
-							writeToErrorChannel(options.ErrorChannel, ErrorFileInfo{FilePath: filePath, FileInfo: rStat, ErrorMsg: err})
+							options.reportError(ErrorFileInfo{FilePath: filePath, FileInfo: rStat, ErrorMsg: err})
 							if options.IncrementEnumerationFailureCounter != nil {
 								options.IncrementEnumerationFailureCounter(common.EEntityType.Folder())
 							}
@@ -541,7 +568,7 @@ func WalkWithSymlinks(
 							skipped, err := getProcessingError(err)
 
 							if err != nil {
-								writeToErrorChannel(options.ErrorChannel, ErrorFileInfo{FilePath: filePath, FileInfo: rStat, ErrorMsg: err})
+								options.reportError(ErrorFileInfo{FilePath: filePath, FileInfo: rStat, ErrorMsg: err})
 								if options.IncrementEnumerationFailureCounter != nil {
 									options.IncrementEnumerationFailureCounter(common.EEntityType.Folder())
 								}
@@ -566,7 +593,7 @@ func WalkWithSymlinks(
 					err := walkFunc(common.GenerateFullPath(fullPath, computedRelativePath), targetFi, fileError)
 					_, err = getProcessingError(err)
 					if err != nil {
-						writeToErrorChannel(options.ErrorChannel, ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
+						options.reportError(ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
 						if options.IncrementEnumerationFailureCounter != nil {
 							// symlink is already resolved to a file
 							options.IncrementEnumerationFailureCounter(common.EEntityType.File())
@@ -586,7 +613,7 @@ func WalkWithSymlinks(
 						}
 
 						// Using errorChannel to log skipped files
-						writeToErrorChannel(options.ErrorChannel,
+						options.reportError(
 							ErrorFileInfo{
 								FilePath: filePath,
 								FileInfo: fileInfo,
@@ -603,7 +630,7 @@ func WalkWithSymlinks(
 				if err != nil {
 					err = fmt.Errorf("failed to get absolute path of %s: %w", filePath, err)
 					WarnStdoutAndScanningLog(err.Error())
-					writeToErrorChannel(options.ErrorChannel, ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
+					options.reportError(ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
 					if options.IncrementEnumerationFailureCounter != nil {
 						if fileInfo.IsDir() {
 							options.IncrementEnumerationFailureCounter(common.EEntityType.Folder())
@@ -619,7 +646,7 @@ func WalkWithSymlinks(
 					// Since this doesn't directly manipulate the error, and only checks for a specific error, it's OK to use in a generic function.
 					skipped, err := getProcessingError(err)
 					if err != nil {
-						writeToErrorChannel(options.ErrorChannel, ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
+						options.reportError(ErrorFileInfo{FilePath: filePath, FileInfo: fileInfo, ErrorMsg: err})
 						if options.IncrementEnumerationFailureCounter != nil {
 							if fileInfo.IsDir() {
 								options.IncrementEnumerationFailureCounter(common.EEntityType.Folder())
@@ -761,6 +788,9 @@ func (t *localTraverser) GetHashData(relPath string) (*common.SyncHashData, erro
 // It returns a finalizer and a wrapped processor-- Use the wrapped processor in place of the original processor (even if synchashtype is none)
 // and wrap the error getting returned in the finalizer function to kill the background threads.
 func (t *localTraverser) prepareHashingThreads(preprocessor objectMorpher, processor objectProcessor, filters []ObjectFilter) (finalizer func(existingErr error) error, hashingProcessor func(obj StoredObject) error) {
+	if t.manifest != nil && t.targetHashType != common.ESyncHashType.None() {
+		return func(err error) error { return err }, t.manifestHashingProcessor(processor)
+	}
 	if t.targetHashType == common.ESyncHashType.None() { // if no hashing is needed, do nothing.
 		return func(existingErr error) error {
 			return existingErr // nothing to overwrite with, no-op
@@ -956,15 +986,21 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 	singleFileInfo, isSingleFile, err := t.getInfoIfSingleFile()
 	// it fails here if file does not exist
 	if err != nil {
-		azcopyScanningLogger.Log(common.LogError, fmt.Sprintf("Failed to scan path %s: %s", t.fullPath, err.Error()))
+		if azcopyScanningLogger != nil {
+			azcopyScanningLogger.Log(common.LogError, fmt.Sprintf("Failed to scan path %s: %s", t.fullPath, err.Error()))
+		}
 
-		writeToErrorChannel(t.errorChannel, ErrorFileInfo{
+		t.reportError(ErrorFileInfo{
 			FilePath: t.fullPath,
 			FileInfo: nil,
 			ErrorMsg: err,
 		})
 
 		return fmt.Errorf("failed to scan path %s due to %w", t.fullPath, err)
+	}
+
+	if t.manifest != nil && (isSingleFile != (t.manifest.kind == ManifestExact)) {
+		return ErrManifestEntryType
 	}
 
 	finalizer, hashingProcessor := t.prepareHashingThreads(preprocessor, processor, filters)
@@ -1021,6 +1057,7 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 	} else {
 		processFile := func(filePath string, fileInfo os.FileInfo, fileError error) error {
 			if fileError != nil {
+				t.manifest.record(fileError)
 				WarnStdoutAndScanningLog(fmt.Sprintf("Accessing %s failed with error: %s", filePath, fileError.Error()))
 				return nil
 			}
@@ -1031,6 +1068,7 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 			} else if fileInfo.IsDir() {
 				newFileInfo, err := WrapFolder(filePath, fileInfo)
 				if err != nil {
+					t.manifest.record(err)
 					WarnStdoutAndScanningLog(fmt.Sprintf("Failed to get last change of target at %s: %s", filePath, err.Error()))
 				} else {
 					// fileInfo becomes nil in case we fail to wrap folder.
@@ -1084,6 +1122,7 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 				t.fullPath,
 				processFile,
 				WalkWithSymlinksOptions{
+					manifest:                           t.manifest,
 					SymlinkHandling:                    t.symlinkHandling,
 					ErrorChannel:                       t.errorChannel,
 					HardlinkHandling:                   t.hardlinkHandling,
@@ -1100,7 +1139,7 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 			// is with /* (aka stripTopDir).
 			entries, err := os.ReadDir(t.fullPath)
 			if err != nil {
-				writeToErrorChannel(t.errorChannel, ErrorFileInfo{
+				t.reportError(ErrorFileInfo{
 					FilePath: t.fullPath,
 					FileInfo: nil,
 					ErrorMsg: fmt.Errorf("failed to read directory %s: %w", t.fullPath, err),
@@ -1116,7 +1155,7 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 				fileInfo, err := entry.Info()
 				path := common.GenerateFullPath(t.fullPath, relativePath)
 				if err != nil {
-					writeToErrorChannel(t.errorChannel, ErrorFileInfo{
+					t.reportError(ErrorFileInfo{
 						FilePath: path,
 						FileInfo: nil,
 						ErrorMsg: fmt.Errorf("failed to get file info for %s: %w", path, err),
@@ -1140,7 +1179,7 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 						if common.IsNFSCopy() && t.incrementEnumerationCounter != nil {
 							t.incrementEnumerationCounter(common.EEntityType.Symlink())
 							// Using errorChannel to log skipped files
-							writeToErrorChannel(t.errorChannel,
+							t.reportError(
 								ErrorFileInfo{
 									FilePath: path,
 									FileInfo: fileInfo,
@@ -1159,7 +1198,7 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 						result, err := UnfurlSymlinks(path)
 
 						if err != nil {
-							writeToErrorChannel(t.errorChannel, ErrorFileInfo{
+							t.reportError(ErrorFileInfo{
 								FilePath: path,
 								FileInfo: fileInfo,
 								ErrorMsg: fmt.Errorf("failed to resolve symlink %s: %w", path, err),
@@ -1174,7 +1213,7 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 						result, err = filepath.Abs(result)
 
 						if err != nil {
-							writeToErrorChannel(t.errorChannel, ErrorFileInfo{
+							t.reportError(ErrorFileInfo{
 								FilePath: path,
 								FileInfo: fileInfo,
 								ErrorMsg: fmt.Errorf("failed to get absolute path of symlink result %s: %w", path, err),
@@ -1189,7 +1228,7 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 						fileInfo, err = common.OSStat(result)
 
 						if err != nil {
-							writeToErrorChannel(t.errorChannel, ErrorFileInfo{
+							t.reportError(ErrorFileInfo{
 								FilePath: path,
 								FileInfo: nil, // Will be treated as a file
 								ErrorMsg: fmt.Errorf("failed to get file info for symlink result %s: %w", path, err),
@@ -1206,7 +1245,7 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 							ok, _ := checkSymlinkCausesDirectoryLoop(path)
 							if ok {
 								err := errors.New("symlink caused cyclic loop")
-								writeToErrorChannel(t.errorChannel, ErrorFileInfo{
+								t.reportError(ErrorFileInfo{
 									FilePath: path,
 									FileInfo: fileInfo,
 									ErrorMsg: err})
@@ -1232,7 +1271,7 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 						}
 
 						// Using errorChannel to log skipped files
-						writeToErrorChannel(t.errorChannel,
+						t.reportError(
 							ErrorFileInfo{
 								FilePath: path,
 								FileInfo: fileInfo,
@@ -1274,7 +1313,7 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 						// What do we here?
 						// During enumeration, we can check for Zero time and skip any optimization.
 						// The upload layer will fetch the properties again.
-						writeToErrorChannel(t.errorChannel,
+						t.reportError(
 							ErrorFileInfo{
 								FilePath: path,
 								FileInfo: fileInfo,

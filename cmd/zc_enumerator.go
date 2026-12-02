@@ -782,6 +782,7 @@ type preFilterProvider interface {
 // they define the work flow in the most generic terms
 
 type syncEnumerator struct {
+	manifestEnumerate func() error
 	// these allow us to go through the source and destination
 	// there is flexibility in which side we scan first, it could be either the source or the destination
 	primaryTraverser   ResourceTraverser
@@ -830,6 +831,12 @@ func newSyncEnumerator(primaryTraverser, secondaryTraverser ResourceTraverser, i
 }
 
 func (e *syncEnumerator) Enumerate() (err error) {
+	if e.manifestEnumerate != nil {
+		if err := e.manifestEnumerate(); err != nil {
+			return err
+		}
+		return e.finalize()
+	}
 	handleAcceptableErrors := func() {
 		switch {
 		case err == nil: // don't do any error checking

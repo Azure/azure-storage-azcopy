@@ -544,6 +544,9 @@ func validate(cca *cookedSyncCmdArgs, orchestratorOptions *SyncOrchestratorOptio
 // syncOrchestratorHandler is the main entry point for the sync orchestrator.
 // It initializes profiling, sets up resource limits, and delegates to runSyncOrchestrator.
 func syncOrchestratorHandler(cca *cookedSyncCmdArgs, enumerator *syncEnumerator, ctx context.Context) error {
+	if enumerator.manifestEnumerate != nil {
+		return enumerator.Enumerate()
+	}
 	if startGoProfiling {
 		// Start the profiling server for performance monitoring
 		go func() {
