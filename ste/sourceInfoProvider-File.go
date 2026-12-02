@@ -218,7 +218,7 @@ func newFileSourceInfoProvider(jptm IJobPartTransferMgr) (ISourceInfoProvider, e
 
 	sourceShare := s.NewShareClient(jptm.Info().SrcContainer)
 
-	// Share snapshots are carried in the source URL, not the per-blob snapshot field.
+	// Share snapshots are carried in the source URL
 	sourceParts, err := file.ParseURL(jptm.Info().Source)
 	if err != nil {
 		return nil, err

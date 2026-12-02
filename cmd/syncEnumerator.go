@@ -340,7 +340,10 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 	// detection entirely for that path.
 
 	sourceChangeValidation := true
-	if cca.fromTo.IsS2S() && cca.fromTo.From().IsFile() {
+	if buildmode.IsMover && cca.fromTo.IsS2S() && cca.fromTo.From().IsFile() {
+		// Storage Mover for Azure Files -> Azure Files does snapshot-based transfers
+		// and files in snapshots are immutable. So we turn off source change validation for these cases.
+
 		source, err := cca.source.String()
 		if err != nil {
 			return nil, err
@@ -349,7 +352,7 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 		if err != nil {
 			return nil, err
 		}
-		// Share snapshots are immutable; live sources still require change detection.
+
 		sourceChangeValidation = sourceURL.ShareSnapshot == ""
 	}
 
