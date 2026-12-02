@@ -11,6 +11,7 @@ import (
 	"github.com/Azure/azure-storage-azcopy/v10/common"
 	"github.com/Azure/azure-storage-azcopy/v10/common/cred"
 	"github.com/Azure/azure-storage-azcopy/v10/common/enum"
+	"github.com/Azure/azure-storage-azcopy/v10/common/featureflags"
 )
 
 // ============================================================================
@@ -354,6 +355,9 @@ type RawMoverSyncCmdArgs struct {
 	BlockBlobTier           string
 	UseStreamingMergeJoin   bool
 	UseFlatListing          bool
+	// FeatureFlags carries per-job release-flag overrides resolved by Storage Mover.
+	// Passing overrides via this map avoids adding/removing struct fields on every short-lived feature.
+	FeatureFlags featureflags.Overrides
 }
 
 type SyncCmdArgsInput struct {
@@ -411,6 +415,7 @@ func CookRawSyncCmdArgs(args RawMoverSyncCmdArgs) (cookedSyncCmdArgs, error) {
 		blockBlobTier:           args.BlockBlobTier,
 		useStreamingMergeJoin:   args.UseStreamingMergeJoin,
 		useFlatListing:          args.UseFlatListing,
+		featureFlags:            args.FeatureFlags,
 	}
 	return raw.cook()
 }

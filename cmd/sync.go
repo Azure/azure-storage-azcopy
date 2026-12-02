@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/Azure/azure-storage-azcopy/v10/common/buildmode"
+	"github.com/Azure/azure-storage-azcopy/v10/common/featureflags"
 	"github.com/Azure/azure-storage-azcopy/v10/common/ternary"
 	"github.com/Azure/azure-storage-azcopy/v10/jobsAdmin"
 
@@ -120,6 +121,7 @@ type rawSyncCmdArgs struct {
 	// combines both into this single flag; azcopy does not read any enablement env var itself).
 	useStreamingMergeJoin bool
 	useFlatListing        bool
+	featureFlags          featureflags.Overrides
 }
 
 // it is assume that the given url has the SAS stripped, and safe to print
@@ -154,6 +156,7 @@ func (raw rawSyncCmdArgs) toOptions() (cooked cookedSyncCmdArgs, err error) {
 		includeRoot:                      raw.includeRoot,
 		useStreamingMergeJoin:            raw.useStreamingMergeJoin,
 		useFlatListing:                   raw.useFlatListing,
+		featureFlags:                     featureflags.Resolve(raw.featureFlags),
 
 		SrcCredName: raw.SrcCredName,
 		DstCredName: raw.DstCredName,
@@ -573,6 +576,7 @@ type cookedSyncCmdArgs struct {
 	// set by the mover from featureConfig; see useStreamingMergeJoin()).
 	useStreamingMergeJoin bool
 	useFlatListing        bool
+	featureFlags          *featureflags.Resolver
 
 	// cancellation for sync orchestrator
 	orchestratorCancel context.CancelFunc
