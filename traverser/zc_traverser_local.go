@@ -558,6 +558,24 @@ func WalkWithSymlinks(
 						}
 					}
 				} else {
+					if options.FromTo.IsNFS() && !IsRegularFile(rStat) {
+						// We don't want to process other non-regular files here.
+						if options.IncrementEnumerationCounter != nil {
+							options.IncrementEnumerationCounter(common.EEntityType.Other(), options.SymlinkHandling, options.HardlinkHandling)
+						}
+
+						// Using errorChannel to log skipped files
+						sendToErrorChannelOrLog(appCtx, options.ErrorChannel,
+							ErrorFileInfo{
+								FilePath: filePath,
+								FileInfo: fileInfo,
+								ErrorMsg: GetUnsupportedFileErrorMessage(common.EEntityType.Other(), nil),
+							})
+						WarnStdoutAndScanningLog(fmt.Sprintf("Skipping symlink to special file - '%s' for NFS", filePath))
+						logSpecialFileWarning(fileInfo.Name())
+						return nil
+					}
+
 					// It's a symlink to a file and we handle cyclic symlinks.
 					// (this does create the inconsistency that if there are two symlinks to the same file we will process it twice,
 					// but if there are two symlinks to the same directory we will process it only once. Because only directories are
