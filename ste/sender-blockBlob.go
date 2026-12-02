@@ -270,7 +270,8 @@ func (s *blockBlobSenderBase) Epilogue() {
 			destBlobTier = nil
 		}
 
-		_, err := s.destBlockBlobClient.CommitBlockList(jptm.Context(), blockIDs,
+		ctx := withBlobCopyRateLimitAttempt(jptm, "CommitBlockList", common.RateLimitClientSideCopy, 0)
+		_, err := s.destBlockBlobClient.CommitBlockList(ctx, blockIDs,
 			&blockblob.CommitBlockListOptions{
 				HTTPHeaders:  &s.headersToApply,
 				Metadata:     s.metadataToApply,

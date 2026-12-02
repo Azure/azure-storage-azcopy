@@ -103,8 +103,9 @@ func (u *blockBlobUploader) generatePutBlock(id common.ChunkID, blockIndex int32
 
 		// step 3: put block to remote
 		u.jptm.LogChunkStatus(id, common.EWaitReason.Body())
-		body := newPacedRequestBody(u.jptm.Context(), reader, u.pacer)
-		_, err := u.destBlockBlobClient.StageBlock(u.jptm.Context(), encodedBlockID, body,
+		ctx := withBlobCopyRateLimitAttempt(u.jptm, "StageBlock", common.RateLimitClientSideCopy, id.Length())
+		body := newPacedRequestBody(ctx, reader, u.pacer)
+		_, err := u.destBlockBlobClient.StageBlock(ctx, encodedBlockID, body,
 			&blockblob.StageBlockOptions{
 				CPKInfo:      u.jptm.CpkInfo(),
 				CPKScopeInfo: u.jptm.CpkScopeInfo(),
@@ -144,7 +145,8 @@ func (u *blockBlobUploader) generatePutWholeBlob(id common.ChunkID, reader commo
 		}
 
 		if jptm.Info().SourceSize == 0 {
-			_, err = u.destBlockBlobClient.Upload(jptm.Context(), streaming.NopCloser(bytes.NewReader(nil)),
+			ctx := withBlobCopyRateLimitAttempt(jptm, "Upload", common.RateLimitClientSideCopy, 0)
+			_, err = u.destBlockBlobClient.Upload(ctx, streaming.NopCloser(bytes.NewReader(nil)),
 				&blockblob.UploadOptions{
 					HTTPHeaders:  &u.headersToApply,
 					Metadata:     u.metadataToApply,
@@ -167,8 +169,9 @@ func (u *blockBlobUploader) generatePutWholeBlob(id common.ChunkID, reader commo
 			}
 
 			// Upload the file
-			body := newPacedRequestBody(jptm.Context(), reader, u.pacer)
-			_, err = u.destBlockBlobClient.Upload(jptm.Context(), body,
+			ctx := withBlobCopyRateLimitAttempt(jptm, "Upload", common.RateLimitClientSideCopy, jptm.Info().SourceSize)
+			body := newPacedRequestBody(ctx, reader, u.pacer)
+			_, err = u.destBlockBlobClient.Upload(ctx, body,
 				&blockblob.UploadOptions{
 					HTTPHeaders:  &u.headersToApply,
 					Metadata:     u.metadataToApply,

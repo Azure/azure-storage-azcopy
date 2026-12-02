@@ -78,6 +78,9 @@ func (u *urlToAzureFileCopier) GenerateCopyFunc(id common.ChunkID, blockIndex in
 			ctx = context.WithValue(u.ctx, addFileRequestIntent, true)
 		}
 		ctx = context.WithValue(ctx, removeSourceContentCRC64, true)
+		ctx = withAzureFilesRateLimitAttempt(
+			ctx, u.jptm, "UploadRangeFromURL", common.RateLimitServerSideCopy, adjustedChunkSize,
+		)
 		_, err = u.getFileClient().UploadRangeFromURL(
 			ctx, u.srcURL, id.OffsetInFile(), id.OffsetInFile(), adjustedChunkSize,
 			&file.UploadRangeFromURLOptions{

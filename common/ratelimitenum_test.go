@@ -1,0 +1,1567 @@
+// Copyright © Microsoft <wastore@microsoft.com>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+package common
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type rateLimitTraceTestLogger struct {
+	mu       sync.Mutex
+	level    LogLevel
+	messages []string
+}
+
+func (l *rateLimitTraceTestLogger) ShouldLog(level LogLevel) bool { return level <= l.level }
+func (l *rateLimitTraceTestLogger) Log(_ LogLevel, message string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.messages = append(l.messages, message)
+}
+func (*rateLimitTraceTestLogger) Panic(err error)             { panic(err) }
+func (*rateLimitTraceTestLogger) OpenLog()                    {}
+func (*rateLimitTraceTestLogger) CloseLog()                   {}
+func (l *rateLimitTraceTestLogger) MinimumLogLevel() LogLevel { return l.level }
+func (l *rateLimitTraceTestLogger) ChangeLogLevel(level LogLevel) {
+	l.level = level
+}
+
+// manualTestClock is a controllable pacerClock for deterministic tests.
+type manualTestClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newManualTestClock(start time.Time) *manualTestClock { return &manualTestClock{now: start} }
+
+func (c *manualTestClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *manualTestClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if d > 0 {
+		c.now = c.now.Add(d)
+	}
+}
+
+// recordingSink captures the most recent rates pushed by the controller.
+type recordingSink struct {
+	mu   sync.Mutex
+	bw   int64
+	iops int64
+}
+
+func (r *recordingSink) UpdateTargetBytesPerSecond(v int64) {
+	r.mu.Lock()
+	r.bw = v
+	r.mu.Unlock()
+}
+
+func (r *recordingSink) UpdateTargetIOPS(v int64) {
+	r.mu.Lock()
+	r.iops = v
+	r.mu.Unlock()
+}
+
+func (r *recordingSink) rates() (bw, iops int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.bw, r.iops
+}
+
+var _ RateLimitSink = (*recordingSink)(nil)
+
+// fakeStatsSource is a controllable ResourceStatsSource for deterministic tests.
+type fakeStatsSource struct{ stats ResourceStats }
+
+func (f *fakeStatsSource) PollStats() (ResourceStats, error) { return f.stats, nil }
+
+func TestDualResource_ProactiveEqualShareBothDimensions(t *testing.T) {
+	numofWorkers := 1
+	iopsLimit := int64(1000)
+	bwLimit := int64(100 * 1024 * 1024)
+	perWorkerIops := iopsLimit / int64(numofWorkers)
+	perWorkerBw := bwLimit / int64(numofWorkers)
+
+	clk := newManualTestClock(time.Unix(0, 0))
+	src := &fakeStatsSource{stats: ResourceStats{IopsLimit: iopsLimit, BandwidthLimitBytesPerSec: bwLimit}}
+	sink := &recordingSink{}
+
+	d := newRateLimitControllerWithClock(sink, src, clk, numofWorkers, DefaultRateLimitConfig(), true) // 1 active worker
+	t.Logf("setup: workers=%d iopsLimit=%d bwLimit=%d", numofWorkers, src.stats.IopsLimit, src.stats.BandwidthLimitBytesPerSec)
+
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	t.Logf("after refresh: mode=%s iopsRate=%d bwRate=%d", d.Mode(), d.IopsRate(), d.BandwidthRate())
+	if d.Mode() != ModeProactive {
+		t.Fatalf("expected proactive mode, got %s", d.Mode())
+	}
+	t.Logf("Running in : mode=%s iopsRate=%d bwRate=%d", d.Mode(), d.IopsRate(), d.BandwidthRate())
+	if got := d.IopsRate(); got != perWorkerIops { // 1000 / 1
+		t.Fatalf("IOPs share: want %d, got %d", perWorkerIops, got)
+	}
+	t.Logf("Validated the IOPs in Proactive Mode")
+	wantBw := (bwLimit / int64(numofWorkers))
+	if got := d.BandwidthRate(); got != wantBw {
+		t.Fatalf("bandwidth share: want %d, got %d", wantBw, got)
+	}
+	t.Logf("Validated the bandwidth in Proactive Mode")
+	// The controller must have driven the sink with the same equal-share rates.
+	if bw, iops := sink.rates(); bw != perWorkerBw || iops != perWorkerIops {
+		t.Fatalf("sink not driven: bw=%d iops=%d, want bw=%d iops=%d", bw, iops, perWorkerBw, perWorkerIops)
+	}
+}
+
+func TestDualResource_UpdateIopsBwLimits(t *testing.T) {
+	numofWorkers := 1
+	iopsLimit := int64(1000)
+	bwLimit := int64(100 * 1024 * 1024)
+	clk := newManualTestClock(time.Unix(0, 0))
+	src := &fakeStatsSource{stats: ResourceStats{IopsLimit: iopsLimit, BandwidthLimitBytesPerSec: bwLimit}}
+	d := newRateLimitControllerWithClock(&recordingSink{}, src, clk, numofWorkers, DefaultRateLimitConfig(), true)
+
+	// Prime the baseline (no delta yet).
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+
+	t.Logf("after refresh: mode=%s iopsRate=%d bwRate=%d", d.Mode(), d.IopsRate(), d.BandwidthRate())
+	if d.Mode() != ModeProactive {
+		t.Fatalf("expected proactive mode, got %s", d.Mode())
+	}
+	t.Logf("Running in : mode=%s iopsRate=%d bwRate=%d", d.Mode(), d.IopsRate(), d.BandwidthRate())
+	src.stats.IopsLimit = iopsLimit * 10
+	src.stats.BandwidthLimitBytesPerSec = bwLimit * 10
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	t.Logf("after increasing IOPs Rate 10 times: mode=%s iopsRate=%d bwRate=%d", d.Mode(), d.IopsRate(), d.BandwidthRate())
+	if d.Mode() != ModeProactive {
+		t.Fatalf("expected proactive mode, got %s", d.Mode())
+	}
+	t.Logf("Running in : mode=%s iopsRate=%d bwRate=%d", d.Mode(), d.IopsRate(), d.BandwidthRate())
+	if got := d.IopsRate(); got != (iopsLimit * 10) { // 1000 / 1
+		t.Fatalf("IOPs share: want %d, got %d", iopsLimit*10, got)
+	}
+	if got := d.BandwidthRate(); got != (bwLimit * 10) { // 100 * 1024 * 1024
+		t.Fatalf("Bandwidth share: want %d, got %d", bwLimit*10, got)
+	}
+
+	src.stats.IopsLimit = iopsLimit / 5
+	src.stats.BandwidthLimitBytesPerSec = bwLimit / 5
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	t.Logf("after decreasing IOPs Rate 5 times: mode=%s iopsRate=%d bwRate=%d", d.Mode(), d.IopsRate(), d.BandwidthRate())
+	if d.Mode() != ModeProactive {
+		t.Fatalf("expected proactive mode, got %s", d.Mode())
+	}
+	t.Logf("Running in : mode=%s iopsRate=%d bwRate=%d", d.Mode(), d.IopsRate(), d.BandwidthRate())
+	if got := d.IopsRate(); got != (iopsLimit / 5) { // 1000 / 1
+		t.Fatalf("IOPs share: want %d, got %d", iopsLimit/5, got)
+	}
+	if got := d.BandwidthRate(); got != (bwLimit / 5) { // 100 * 1024 * 1024
+		t.Fatalf("Bandwidth share: want %d, got %d", bwLimit/5, got)
+	}
+}
+
+// Real-time sustained 429s must switch to reactive AIMD before any poll
+// delta is observed (the fast path), independent of the 30s poll.
+func TestDualResource_ResponseSignalTriggersReactive(t *testing.T) {
+	numofWorkers := 1
+	iopsLimit := int64(1000)
+	bwLimit := int64(100 * 1024 * 1024)
+	clk := newManualTestClock(time.Unix(0, 0))
+	src := &fakeStatsSource{stats: ResourceStats{IopsLimit: iopsLimit, BandwidthLimitBytesPerSec: bwLimit}}
+	cfg := DefaultRateLimitConfig()
+	d := newRateLimitControllerWithClock(&recordingSink{}, src, clk, numofWorkers, cfg, true)
+
+	// Prime proactive baseline; no throttles yet.
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+	if d.Mode() != ModeProactive {
+		t.Fatalf("want proactive after prime, got %s", d.Mode())
+	}
+
+	// Feed a burst of IOPS 429s inside the response window. The gate needs
+	// ResponseMinEvents (5) throttles at >= ResponseMinRatio (0.2).
+	var lastBackoff time.Duration
+	for i := 0; i < cfg.ResponseMinEvents; i++ {
+		lastBackoff = d.HandleResponse(ThrottleIops, 0)
+		clk.Advance(100 * time.Millisecond)
+		t.Logf("429 burst i=%d: mode=%s backoff=%v", i, d.Mode(), lastBackoff)
+	}
+
+	if d.Mode() != ModeReactive {
+		t.Fatalf("want reactive after sustained 429s, got %s", d.Mode())
+	}
+	if got := d.IopsRate(); got != iopsLimit/2 { // IopsLimit/2, seeded from lastStats
+		t.Fatalf("iops target after fast-path halving: want %d, got %d", iopsLimit/2, got)
+	}
+	if lastBackoff <= 0 {
+		t.Fatal("want positive backoff on sustained response throttle")
+	}
+	// Bandwidth was never throttled and the fast path must not ramp it.
+	if got := d.BandwidthRate(); got != bwLimit {
+		t.Fatalf("bandwidth should stay at proactive share, got %d", got)
+	}
+}
+
+// Real-time sustained bandwidth 429s must switch to reactive AIMD before any
+// poll delta is observed (the fast path) and halve the bandwidth target,
+// leaving IOPS at its proactive share.
+func TestDualResource_ResponseSignalTriggersReactiveBandwidth(t *testing.T) {
+	numofWorkers := 1
+	iopsLimit := int64(1000)
+	bwLimit := int64(100 * 1024 * 1024)
+	clk := newManualTestClock(time.Unix(0, 0))
+	src := &fakeStatsSource{stats: ResourceStats{IopsLimit: iopsLimit, BandwidthLimitBytesPerSec: bwLimit}}
+	cfg := DefaultRateLimitConfig()
+	d := newRateLimitControllerWithClock(&recordingSink{}, src, clk, numofWorkers, cfg, true)
+
+	// Prime proactive baseline; no throttles yet.
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+	if d.Mode() != ModeProactive {
+		t.Fatalf("want proactive after prime, got %s", d.Mode())
+	}
+
+	// Feed a burst of bandwidth 429s inside the response window. The gate needs
+	// ResponseMinEvents (5) throttles at >= ResponseMinRatio (0.2).
+	var lastBackoff time.Duration
+	for i := 0; i < cfg.ResponseMinEvents; i++ {
+		lastBackoff = d.HandleResponse(ThrottleBandwidth, 0)
+		clk.Advance(100 * time.Millisecond)
+		t.Logf("429 burst i=%d: mode=%s backoff=%v", i, d.Mode(), lastBackoff)
+	}
+
+	if d.Mode() != ModeReactive {
+		t.Fatalf("want reactive after sustained 429s, got %s", d.Mode())
+	}
+	if got := d.BandwidthRate(); got != bwLimit/2 { // BandwidthLimit/2, seeded from lastStats
+		t.Fatalf("bandwidth target after fast-path halving: want %d, got %d", bwLimit/2, got)
+	}
+	if lastBackoff <= 0 {
+		t.Fatal("want positive backoff on sustained response throttle")
+	}
+	// IOPS was never throttled and the fast path must not ramp it.
+	if got := d.IopsRate(); got != iopsLimit/(int64(numofWorkers)) { // IopsLimit/2, seeded from lastStats
+		t.Fatalf("iops should stay at proactive share, got %d", got)
+	}
+}
+
+// Retry-After from the response overrides the computed backoff on the fast path.
+func TestDualResource_ResponseRetryAfterOverridesBackoff(t *testing.T) {
+	numofWorkers := 1
+	clk := newManualTestClock(time.Unix(0, 0))
+	src := &fakeStatsSource{stats: ResourceStats{IopsLimit: 1000, BandwidthLimitBytesPerSec: 100 * 1024 * 1024}}
+	cfg := DefaultRateLimitConfig()
+	d := newRateLimitControllerWithClock(&recordingSink{}, src, clk, numofWorkers, cfg, true)
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+
+	var backoff time.Duration
+	for i := 0; i < cfg.ResponseMinEvents; i++ {
+		backoff = d.HandleResponse(ThrottleIops, 3.0) // Retry-After: 3s
+		clk.Advance(100 * time.Millisecond)
+	}
+	t.Logf("final backoff with Retry-After=3s: %v", backoff)
+	if backoff != 3*time.Second {
+		t.Fatalf("want Retry-After backoff of 3s, got %v", backoff)
+	}
+}
+
+// Return to proactive requires BOTH the poll delta signal and the
+// real-time response signal to be quiet.
+func TestDualResource_ReturnToProactiveRequiresBothQuiet(t *testing.T) {
+	clk := newManualTestClock(time.Unix(0, 0))
+	numofWorkers := 1
+	src := &fakeStatsSource{stats: ResourceStats{IopsLimit: 1000, BandwidthLimitBytesPerSec: 100 * 1024 * 1024}}
+	cfg := DefaultRateLimitConfig()
+	d := newRateLimitControllerWithClock(&recordingSink{}, src, clk, numofWorkers, cfg, true)
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+
+	// Drive reactive via a stats IOPS delta.
+	src.stats.IopsThrottleCount = 5
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	t.Logf("after stats delta: mode=%s", d.Mode())
+	if d.Mode() != ModeReactive {
+		t.Fatalf("want reactive after stats delta, got %s", d.Mode())
+	}
+
+	// Stats now quiet (no further delta), but a fresh sustained 429 burst keeps
+	// the response signal hot. A poll must NOT return to proactive.
+	for i := 0; i < cfg.ResponseMinEvents; i++ {
+		d.HandleResponse(ThrottleIops, 0)
+		clk.Advance(100 * time.Millisecond)
+	}
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if d.Mode() != ModeReactive {
+		t.Fatalf("response signal still hot: want reactive, got %s", d.Mode())
+	}
+
+	// Let BOTH signals go quiet past the quiet window, then poll: proactive.
+	clk.Advance(cfg.QuietForProactiveReturn + time.Second)
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	t.Logf("after quiet window: mode=%s iopsRate=%d", d.Mode(), d.IopsRate())
+	if d.Mode() != ModeProactive {
+		t.Fatalf("both signals quiet: want proactive, got %s", d.Mode())
+	}
+	if got := d.IopsRate(); got != 1000 { // equal share restored: IopsLimit/numofWorkers
+		t.Fatalf("want restored proactive share 1000, got %d", got)
+	}
+}
+
+// A Blob-style controller (pollStatsSignal=false, e.g. NewBlobController) must
+// IGNORE poll-based throttle-counter deltas entirely, and switch to reactive
+// only on sustained real-time 429/503 responses.
+func TestDualResource_BlobIgnoresStatsSignal(t *testing.T) {
+	numofWorkers := 1
+	clk := newManualTestClock(time.Unix(0, 0))
+	// Blob is bandwidth-only: IopsLimit 0 (unlimited), bandwidth from job rate.
+	src := &fakeStatsSource{stats: ResourceStats{BandwidthLimitBytesPerSec: 100 * 1024 * 1024}}
+	cfg := DefaultRateLimitConfig()
+	d := newRateLimitControllerWithClock(&recordingSink{}, src, clk, numofWorkers, cfg, false) // no poll-based stats signal
+
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+	if d.Mode() != ModeProactive {
+		t.Fatalf("want proactive after prime, got %s", d.Mode())
+	}
+
+	// A poll-based throttle-counter delta must be ignored for Blob.
+	src.stats.BandwidthThrottleCount = 10
+	src.stats.IopsThrottleCount = 10
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	t.Logf("blob after stats delta (should stay proactive): mode=%s", d.Mode())
+	if d.Mode() != ModeProactive {
+		t.Fatalf("Blob must ignore stats deltas: want proactive, got %s", d.Mode())
+	}
+
+	// Sustained real-time 429s must still drive it reactive on bandwidth.
+	for i := 0; i < cfg.ResponseMinEvents; i++ {
+		d.HandleResponse(ThrottleBandwidth, 0)
+		clk.Advance(100 * time.Millisecond)
+	}
+	if d.Mode() != ModeReactive {
+		t.Fatalf("Blob must react to sustained responses: want reactive, got %s", d.Mode())
+	}
+}
+
+// SetActiveWorkerCount updates the number of active workers, which is used to
+// compute the equal-share target rates in proactive mode. It does not trigger a
+// refresh, so the caller must call Refresh() to update the rates after changing
+// the active worker count.
+func TestDualResource_MultiWorker(t *testing.T) {
+	numofWorkers := 2
+	iopsLimit := int64(1000)
+	bwLimit := int64(100 * 1024 * 1024)
+	perWorkerIops := iopsLimit / int64(numofWorkers)
+	perWorkerBw := bwLimit / int64(numofWorkers)
+
+	clk := newManualTestClock(time.Unix(0, 0))
+	src := &fakeStatsSource{stats: ResourceStats{IopsLimit: iopsLimit, BandwidthLimitBytesPerSec: bwLimit}}
+	sink := &recordingSink{}
+
+	d := newRateLimitControllerWithClock(sink, src, clk, numofWorkers, DefaultRateLimitConfig(), true) // 1 active worker
+	t.Logf("setup: workers=%d iopsLimit=%d bwLimit=%d", numofWorkers, src.stats.IopsLimit, src.stats.BandwidthLimitBytesPerSec)
+
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	t.Logf("after refresh: mode=%s iopsRate=%d bwRate=%d", d.Mode(), d.IopsRate(), d.BandwidthRate())
+	if d.Mode() != ModeProactive {
+		t.Fatalf("expected proactive mode, got %s", d.Mode())
+	}
+	t.Logf("Running in : mode=%s iopsRate=%d bwRate=%d", d.Mode(), d.IopsRate(), d.BandwidthRate())
+	if got := d.IopsRate(); got != perWorkerIops { // 1000 / 1
+		t.Fatalf("IOPs share: want %d, got %d", perWorkerIops, got)
+	}
+	t.Logf("Validated the IOPs in Proactive Mode")
+	wantBw := (bwLimit / int64(numofWorkers))
+	if got := d.BandwidthRate(); got != wantBw {
+		t.Fatalf("bandwidth share: want %d, got %d", wantBw, got)
+	}
+	t.Logf("Validated the bandwidth in Proactive Mode")
+	// The controller must have driven the sink with the same equal-share rates.
+	if bw, iops := sink.rates(); bw != perWorkerBw || iops != perWorkerIops {
+		t.Fatalf("sink not driven: bw=%d iops=%d, want bw=%d iops=%d", bw, iops, perWorkerBw, perWorkerIops)
+	}
+	numofWorkers = 4
+	d.SetActiveWorkerCount(numofWorkers)
+	t.Logf("Worker count got updated to : %d", numofWorkers)
+	perWorkerIops = iopsLimit / int64(numofWorkers)
+	perWorkerBw = bwLimit / int64(numofWorkers)
+	if got := d.IopsRate(); got != perWorkerIops { // 1000 / 4
+		t.Fatalf("IOPs share: want %d, got %d with workers:%d", perWorkerIops, got, numofWorkers)
+	}
+	if got := d.BandwidthRate(); got != perWorkerBw { // 100 * 1024 * 1024 / 4
+		t.Fatalf("bandwidth share: want %d, got %d with workers:%d", perWorkerBw, got, numofWorkers)
+	}
+
+	t.Logf("Equal share validation after increasing worker count in Proactive Mode is successful")
+	numofWorkers = 1
+	d.SetActiveWorkerCount(numofWorkers)
+	t.Logf("Worker count got updated to : %d", numofWorkers)
+	perWorkerIops = iopsLimit / int64(numofWorkers)
+	perWorkerBw = bwLimit / int64(numofWorkers)
+	if got := d.IopsRate(); got != perWorkerIops { // 1000 / 1
+		t.Fatalf("IOPs share: want %d, got %d with workers:%d", perWorkerIops, got, numofWorkers)
+	}
+	if got := d.BandwidthRate(); got != perWorkerBw { // 100 * 1024 * 1024 / 1
+		t.Fatalf("bandwidth share: want %d, got %d with workers:%d", perWorkerBw, got, numofWorkers)
+	}
+
+	t.Logf("Equal share validation after decreasing worker count in Proactive Mode is successful")
+}
+
+// Reactive AIMD must multiplicatively HALVE both the IOPS and bandwidth targets
+// on each fresh poll throttle delta (debounced by the backoff window), driving
+// them down toward their configured minimums.
+func TestDualResource_ReactiveMultiplicativeDecrease(t *testing.T) {
+	const iopsLimit = int64(1000)
+	const bwLimit = int64(100 * 1024 * 1024)
+	numofWorkers := 1
+	clk := newManualTestClock(time.Unix(0, 0))
+	src := &fakeStatsSource{stats: ResourceStats{IopsLimit: iopsLimit, BandwidthLimitBytesPerSec: bwLimit}}
+	d := newRateLimitControllerWithClock(&recordingSink{}, src, clk, numofWorkers, DefaultRateLimitConfig(), true)
+
+	// Prime the baseline; the first poll never counts as a throttle.
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+
+	// Each step advances the clock past the debounce window and reports a fresh
+	// throttle delta on BOTH dimensions, so both targets must halve once.
+	wantIops := iopsLimit
+	wantBw := bwLimit
+	for step := 1; step <= 3; step++ {
+		clk.Advance(5 * time.Second)
+		src.stats.IopsThrottleCount = int64(step)
+		src.stats.BandwidthThrottleCount = int64(step)
+		if _, err := d.Refresh(); err != nil {
+			t.Fatalf("refresh step %d: %v", step, err)
+		}
+		wantIops /= 2
+		wantBw /= 2
+		t.Logf("step %d: mode=%s iopsRate=%d bwRate=%d", step, d.Mode(), d.IopsRate(), d.BandwidthRate())
+		if d.Mode() != ModeReactive {
+			t.Fatalf("step %d: want reactive, got %s", step, d.Mode())
+		}
+		if got := d.IopsRate(); got != wantIops {
+			t.Fatalf("step %d: IOPS after halving: want %d, got %d", step, wantIops, got)
+		}
+		if got := d.BandwidthRate(); got != wantBw {
+			t.Fatalf("step %d: bandwidth after halving: want %d, got %d", step, wantBw, got)
+		}
+	}
+}
+
+// Reactive AIMD must additively INCREASE a non-throttled resource by exactly one
+// step per poll while the controller is still reactive (held there by throttling
+// on the OTHER dimension), ramping it back toward its limit. One step is
+// IncreaseFraction of the reported limit.
+func TestDualResource_ReactiveAdditiveIncrease(t *testing.T) {
+	const iopsLimit = int64(1000)
+	const bwLimit = int64(100 * 1024 * 1024)
+	numofWorkers := 1
+
+	clk := newManualTestClock(time.Unix(0, 0))
+	src := &fakeStatsSource{stats: ResourceStats{IopsLimit: iopsLimit, BandwidthLimitBytesPerSec: bwLimit}}
+	cfg := DefaultRateLimitConfig()
+	d := newRateLimitControllerWithClock(&recordingSink{}, src, clk, numofWorkers, cfg, true)
+
+	wantIopsStep := additiveStep(iopsLimit, cfg.IncreaseFraction, cfg.IopsStep)
+	wantBwStep := additiveStep(bwLimit, cfg.IncreaseFraction, cfg.BandwidthStep)
+
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+
+	// Establish reactive targets by throttling BOTH dimensions once: IOPS -> 500,
+	// bandwidth -> 50 MiB.
+	throttleCount := int64(1)
+	clk.Advance(5 * time.Second)
+	src.stats.IopsThrottleCount = throttleCount
+	src.stats.BandwidthThrottleCount = throttleCount
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("seed reactive: %v", err)
+	}
+	if d.Mode() != ModeReactive {
+		t.Fatalf("want reactive after seed, got %s", d.Mode())
+	}
+	wantBw := bwLimit / 2
+	if got := d.BandwidthRate(); got != wantBw {
+		t.Fatalf("seed bandwidth: want %d, got %d", wantBw, got)
+	}
+
+	// Keep throttling ONLY IOPS on each poll; bandwidth stays quiet and must ramp
+	// up by exactly BandwidthStep per Refresh.
+	for step := 1; step <= 3; step++ {
+		clk.Advance(10 * time.Second)
+		throttleCount++
+		src.stats.IopsThrottleCount = throttleCount // fresh IOPS delta holds reactive
+		if _, err := d.Refresh(); err != nil {
+			t.Fatalf("bw increase step %d: %v", step, err)
+		}
+		wantBw += wantBwStep
+		t.Logf("bw step %d: mode=%s bwRate=%d", step, d.Mode(), d.BandwidthRate())
+		if got := d.BandwidthRate(); got != wantBw {
+			t.Fatalf("bw step %d: additive increase: want %d, got %d", step, wantBw, got)
+		}
+	}
+
+	// Now hold reactive by throttling ONLY bandwidth; IOPS stays quiet and must
+	// ramp up by exactly IopsStep per Refresh.
+	wantIops := d.IopsRate()
+	for step := 1; step <= 3; step++ {
+		clk.Advance(10 * time.Second)
+		src.stats.BandwidthThrottleCount++ // fresh bandwidth delta holds reactive
+		if _, err := d.Refresh(); err != nil {
+			t.Fatalf("iops increase step %d: %v", step, err)
+		}
+		wantIops += wantIopsStep
+		t.Logf("iops step %d: mode=%s iopsRate=%d", step, d.Mode(), d.IopsRate())
+		if got := d.IopsRate(); got != wantIops {
+			t.Fatalf("iops step %d: additive increase: want %d, got %d", step, wantIops, got)
+		}
+	}
+}
+
+// DisableBandwidth must force the bandwidth dimension to a permanent 0
+// (unlimited) target in proactive equal-share, while IOPS keeps its normal
+// per-worker share. Used for Azure Files File-to-File jobs that want IOPS
+// throttling only.
+func TestDualResource_DisableBandwidthProactiveShareForcedToZero(t *testing.T) {
+	numofWorkers := 1
+	iopsLimit := int64(1000)
+	bwLimit := int64(100 * 1024 * 1024)
+	clk := newManualTestClock(time.Unix(0, 0))
+	src := &fakeStatsSource{stats: ResourceStats{IopsLimit: iopsLimit, BandwidthLimitBytesPerSec: bwLimit}}
+	sink := &recordingSink{}
+	cfg := DefaultRateLimitConfig()
+	cfg.DisableBandwidth = true
+	d := newRateLimitControllerWithClock(sink, src, clk, numofWorkers, cfg, true)
+
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+	if d.Mode() != ModeProactive {
+		t.Fatalf("expected proactive mode, got %s", d.Mode())
+	}
+	if got := d.BandwidthRate(); got != 0 {
+		t.Fatalf("bandwidth must stay 0 with DisableBandwidth, got %d", got)
+	}
+	if got := d.IopsRate(); got != iopsLimit {
+		t.Fatalf("IOPS share unaffected: want %d, got %d", iopsLimit, got)
+	}
+	if bw, iops := sink.rates(); bw != 0 || iops != iopsLimit {
+		t.Fatalf("sink not driven correctly: bw=%d iops=%d, want bw=0 iops=%d", bw, iops, iopsLimit)
+	}
+}
+
+// A poll-based throttle delta on BOTH dimensions must still halve IOPS
+// normally while leaving bandwidth pinned at 0 when DisableBandwidth is set.
+func TestDualResource_DisableBandwidthIgnoresPollThrottleDelta(t *testing.T) {
+	const iopsLimit = int64(1000)
+	const bwLimit = int64(100 * 1024 * 1024)
+	numofWorkers := 1
+	clk := newManualTestClock(time.Unix(0, 0))
+	src := &fakeStatsSource{stats: ResourceStats{IopsLimit: iopsLimit, BandwidthLimitBytesPerSec: bwLimit}}
+	cfg := DefaultRateLimitConfig()
+	cfg.DisableBandwidth = true
+	d := newRateLimitControllerWithClock(&recordingSink{}, src, clk, numofWorkers, cfg, true)
+
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+
+	wantIops := iopsLimit
+	for step := 1; step <= 3; step++ {
+		clk.Advance(5 * time.Second)
+		src.stats.IopsThrottleCount = int64(step)
+		src.stats.BandwidthThrottleCount = int64(step)
+		if _, err := d.Refresh(); err != nil {
+			t.Fatalf("refresh step %d: %v", step, err)
+		}
+		wantIops /= 2
+		if d.Mode() != ModeReactive {
+			t.Fatalf("step %d: want reactive, got %s", step, d.Mode())
+		}
+		if got := d.IopsRate(); got != wantIops {
+			t.Fatalf("step %d: IOPS after halving: want %d, got %d", step, wantIops, got)
+		}
+		if got := d.BandwidthRate(); got != 0 {
+			t.Fatalf("step %d: bandwidth must stay 0, got %d", step, got)
+		}
+	}
+}
+
+// Sustained real-time bandwidth 429/503 responses must not move the
+// bandwidth target at all when DisableBandwidth is set.
+func TestDualResource_DisableBandwidthIgnoresResponseSignal(t *testing.T) {
+	numofWorkers := 1
+	iopsLimit := int64(1000)
+	bwLimit := int64(100 * 1024 * 1024)
+	clk := newManualTestClock(time.Unix(0, 0))
+	src := &fakeStatsSource{stats: ResourceStats{IopsLimit: iopsLimit, BandwidthLimitBytesPerSec: bwLimit}}
+	cfg := DefaultRateLimitConfig()
+	cfg.DisableBandwidth = true
+	d := newRateLimitControllerWithClock(&recordingSink{}, src, clk, numofWorkers, cfg, true)
+
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+
+	for i := 0; i < cfg.ResponseMinEvents; i++ {
+		d.HandleResponse(ThrottleBandwidth, 0)
+		clk.Advance(100 * time.Millisecond)
+	}
+
+	if got := d.BandwidthRate(); got != 0 {
+		t.Fatalf("bandwidth must stay 0 despite sustained bandwidth 429s, got %d", got)
+	}
+	if got := d.IopsRate(); got != iopsLimit {
+		t.Fatalf("IOPS must be untouched by bandwidth-only responses: want %d, got %d", iopsLimit, got)
+	}
+}
+
+// While reactive mode is held open by ongoing IOPS throttling, the bandwidth
+// dimension's additive-increase recovery must never move it off 0 when
+// DisableBandwidth is set.
+func TestDualResource_DisableBandwidthNeverRampsViaAdditiveIncrease(t *testing.T) {
+	const iopsLimit = int64(1000)
+	const bwLimit = int64(100 * 1024 * 1024)
+	numofWorkers := 1
+	clk := newManualTestClock(time.Unix(0, 0))
+	src := &fakeStatsSource{stats: ResourceStats{IopsLimit: iopsLimit, BandwidthLimitBytesPerSec: bwLimit}}
+	cfg := DefaultRateLimitConfig()
+	cfg.DisableBandwidth = true
+	d := newRateLimitControllerWithClock(&recordingSink{}, src, clk, numofWorkers, cfg, true)
+
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+
+	// Seed reactive mode via an IOPS delta only; bandwidth stays quiet from the start.
+	throttleCount := int64(1)
+	clk.Advance(5 * time.Second)
+	src.stats.IopsThrottleCount = throttleCount
+	if _, err := d.Refresh(); err != nil {
+		t.Fatalf("seed reactive: %v", err)
+	}
+	if d.Mode() != ModeReactive {
+		t.Fatalf("want reactive after seed, got %s", d.Mode())
+	}
+	if got := d.BandwidthRate(); got != 0 {
+		t.Fatalf("bandwidth must stay 0 after seeding reactive via IOPS, got %d", got)
+	}
+
+	// Keep throttling ONLY IOPS on each poll (holds reactive mode open); bandwidth
+	// stays quiet throughout, which would normally trigger its additive-increase
+	// recovery toward bwLimit. It must instead stay pinned at 0.
+	for step := 1; step <= 3; step++ {
+		clk.Advance(10 * time.Second)
+		throttleCount++
+		src.stats.IopsThrottleCount = throttleCount
+		if _, err := d.Refresh(); err != nil {
+			t.Fatalf("step %d: %v", step, err)
+		}
+		if d.Mode() != ModeReactive {
+			t.Fatalf("step %d: want reactive, got %s", step, d.Mode())
+		}
+		if got := d.BandwidthRate(); got != 0 {
+			t.Fatalf("step %d: bandwidth must stay 0, got %d", step, got)
+		}
+	}
+}
+
+func TestParseRateLimitHTTPResponseExtractsWrappedSourceAndRestoresBody(t *testing.T) {
+	body := `<?xml version="1.0"?><Error><Code>CannotVerifyCopySource</Code><Message>Could not verify</Message><CopySourceStatusCode>503</CopySourceStatusCode><CopySourceErrorCode>ServerBusy</CopySourceErrorCode><CopySourceErrorMessage>Egress is over the account limit.</CopySourceErrorMessage></Error>`
+	response := &http.Response{
+		StatusCode: http.StatusInternalServerError,
+		Header: http.Header{
+			"Retry-After": []string{"2"},
+		},
+		Body: io.NopCloser(strings.NewReader(body)),
+	}
+
+	got, err := ParseRateLimitHTTPResponse(response)
+	if err != nil {
+		t.Fatalf("ParseRateLimitHTTPResponse returned error: %v", err)
+	}
+	if got.ErrorCode != "CannotVerifyCopySource" {
+		t.Fatalf("error code: got %q", got.ErrorCode)
+	}
+	if got.CopySourceStatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("copy source status: got %d", got.CopySourceStatusCode)
+	}
+	if got.CopySourceErrorCode != "ServerBusy" || got.CopySourceErrorMessage != "Egress is over the account limit." {
+		t.Fatalf("copy source error: code=%q message=%q", got.CopySourceErrorCode, got.CopySourceErrorMessage)
+	}
+	if got.RetryAfter != "2" {
+		t.Fatalf("Retry-After: got %q", got.RetryAfter)
+	}
+
+	restored, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatalf("read restored response body: %v", err)
+	}
+	if string(restored) != body {
+		t.Fatalf("restored body mismatch: got %q", restored)
+	}
+
+	classification := ClassifyBlobRateLimitResponse(got, RateLimitTarget)
+	if classification.Outcome != RateLimitOutcomeThrottle ||
+		classification.Side != RateLimitSource ||
+		classification.Dimension != RateLimitEgress {
+		t.Fatalf("wrapped source classification: got %+v", classification)
+	}
+}
+
+func TestParseRateLimitHTTPResponseBoundsParsingAndPreservesEntireBody(t *testing.T) {
+	body := `<Error><Code>ServerBusy</Code><Message>Ingress is over the account limit.</Message></Error>` +
+		strings.Repeat("x", maxRateLimitErrorBodyBytes)
+	response := &http.Response{
+		StatusCode: http.StatusServiceUnavailable,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+
+	got, err := ParseRateLimitHTTPResponse(response)
+	if err != nil {
+		t.Fatalf("ParseRateLimitHTTPResponse returned error: %v", err)
+	}
+	if !got.ErrorBodyTruncated {
+		t.Fatal("expected long error body to be marked truncated")
+	}
+	if len(got.RawErrorBody) != maxRateLimitErrorBodyBytes {
+		t.Fatalf("parsed body size: got %d", len(got.RawErrorBody))
+	}
+
+	restored, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatalf("read restored response body: %v", err)
+	}
+	if string(restored) != body {
+		t.Fatal("truncated parsing changed the body seen by the downstream SDK")
+	}
+}
+
+func TestParseRateLimitHTTPResponseDoesNotReadSuccessBody(t *testing.T) {
+	body := &rateLimitReadCounter{Reader: strings.NewReader("success payload")}
+	response := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       body,
+	}
+
+	got, err := ParseRateLimitHTTPResponse(response)
+	if err != nil {
+		t.Fatalf("ParseRateLimitHTTPResponse returned error: %v", err)
+	}
+	if body.reads != 0 {
+		t.Fatalf("success body read %d times, want none", body.reads)
+	}
+	if got.RawErrorBody != "" {
+		t.Fatalf("success response has parsed error body %q", got.RawErrorBody)
+	}
+}
+
+type rateLimitReadCounter struct {
+	io.Reader
+	reads int
+}
+
+func (r *rateLimitReadCounter) Read(p []byte) (int, error) {
+	r.reads++
+	return r.Reader.Read(p)
+}
+
+func (r *rateLimitReadCounter) Close() error { return nil }
+
+func TestClassifyBlobRateLimitResponse(t *testing.T) {
+	tests := []struct {
+		name     string
+		response RateLimitHTTPResponse
+		side     RateLimitSide
+		want     RateLimitResponseClassification
+	}{
+		{
+			name: "success",
+			response: RateLimitHTTPResponse{
+				StatusCode: http.StatusOK,
+			},
+			side: RateLimitTarget,
+			want: RateLimitResponseClassification{Outcome: RateLimitOutcomeSuccess, Side: RateLimitTarget},
+		},
+		{
+			name: "target ingress",
+			response: RateLimitHTTPResponse{
+				StatusCode:   http.StatusServiceUnavailable,
+				ErrorMessage: "Ingress is over the account limit.",
+			},
+			side: RateLimitTarget,
+			want: RateLimitResponseClassification{Outcome: RateLimitOutcomeThrottle, Side: RateLimitTarget, Dimension: RateLimitBandwidth},
+		},
+		{
+			name: "target egress is not bandwidth",
+			response: RateLimitHTTPResponse{
+				StatusCode:   http.StatusServiceUnavailable,
+				ErrorMessage: "Egress is over the account limit.",
+			},
+			side: RateLimitTarget,
+			want: RateLimitResponseClassification{Outcome: RateLimitOutcomeThrottle, Side: RateLimitTarget, Dimension: RateLimitEgress},
+		},
+		{
+			name: "ops",
+			response: RateLimitHTTPResponse{
+				StatusCode:   http.StatusTooManyRequests,
+				ErrorMessage: "Operations per second is over the account limit.",
+			},
+			side: RateLimitTarget,
+			want: RateLimitResponseClassification{Outcome: RateLimitOutcomeThrottle, Side: RateLimitTarget, Dimension: RateLimitOps},
+		},
+		{
+			name: "generic server busy is partition",
+			response: RateLimitHTTPResponse{
+				StatusCode: http.StatusServiceUnavailable,
+			},
+			side: RateLimitSource,
+			want: RateLimitResponseClassification{Outcome: RateLimitOutcomeThrottle, Side: RateLimitSource, Dimension: RateLimitPartition},
+		},
+		{
+			name: "wrapped source without source status is unknown",
+			response: RateLimitHTTPResponse{
+				StatusCode: http.StatusInternalServerError,
+				ErrorCode:  "CannotVerifyCopySource",
+			},
+			side: RateLimitTarget,
+			want: RateLimitResponseClassification{Outcome: RateLimitOutcomeUnknown, Side: RateLimitSource, Dimension: RateLimitUnknown},
+		},
+		{
+			name: "wrapped source forbidden is classified failure",
+			response: RateLimitHTTPResponse{
+				StatusCode:           http.StatusInternalServerError,
+				ErrorCode:            "CannotVerifyCopySource",
+				CopySourceStatusCode: http.StatusForbidden,
+			},
+			side: RateLimitTarget,
+			want: RateLimitResponseClassification{Outcome: RateLimitOutcomeFailure, Side: RateLimitSource},
+		},
+		{
+			name: "operation timeout",
+			response: RateLimitHTTPResponse{
+				StatusCode: http.StatusInternalServerError,
+				ErrorCode:  "OperationTimedOut",
+			},
+			side: RateLimitTarget,
+			want: RateLimitResponseClassification{Outcome: RateLimitOutcomeFailure, Side: RateLimitTarget, Dimension: RateLimitTimeout},
+		},
+		{
+			name: "unrelated failure",
+			response: RateLimitHTTPResponse{
+				StatusCode: http.StatusBadRequest,
+			},
+			side: RateLimitTarget,
+			want: RateLimitResponseClassification{Outcome: RateLimitOutcomeFailure, Side: RateLimitTarget},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := ClassifyBlobRateLimitResponse(test.response, test.side)
+			if got != test.want {
+				t.Fatalf("classification: got %+v, want %+v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestClassifyRateLimitResponseByProvider(t *testing.T) {
+	src := func(provider RateLimitProvider) RateLimitClassificationContext {
+		return RateLimitClassificationContext{Side: RateLimitSource, Provider: provider}
+	}
+	throttleOps := RateLimitResponseClassification{Outcome: RateLimitOutcomeThrottle, Side: RateLimitSource, Dimension: RateLimitOps}
+	unknown := RateLimitResponseClassification{Outcome: RateLimitOutcomeUnknown, Side: RateLimitSource, Dimension: RateLimitUnknown}
+
+	tests := []struct {
+		name     string
+		response RateLimitHTTPResponse
+		ctx      RateLimitClassificationContext
+		want     RateLimitResponseClassification
+	}{
+		{"s3 503 SlowDown", RateLimitHTTPResponse{StatusCode: 503, ErrorCode: "SlowDown"}, src(RateLimitProviderS3), throttleOps},
+		{"s3 503 code is case-insensitive", RateLimitHTTPResponse{StatusCode: 503, ErrorCode: "slowdown"}, src(RateLimitProviderS3), throttleOps},
+		{"s3 503 ServiceUnavailable is unknown", RateLimitHTTPResponse{StatusCode: 503, ErrorCode: "ServiceUnavailable"}, src(RateLimitProviderS3), unknown},
+		{"s3 429", RateLimitHTTPResponse{StatusCode: 429}, src(RateLimitProviderS3), throttleOps},
+		{"s3 503 without code is unknown", RateLimitHTTPResponse{StatusCode: 503}, src(RateLimitProviderS3), unknown},
+		{"s3 429 TooManyRequests", RateLimitHTTPResponse{StatusCode: 429, ErrorCode: "TooManyRequests"}, src(RateLimitProviderS3), throttleOps},
+		{"s3 503 provider-specific error is unknown", RateLimitHTTPResponse{StatusCode: 503, ErrorCode: "XMinioServerNotInitialized"}, src(RateLimitProviderS3), unknown},
+		{"unrecognized provider uses default S3 rules", RateLimitHTTPResponse{StatusCode: 503}, src("other"), unknown},
+		{"s3 504 is timeout", RateLimitHTTPResponse{StatusCode: 504}, src(RateLimitProviderS3), RateLimitResponseClassification{Outcome: RateLimitOutcomeFailure, Side: RateLimitSource, Dimension: RateLimitTimeout}},
+		{
+			"azure 503 without code stays partition throttle",
+			RateLimitHTTPResponse{StatusCode: 503},
+			src(RateLimitProviderAzureBlob),
+			RateLimitResponseClassification{Outcome: RateLimitOutcomeThrottle, Side: RateLimitSource, Dimension: RateLimitPartition},
+		},
+		{
+			"wrapped s3 SlowDown uses source provider",
+			RateLimitHTTPResponse{StatusCode: 500, ErrorCode: "CannotVerifyCopySource", CopySourceStatusCode: 503, CopySourceErrorCode: "SlowDown"},
+			RateLimitClassificationContext{Side: RateLimitTarget, Provider: RateLimitProviderAzureBlob, SourceProvider: RateLimitProviderS3},
+			throttleOps,
+		},
+		{
+			"wrapped s3 generic 503 is unknown",
+			RateLimitHTTPResponse{StatusCode: 500, ErrorCode: "CannotVerifyCopySource", CopySourceStatusCode: 503, CopySourceErrorCode: "ServiceUnavailable"},
+			RateLimitClassificationContext{Side: RateLimitTarget, Provider: RateLimitProviderAzureBlob, SourceProvider: RateLimitProviderS3},
+			unknown,
+		},
+		{
+			"target 503 still uses azure rules when source is s3",
+			RateLimitHTTPResponse{StatusCode: 503, ErrorMessage: "Ingress is over the account limit."},
+			RateLimitClassificationContext{Side: RateLimitTarget, Provider: RateLimitProviderAzureBlob, SourceProvider: RateLimitProviderS3},
+			RateLimitResponseClassification{Outcome: RateLimitOutcomeThrottle, Side: RateLimitTarget, Dimension: RateLimitBandwidth},
+		},
+		{
+			"azure files 429 maps ops from its message",
+			RateLimitHTTPResponse{StatusCode: 429, ErrorMessage: "Operations per second is over the account limit."},
+			RateLimitClassificationContext{Side: RateLimitTarget, Provider: RateLimitProviderAzureFiles},
+			RateLimitResponseClassification{Outcome: RateLimitOutcomeThrottle, Side: RateLimitTarget, Dimension: RateLimitOps},
+		},
+		{
+			"azure files 503 maps ingress to bandwidth",
+			RateLimitHTTPResponse{StatusCode: 503, ErrorMessage: "Ingress is over the account limit."},
+			RateLimitClassificationContext{Side: RateLimitTarget, Provider: RateLimitProviderAzureFiles},
+			RateLimitResponseClassification{Outcome: RateLimitOutcomeThrottle, Side: RateLimitTarget, Dimension: RateLimitBandwidth},
+		},
+		{
+			"azure files 503 without known message is unknown",
+			RateLimitHTTPResponse{StatusCode: 503, ErrorMessage: "Server busy."},
+			RateLimitClassificationContext{Side: RateLimitTarget, Provider: RateLimitProviderAzureFiles},
+			RateLimitResponseClassification{Outcome: RateLimitOutcomeUnknown, Side: RateLimitTarget, Dimension: RateLimitUnknown},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := ClassifyRateLimitResponse(test.response, test.ctx); got != test.want {
+				t.Fatalf("classification: got %+v, want %+v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestObserveAzureFilesResponseKeepsThrottleDimensionSeparate(t *testing.T) {
+	accounting := NewRateLimitAccounting()
+	response := &http.Response{
+		StatusCode: http.StatusServiceUnavailable,
+		Body:       io.NopCloser(strings.NewReader("<Error><Message>Egress is over the account limit.</Message></Error>")),
+	}
+	metadata := RateLimitAttemptMetadata{
+		Endpoint:     "account.file.core.windows.net/share",
+		Side:         RateLimitTarget,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitServerSideCopy,
+		Operation:    "UploadRangeFromURL",
+		Dimensions:   []RateLimitDimension{RateLimitBandwidth, RateLimitOps},
+		Bytes:        4 * 1024 * 1024,
+		Ops:          1,
+	}
+	if err := ObserveRateLimitHTTPResponse(accounting, metadata, RateLimitClassificationContext{
+		Side:     RateLimitTarget,
+		Provider: RateLimitProviderAzureFiles,
+	}, response); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot := accounting.ResponseSnapshot()
+	bandwidth := snapshot[RateLimitStreamKey{
+		Endpoint:     metadata.Endpoint,
+		Side:         RateLimitTarget,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitServerSideCopy,
+		Dimension:    RateLimitBandwidth,
+	}]
+	ops := snapshot[RateLimitStreamKey{
+		Endpoint:     metadata.Endpoint,
+		Side:         RateLimitTarget,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitServerSideCopy,
+		Dimension:    RateLimitOps,
+	}]
+	if bandwidth.Responses != 1 || bandwidth.Throttles != 1 {
+		t.Fatalf("bandwidth stream = %+v, want one throttled response", bandwidth)
+	}
+	if ops.Responses != 1 || ops.Throttles != 0 {
+		t.Fatalf("ops stream = %+v, want one non-throttle response", ops)
+	}
+}
+
+func TestRateLimitObservationWarningsAreBoundedAndRedactBodyReadErrors(t *testing.T) {
+	rateLimitObservationTraceState.Lock()
+	oldLastLog := rateLimitObservationTraceState.lastLog
+	oldSuppressed := rateLimitObservationTraceState.suppressed
+	rateLimitObservationTraceState.lastLog = time.Time{}
+	rateLimitObservationTraceState.suppressed = 0
+	rateLimitObservationTraceState.Unlock()
+	t.Cleanup(func() {
+		rateLimitObservationTraceState.Lock()
+		rateLimitObservationTraceState.lastLog = oldLastLog
+		rateLimitObservationTraceState.suppressed = oldSuppressed
+		rateLimitObservationTraceState.Unlock()
+	})
+
+	logger := &rateLimitTraceTestLogger{level: LogInfo}
+	bodyReadErr := errors.Join(errRateLimitErrorBodyRead, errors.New("SAS=secret"))
+	LogRateLimitObservationError(logger, "Azure Files response parsing", "UploadRangeFromURL", bodyReadErr)
+
+	var wg sync.WaitGroup
+	for range 200 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			LogRateLimitObservationError(logger, "Azure SDK retry observation", "UploadRangeFromURL", errors.New("invalid metadata"))
+		}()
+	}
+	wg.Wait()
+	if got := len(logger.messages); got != 1 {
+		t.Fatalf("want one warning within the interval, got %d: %v", got, logger.messages)
+	}
+	if strings.Contains(logger.messages[0], "SAS=secret") ||
+		!strings.Contains(logger.messages[0], "read rate-limit HTTP error body") {
+		t.Fatalf("body read warning was not safely summarized: %q", logger.messages[0])
+	}
+
+	rateLimitObservationTraceState.Lock()
+	rateLimitObservationTraceState.lastLog = time.Now().Add(-time.Minute)
+	rateLimitObservationTraceState.Unlock()
+	LogRateLimitObservationError(logger, "enumeration annotation", "ListObjects", errors.New("invalid metadata"))
+	if got := len(logger.messages); got != 2 || !strings.Contains(logger.messages[1], "suppressed 200 additional observation error(s)") {
+		t.Fatalf("want suppression count in the next warning, got %v", logger.messages)
+	}
+}
+
+func TestRateLimitObservationActivationIsOncePerAccounting(t *testing.T) {
+	oldLogger := AzcopyCurrentJobLogger
+	logger := &rateLimitTraceTestLogger{level: LogInfo}
+	AzcopyCurrentJobLogger = logger
+	t.Cleanup(func() { AzcopyCurrentJobLogger = oldLogger })
+
+	accounting := NewRateLimitAccounting()
+	ctx := WithRateLimitAccounting(context.Background(), accounting)
+	for range 10 {
+		_, err := WithRateLimitAttempt(ctx, RateLimitAttemptMetadata{
+			Endpoint:     "account.file.core.windows.net/share",
+			Side:         RateLimitTarget,
+			TrafficClass: RateLimitCopy,
+			Path:         RateLimitServerSideCopy,
+			Operation:    "UploadRangeFromURL",
+		}, RateLimitClassificationContext{Side: RateLimitTarget, Provider: RateLimitProviderAzureFiles})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(logger.messages); got != 1 ||
+		logger.messages[0] != "[ratelimit] passive observation active for copy requests" {
+		t.Fatalf("want one activation trace per accounting instance, got %v", logger.messages)
+	}
+}
+
+func TestParseRateLimitHTTPResponseExtractsS3ErrorCode(t *testing.T) {
+	response := &http.Response{
+		StatusCode: http.StatusServiceUnavailable,
+		Header:     http.Header{},
+		Body:       io.NopCloser(strings.NewReader(`<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error>`)),
+	}
+	parsed, err := ParseRateLimitHTTPResponse(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ClassifyRateLimitResponse(parsed, RateLimitClassificationContext{Side: RateLimitSource, Provider: RateLimitProviderS3})
+	if got.Outcome != RateLimitOutcomeThrottle || got.Dimension != RateLimitOps {
+		t.Fatalf("classification: got %+v", got)
+	}
+}
+
+func TestObserveRateLimitHTTPResponseRecordsPerDimensionSamples(t *testing.T) {
+	accounting := NewRateLimitAccounting()
+	metadata := RateLimitAttemptMetadata{
+		Endpoint:       "target.blob.core.windows.net",
+		Side:           RateLimitTarget,
+		TrafficClass:   RateLimitCopy,
+		Path:           RateLimitServerSideCopy,
+		Operation:      "StageBlockFromURL",
+		SourceEndpoint: "source.blob.core.windows.net",
+		Bytes:          8 * 1024 * 1024,
+		Ops:            1,
+	}
+	classification := RateLimitClassificationContext{
+		Side:           RateLimitTarget,
+		Provider:       RateLimitProviderAzureBlob,
+		SourceProvider: RateLimitProviderAzureBlob,
+	}
+	response := &http.Response{
+		StatusCode: http.StatusServiceUnavailable,
+		Header:     http.Header{},
+		Body:       io.NopCloser(strings.NewReader(`<Error><Code>ServerBusy</Code><Message>Ingress is over the account limit.</Message></Error>`)),
+	}
+
+	if err := ObserveRateLimitHTTPResponse(accounting, metadata, classification, response); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot := accounting.ResponseSnapshot()
+	want := map[RateLimitDimension]RateLimitResponseCounts{
+		RateLimitBandwidth: {Responses: 1, Throttles: 1},
+		RateLimitOps:       {Responses: 1},
+		RateLimitPartition: {Responses: 1},
+		RateLimitEgress:    {Responses: 1},
+		RateLimitTimeout:   {Responses: 1},
+	}
+	if len(snapshot) != len(want) {
+		t.Fatalf("got %d streams, want %d: %+v", len(snapshot), len(want), snapshot)
+	}
+	for dimension, wantCounts := range want {
+		key := RateLimitStreamKey{
+			Endpoint:     metadata.Endpoint,
+			Side:         RateLimitTarget,
+			TrafficClass: RateLimitCopy,
+			Path:         RateLimitServerSideCopy,
+			Dimension:    dimension,
+		}
+		if got := snapshot[key]; got != wantCounts {
+			t.Errorf("%s counts: got %+v, want %+v", dimension, got, wantCounts)
+		}
+	}
+	diagnostics := accounting.DiagnosticSnapshot()
+	if got := diagnostics[RateLimitDiagnosticKey{
+		Stream: RateLimitStreamKey{
+			Endpoint:     metadata.Endpoint,
+			Side:         RateLimitTarget,
+			TrafficClass: RateLimitCopy,
+			Path:         RateLimitServerSideCopy,
+			Dimension:    RateLimitBandwidth,
+		},
+		Operation:  "StageBlockFromURL",
+		StatusCode: http.StatusServiceUnavailable,
+	}]; got != 1 {
+		t.Fatalf("diagnostic count: got %d, want 1", got)
+	}
+}
+
+func TestObserveRateLimitHTTPResponseUsesProviderForWrappedSource(t *testing.T) {
+	accounting := NewRateLimitAccounting()
+	metadata := RateLimitAttemptMetadata{
+		Endpoint:       "target.blob.core.windows.net",
+		SourceEndpoint: "s3.example.test/bucket",
+		SourcePrefix:   "logs/",
+		Side:           RateLimitTarget,
+		TrafficClass:   RateLimitCopy,
+		Path:           RateLimitServerSideCopy,
+		Operation:      "StageBlockFromURL",
+	}
+	classification := RateLimitClassificationContext{
+		Side:           RateLimitTarget,
+		Provider:       RateLimitProviderAzureBlob,
+		SourceProvider: RateLimitProviderS3,
+	}
+	response := &http.Response{
+		StatusCode: http.StatusInternalServerError,
+		Header:     http.Header{},
+		Body: io.NopCloser(strings.NewReader(
+			`<Error><Code>CannotVerifyCopySource</Code><CopySourceStatusCode>503</CopySourceStatusCode><CopySourceErrorCode>SlowDown</CopySourceErrorCode><CopySourceErrorMessage>Slow Down</CopySourceErrorMessage></Error>`)),
+	}
+
+	if err := ObserveRateLimitHTTPResponse(accounting, metadata, classification, response); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := accounting.ResponseSnapshot()
+	if got := snapshot[RateLimitStreamKey{
+		Endpoint:     metadata.SourceEndpoint,
+		Side:         RateLimitSource,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitServerSideCopy,
+		Dimension:    RateLimitOps,
+		Prefix:       "logs/",
+	}]; got != (RateLimitResponseCounts{Responses: 1, Throttles: 1}) {
+		t.Fatalf("source S3 counts: got %+v", got)
+	}
+	if len(snapshot) != 2 {
+		t.Fatalf("got streams %+v, want source request-rate and timeout streams", snapshot)
+	}
+	if got := snapshot[RateLimitStreamKey{
+		Endpoint:     metadata.SourceEndpoint,
+		Side:         RateLimitSource,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitServerSideCopy,
+		Dimension:    RateLimitTimeout,
+		Prefix:       "logs/",
+	}]; got != (RateLimitResponseCounts{Responses: 1}) {
+		t.Fatalf("source timeout denominator: got %+v", got)
+	}
+}
+
+func TestRateLimitAttemptContextRequiresAndCarriesAccounting(t *testing.T) {
+	ctx := context.Background()
+	metadata := RateLimitAttemptMetadata{
+		Endpoint:     "source.example.test/bucket",
+		Side:         RateLimitSource,
+		TrafficClass: RateLimitEnumeration,
+		Path:         RateLimitDirectListing,
+		Operation:    "ListObjects",
+	}
+	classification := RateLimitClassificationContext{
+		Side:     RateLimitSource,
+		Provider: RateLimitProviderS3,
+	}
+	if _, err := WithRateLimitAttempt(ctx, metadata, classification); err == nil {
+		t.Fatal("expected missing accounting error")
+	}
+
+	accounting := NewRateLimitAccounting()
+	ctx = WithRateLimitAccounting(ctx, accounting)
+	ctx, err := WithRateLimitAttempt(ctx, metadata, classification)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotAccounting, gotMetadata, gotClassification, ok := RateLimitAttemptFromContext(ctx)
+	if !ok || gotAccounting != accounting || gotMetadata.Operation != metadata.Operation || gotClassification != classification {
+		t.Fatalf("context attempt: got (%p, %+v, %+v, %t)", gotAccounting, gotMetadata, gotClassification, ok)
+	}
+}
+
+func TestObserveRateLimitTransportFailureDoesNotEnterResponseDenominator(t *testing.T) {
+	accounting := NewRateLimitAccounting()
+	metadata := RateLimitAttemptMetadata{
+		Endpoint:     "source.example.test/bucket",
+		Side:         RateLimitSource,
+		TrafficClass: RateLimitEnumeration,
+		Path:         RateLimitDirectListing,
+		Operation:    "ListObjects",
+	}
+	classification := RateLimitClassificationContext{Side: RateLimitSource, Provider: RateLimitProviderS3}
+	if err := ObserveRateLimitTransportFailure(accounting, metadata, classification); err != nil {
+		t.Fatal(err)
+	}
+	got := accounting.ResponseSnapshot()[RateLimitStreamKey{
+		Endpoint:     metadata.Endpoint,
+		Side:         metadata.Side,
+		TrafficClass: metadata.TrafficClass,
+		Path:         metadata.Path,
+		Dimension:    RateLimitOps,
+	}]
+	if got.Responses != 0 || got.TransportFailures != 1 {
+		t.Fatalf("transport counts: got %+v", got)
+	}
+}
+
+func TestRateLimitRoundTripperRecordsAttemptAndPreservesBody(t *testing.T) {
+	const errorBody = `<Error><Code>SlowDown</Code><Message>reduce request rate</Message></Error>`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, errorBody)
+	}))
+	defer server.Close()
+
+	accounting := NewRateLimitAccounting()
+	ctx := WithRateLimitAccounting(context.Background(), accounting)
+	ctx, err := WithRateLimitAttempt(ctx, RateLimitAttemptMetadata{
+		Endpoint:     "s3.example.test/bucket",
+		Side:         RateLimitSource,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitClientSideCopy,
+		Operation:    "GetObject",
+		Ops:          1,
+	}, RateLimitClassificationContext{Side: RateLimitSource, Provider: RateLimitProviderS3})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := NewRateLimitRoundTripper(nil).RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	gotBody, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBody) != errorBody {
+		t.Fatalf("response body: got %q, want %q", gotBody, errorBody)
+	}
+
+	counts := accounting.ResponseSnapshot()[RateLimitStreamKey{
+		Endpoint:     "s3.example.test/bucket",
+		Side:         RateLimitSource,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitClientSideCopy,
+		Dimension:    RateLimitOps,
+	}]
+	if counts != (RateLimitResponseCounts{Responses: 1, Throttles: 1}) {
+		t.Fatalf("response counts: got %+v", counts)
+	}
+}
+
+func TestRateLimitEndpointIdentityDoesNotRetainPathOrQuery(t *testing.T) {
+	got := RateLimitEndpointIdentity("https://Account.blob.core.windows.net/container/blob?sig=secret#fragment")
+	if got != "account.blob.core.windows.net" {
+		t.Fatalf("endpoint identity: got %q", got)
+	}
+}
+
+func TestRateLimitS3PrefixIsAWSOnly(t *testing.T) {
+	tests := []struct {
+		provider S3ProviderKind
+		object   string
+		want     string
+	}{
+		{S3ProviderAWS, "logs/2026/part-1", "logs/"},
+		{S3ProviderAWS, "root-object", ""},
+		{S3ProviderGoogle, "logs/2026/part-1", ""},
+		{S3ProviderOnPrem, "logs/2026/part-1", ""},
+	}
+	for _, test := range tests {
+		if got := RateLimitS3Prefix(test.provider, test.object); got != test.want {
+			t.Errorf("provider %s, object %q: got prefix %q, want %q", test.provider, test.object, got, test.want)
+		}
+	}
+}
+
+func TestClassifyAzureFilesThrottle(t *testing.T) {
+	tests := []struct {
+		name       string
+		statusCode int
+		message    string
+		want       ThrottleKind
+	}{
+		{"success", http.StatusOK, "", ThrottleNone},
+		{"iops", http.StatusTooManyRequests, "Operations per second is over the account limit.", ThrottleIops},
+		{"egress", http.StatusServiceUnavailable, "Egress is over the account limit.", ThrottleBandwidth},
+		{"ingress", http.StatusTooManyRequests, "Ingress is over the account limit.", ThrottleBandwidth},
+		{"unknown", http.StatusServiceUnavailable, "Server busy.", ThrottleUnknown},
+		{"unknown empty", http.StatusTooManyRequests, "", ThrottleUnknown},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := ClassifyAzureFilesThrottle(test.statusCode, test.message); got != test.want {
+				t.Fatalf("classification: got %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestRateLimitAccountingSeparatesResponseStreamsAndWork(t *testing.T) {
+	accounting := NewRateLimitAccounting()
+	copyStream := RateLimitStreamKey{
+		Endpoint:     "account-a",
+		Side:         RateLimitTarget,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitServerSideCopy,
+		Dimension:    RateLimitBandwidth,
+	}
+	listingStream := RateLimitStreamKey{
+		Endpoint:     "account-a",
+		Side:         RateLimitSource,
+		TrafficClass: RateLimitEnumeration,
+		Path:         RateLimitDirectListing,
+		Dimension:    RateLimitOps,
+	}
+
+	for _, outcome := range []RateLimitOutcome{
+		RateLimitOutcomeSuccess,
+		RateLimitOutcomeFailure,
+		RateLimitOutcomeThrottle,
+		RateLimitOutcomeUnknown,
+		RateLimitOutcomeTransportFailure,
+	} {
+		if err := accounting.RecordResponse(copyStream, outcome); err != nil {
+			t.Fatalf("RecordResponse(%d): %v", outcome, err)
+		}
+	}
+	if err := accounting.RecordResponse(listingStream, RateLimitOutcomeThrottle); err != nil {
+		t.Fatalf("RecordResponse(listing): %v", err)
+	}
+
+	if err := accounting.RecordOfferedWork(RateLimitWorkKey{Dimension: RateLimitWorkBandwidth}, 8*1024*1024); err != nil {
+		t.Fatalf("RecordOfferedWork(bytes): %v", err)
+	}
+	if err := accounting.RecordGoodput(RateLimitWorkKey{Dimension: RateLimitWorkBandwidth}, 8*1024*1024); err != nil {
+		t.Fatalf("RecordGoodput(bytes): %v", err)
+	}
+	if err := accounting.RecordOfferedWork(RateLimitWorkKey{Dimension: RateLimitWorkOps}, 2); err != nil {
+		t.Fatalf("RecordOfferedWork(ops): %v", err)
+	}
+	if err := accounting.RecordGoodput(RateLimitWorkKey{Dimension: RateLimitWorkPrefix, Prefix: "hot/"}, 1); err != nil {
+		t.Fatalf("RecordGoodput(prefix): %v", err)
+	}
+
+	responses := accounting.ResponseSnapshot()
+	if got, want := responses[copyStream], (RateLimitResponseCounts{
+		Responses:         3,
+		Successes:         1,
+		Throttles:         1,
+		Unknown:           1,
+		TransportFailures: 1,
+	}); got != want {
+		t.Fatalf("copy response counts: got %+v, want %+v", got, want)
+	}
+	if got, want := responses[listingStream], (RateLimitResponseCounts{Responses: 1, Throttles: 1}); got != want {
+		t.Fatalf("listing response counts: got %+v, want %+v", got, want)
+	}
+
+	work := accounting.WorkSnapshot()
+	if got, want := work[RateLimitWorkKey{Dimension: RateLimitWorkBandwidth}],
+		(RateLimitWorkCounts{OfferedUnits: 8 * 1024 * 1024, GoodputUnits: 8 * 1024 * 1024}); got != want {
+		t.Fatalf("bandwidth work counts: got %+v, want %+v", got, want)
+	}
+	if got, want := work[RateLimitWorkKey{Dimension: RateLimitWorkOps}],
+		(RateLimitWorkCounts{OfferedUnits: 2}); got != want {
+		t.Fatalf("ops work counts: got %+v, want %+v", got, want)
+	}
+}
+
+func TestRateLimitAccountingRejectsInvalidInputWithoutRecording(t *testing.T) {
+	accounting := NewRateLimitAccounting()
+	validStream := RateLimitStreamKey{
+		Endpoint:     "account-a",
+		Side:         RateLimitTarget,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitServerSideCopy,
+		Dimension:    RateLimitBandwidth,
+	}
+
+	if err := accounting.RecordResponse(validStream, RateLimitOutcome(0)); err == nil {
+		t.Fatal("invalid response outcome was accepted")
+	}
+	if err := accounting.RecordResponse(RateLimitStreamKey{}, RateLimitOutcomeSuccess); err == nil {
+		t.Fatal("invalid response stream was accepted")
+	}
+	if err := accounting.RecordOfferedWork(RateLimitWorkKey{Dimension: RateLimitWorkOps}, -1); err == nil {
+		t.Fatal("negative work units were accepted")
+	}
+	if err := accounting.RecordGoodput(RateLimitWorkKey{Dimension: RateLimitWorkPrefix}, 1); err == nil {
+		t.Fatal("prefix work without a prefix was accepted")
+	}
+	if len(accounting.ResponseSnapshot()) != 0 || len(accounting.WorkSnapshot()) != 0 {
+		t.Fatal("invalid inputs changed accounting state")
+	}
+}
+
+func TestRateLimitAttemptMetadataValidation(t *testing.T) {
+	valid := RateLimitAttemptMetadata{
+		Endpoint:     "account-a",
+		Side:         RateLimitTarget,
+		TrafficClass: RateLimitEnumeration,
+		Path:         RateLimitDirectListing,
+		Operation:    "ListBlobs",
+		Ops:          1,
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid metadata rejected: %v", err)
+	}
+
+	invalid := valid
+	invalid.Bytes = -1
+	if err := invalid.Validate(); err == nil {
+		t.Fatal("negative attempt cost was accepted")
+	}
+}
+
+func TestRateLimitAccountingConcurrentUpdates(t *testing.T) {
+	accounting := NewRateLimitAccounting()
+	key := RateLimitStreamKey{
+		Endpoint:     "account-a",
+		Side:         RateLimitTarget,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitServerSideCopy,
+		Dimension:    RateLimitOps,
+	}
+	const workers = 8
+	const updates = 100
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range updates {
+				if err := accounting.RecordResponse(key, RateLimitOutcomeSuccess); err != nil {
+					t.Errorf("RecordResponse: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got, want := accounting.ResponseSnapshot()[key].Successes, uint64(workers*updates); got != want {
+		t.Fatalf("concurrent success count: got %d, want %d", got, want)
+	}
+}
+
+func TestRateLimitResponseBodyRestorationUsesOriginalReader(t *testing.T) {
+	body := bytes.NewBufferString("payload")
+	response := &http.Response{StatusCode: http.StatusInternalServerError, Header: make(http.Header), Body: io.NopCloser(body)}
+	if _, err := ParseRateLimitHTTPResponse(response); err != nil {
+		t.Fatalf("ParseRateLimitHTTPResponse returned error: %v", err)
+	}
+	got, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatalf("read restored body: %v", err)
+	}
+	if string(got) != "payload" {
+		t.Fatalf("restored body: got %q", got)
+	}
+}

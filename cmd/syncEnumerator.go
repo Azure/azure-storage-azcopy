@@ -67,6 +67,7 @@ func NewSyncEnumeratorOptions(errorChannelSize int, options *SyncOrchestratorOpt
 // -------------------------------------- Implemented Enumerators -------------------------------------- \\
 
 func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOptions *SyncEnumeratorOptions) (enumerator *syncEnumerator, err error) {
+	ctx = ensureRateLimitAccounting(ctx)
 	if err := common.VerifyIsURLResolvable(cca.source.Value); cca.fromTo.From().IsRemote() && err != nil {
 		return nil, fmt.Errorf("failed to resolve source: %w", err)
 	}

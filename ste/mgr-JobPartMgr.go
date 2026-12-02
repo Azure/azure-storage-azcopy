@@ -115,7 +115,7 @@ func NewClientOptions(retry policy.RetryOptions, telemetry policy.TelemetryOptio
 
 	// newAzureFilesThrottlePolicy feeds Azure Files 429/503 responses into the
 	// per-share dual-resource controller's fast reactive path (no-op otherwise).
-	perRetryPolicies := []policy.Policy{newRetryNotificationPolicy(), newLogPolicy(log), newStatsPolicy(), newAzureFilesThrottlePolicy(),
+	perRetryPolicies := []policy.Policy{newRetryNotificationPolicy(), newLogPolicy(log), newStatsPolicy(), newAzureFilesThrottlePolicy(), newRateLimitObservationPolicy(),
 		NewTokenReauthPolicy(targetAuth, NewTokenReauthPolicyOptions{srcAuth}), // these will resolve to nil
 		NewSourceAuthPolicy(srcCred)}
 

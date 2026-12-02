@@ -55,7 +55,15 @@ func (t *s3ServiceTraverser) IsDirectory(isSource bool) (bool, error) {
 func (t *s3ServiceTraverser) listContainers() ([]string, error) {
 	if len(t.cachedBuckets) == 0 {
 		bucketList := make([]string, 0)
-		bucketInfo, err := t.s3Client.ListBuckets(t.ctx)
+		listCtx := withEnumerationRateLimitAttempt(
+			t.ctx,
+			common.RateLimitS3EndpointIdentity(t.s3URL.Endpoint, ""),
+			common.RateLimitSource,
+			common.RateLimitProviderS3,
+			"ListBuckets",
+			"",
+		)
+		bucketInfo, err := t.s3Client.ListBuckets(listCtx)
 		if err == nil {
 			for _, v := range bucketInfo {
 				// Match a pattern for the bucket name and the bucket name only

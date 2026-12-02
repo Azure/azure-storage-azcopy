@@ -156,7 +156,8 @@ func (c *urlToBlockBlobCopier) generatePutBlockFromURL(id common.ChunkID, blockI
 			options.FileRequestIntent = &fileIntent
 		}
 
-		_, err = c.destBlockBlobClient.StageBlockFromURL(c.jptm.Context(), encodedBlockID, c.srcURL, options)
+		ctx := withBlobCopyRateLimitAttempt(c.jptm, "StageBlockFromURL", common.RateLimitServerSideCopy, adjustedChunkSize)
+		_, err = c.destBlockBlobClient.StageBlockFromURL(ctx, encodedBlockID, c.srcURL, options)
 
 		if err != nil {
 			c.jptm.FailActiveSend("Staging block from URL", err)
@@ -213,7 +214,8 @@ func (c *urlToBlockBlobCopier) generateStartPutBlobFromURL(id common.ChunkID, bl
 			fileRequestIntent := blob.FileRequestIntentTypeBackup
 			options.FileRequestIntent = &fileRequestIntent
 		}
-		_, err = c.destBlockBlobClient.UploadBlobFromURL(c.jptm.Context(), c.srcURL, options)
+		ctx := withBlobCopyRateLimitAttempt(c.jptm, "UploadBlobFromURL", common.RateLimitServerSideCopy, adjustedChunkSize)
+		_, err = c.destBlockBlobClient.UploadBlobFromURL(ctx, c.srcURL, options)
 
 		if err != nil {
 			c.jptm.FailActiveSend(ternary.Iff(len(blobTags) > 0, "Committing block list (with tags)", "Committing block list"), err)

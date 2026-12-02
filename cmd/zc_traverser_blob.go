@@ -174,7 +174,7 @@ func (t *blobTraverser) IsDirectory(isSource bool) (isDirectory bool, err error)
 			// If it's a container, let's ensure that container exists. Listing is a safe assumption to be valid, because how else would we enumerate?
 			containerClient := t.serviceClient.NewContainerClient(blobURLParts.ContainerName)
 			p := containerClient.NewListBlobsFlatPager(nil)
-			_, err = p.NextPage(t.ctx)
+			_, err = p.NextPage(t.blobListingAttemptContext(t.ctx, "", "ListBlobs"))
 
 			if bloberror.HasCode(err, bloberror.AuthorizationPermissionMismatch) {
 				// Maybe we don't have the ability to list? Can we get container properties as a fallback?
@@ -207,7 +207,7 @@ func (t *blobTraverser) IsDirectory(isSource bool) (isDirectory bool, err error)
 	searchPrefix := strings.TrimSuffix(blobURLParts.BlobName, common.AZCOPY_PATH_SEPARATOR_STRING) + common.AZCOPY_PATH_SEPARATOR_STRING
 	maxResults := int32(1)
 	pager := containerClient.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{Prefix: &searchPrefix, MaxResults: &maxResults})
-	resp, err := pager.NextPage(t.ctx)
+	resp, err := pager.NextPage(t.blobListingAttemptContext(t.ctx, searchPrefix, "ListBlobs"))
 	if err != nil {
 		if azcopyScanningLogger != nil {
 			msg := fmt.Sprintf("Failed to check if the destination is a folder or a file (Azure Files). Assuming the destination is a file: %s", err)
@@ -438,6 +438,21 @@ func (t *blobTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 	return t.serialList(containerClient, blobURLParts.ContainerName, searchPrefix, extraSearchPrefix, preprocessor, processor, filters)
 }
 
+func (t *blobTraverser) blobListingAttemptContext(ctx context.Context, prefix, operation string) context.Context {
+	side := common.RateLimitSource
+	if t.isSyncDestination {
+		side = common.RateLimitTarget
+	}
+	return withEnumerationRateLimitAttempt(
+		ctx,
+		common.RateLimitEndpointIdentity(t.rawURL),
+		side,
+		common.RateLimitProviderAzureBlob,
+		operation,
+		prefix,
+	)
+}
+
 func (t *blobTraverser) parallelList(containerClient *container.Client, containerName string, searchPrefix string,
 	extraSearchPrefix string, preprocessor objectMorpher, processor objectProcessor, filters []ObjectFilter) error {
 	emptyPrefix := true
@@ -458,7 +473,7 @@ func (t *blobTraverser) parallelList(containerClient *container.Client, containe
 		// done in its own producer (folders-only heap), so the traverser does no per-page sorting.
 
 		for pager.More() {
-			lResp, err := pager.NextPage(t.ctx)
+			lResp, err := pager.NextPage(t.blobListingAttemptContext(t.ctx, currentDirPath, "ListBlobsHierarchy"))
 			if err != nil {
 				return fmt.Errorf("cannot list files due to reason %s", err)
 			}
@@ -838,7 +853,7 @@ func (t *blobTraverser) serialListRange(containerClient *container.Client, conta
 	// TODO optimize for the case where recursive is off
 	prefix := searchPrefix + extraSearchPrefix
 	responseFormat := container.StorageResponseFormatAuto
-	listCtx := t.ctx
+	listCtx := t.blobListingAttemptContext(t.ctx, prefix, "ListBlobsFlat")
 	if buildmode.HighPerf() {
 		listCtx = context.WithValue(listCtx, flatListPoolKey{}, struct{}{})
 	}

@@ -51,11 +51,15 @@ func (azureFilesThrottlePolicy) Do(req *policy.Request) (*http.Response, error) 
 		return response, err // not an Azure Files request
 	}
 
-	// Only read the (short XML error) body on throttle responses; successes are
-	// reported as ThrottleNone so the controller can track the success ratio.
+	// Only parse throttle response bodies; successes are reported as
+	// ThrottleNone so the controller can track the success ratio.
 	var body string
-	if response.StatusCode == http.StatusServiceUnavailable || response.StatusCode == http.StatusTooManyRequests {
-		body = transparentlyReadBody(response)
+	if isAzureFilesThrottleResponse(response.StatusCode) {
+		parsed, parseErr := common.ParseRateLimitHTTPResponse(response)
+		body = parsed.RawErrorBody
+		if parseErr != nil {
+			common.LogRateLimitObservationError(nil, "Azure Files throttle response parsing", req.Raw().Method, parseErr)
+		}
 	}
 
 	// Classify here (Azure Files-specific) and hand the controller a neutral kind.

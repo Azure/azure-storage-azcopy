@@ -150,7 +150,7 @@ func createS3ClientForPrivateNetwork(credInfo CredentialInfo, cred *credentials.
 	client, err := minio.New(minioEndpoint, &minio.Options{
 		Creds:        minioCred,
 		Secure:       true,
-		Transport:    transport,
+		Transport:    NewRateLimitRoundTripper(transport),
 		Region:       credInfo.S3CredentialInfo.Region,
 		BucketLookup: bucketLookup,
 	})
@@ -188,7 +188,7 @@ func CreateS3ClientFromProvider(credInfo CredentialInfo) (*minio.Client, error) 
 	fmt.Println("Creating S3 Client for public access")
 	cred := credentials.New(credInfo.S3CredentialInfo.Provider)
 	bucketLookup := getS3BucketLookup(credInfo.S3CredentialInfo.Endpoint)
-	s3Client, err := minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: cred, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup})
+	s3Client, err := minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: cred, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup, Transport: NewRateLimitRoundTripper(nil)})
 	return s3Client, err
 }
 
@@ -200,7 +200,7 @@ func CreateS3Client(ctx context.Context, credInfo CredentialInfo, option Credent
 
 	if credInfo.CredentialType == enum.ECredentialType.S3PublicBucket() {
 		cred := credentials.NewStatic("", "", "", credentials.SignatureAnonymous)
-		return minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: cred, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup})
+		return minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: cred, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup, Transport: NewRateLimitRoundTripper(nil)})
 	}
 	//support custom credential provider
 	if credInfo.S3CredentialInfo.Provider != nil {
@@ -218,7 +218,7 @@ func CreateS3Client(ctx context.Context, credInfo CredentialInfo, option Credent
 		s3Client, err := createS3ClientForPrivateNetwork(credInfo, credential)
 		return s3Client, err
 	}
-	s3Client, err := minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: credential, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup})
+	s3Client, err := minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: credential, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup, Transport: NewRateLimitRoundTripper(nil)})
 
 	if logger != nil {
 		s3Client.TraceOn(NewS3HTTPTraceLogger(logger, LogDebug))

@@ -222,7 +222,14 @@ func (p *s3SourceInfoProvider) GetObjectRange(offset, length int64) (io.ReadClos
 		options.Set("Range", *r)
 	}
 
-	ctx := context.Background()
+	ctx := withS3CopyReadRateLimitAttempt(
+		context.WithoutCancel(p.jptm.Context()),
+		common.RateLimitS3EndpointIdentity(p.s3URLPart.Endpoint, p.s3URLPart.BucketName),
+		p.s3URLPart.ProviderKind(),
+		"GetObject",
+		p.s3URLPart.ObjectKey,
+		length,
+	)
 	// Get the object with the specified range
 	body, err := p.s3Client.GetObject(ctx, p.s3URLPart.BucketName, p.s3URLPart.ObjectKey, options)
 	if err != nil {
@@ -240,7 +247,15 @@ func (p *s3SourceInfoProvider) GetMD5(offset, count int64) ([]byte, error) {
 	}
 
 	// s3 does not support getting range md5
-	body, err := p.s3Client.GetObject(context.Background(), p.s3URLPart.BucketName, p.s3URLPart.ObjectKey, options)
+	ctx := withS3CopyReadRateLimitAttempt(
+		context.WithoutCancel(p.jptm.Context()),
+		common.RateLimitS3EndpointIdentity(p.s3URLPart.Endpoint, p.s3URLPart.BucketName),
+		p.s3URLPart.ProviderKind(),
+		"GetObjectForMD5",
+		p.s3URLPart.ObjectKey,
+		count,
+	)
+	body, err := p.s3Client.GetObject(ctx, p.s3URLPart.BucketName, p.s3URLPart.ObjectKey, options)
 	if err != nil {
 		return nil, err
 	}

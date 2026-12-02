@@ -68,7 +68,10 @@ func (u *azureFileUploader) GenerateUploadFunc(id common.ChunkID, blockIndex int
 		// upload the byte range represented by this chunk
 		jptm.LogChunkStatus(id, common.EWaitReason.Body())
 		body := newPacedRequestBody(u.ctx, reader, u.pacer)
-		_, err := u.getFileClient().UploadRange(u.ctx, id.OffsetInFile(), body, nil)
+		ctx := withAzureFilesRateLimitAttempt(
+			u.ctx, u.jptm, "UploadRange", common.RateLimitClientSideCopy, id.Length(),
+		)
+		_, err := u.getFileClient().UploadRange(ctx, id.OffsetInFile(), body, nil)
 		if err != nil {
 			jptm.FailActiveUpload("Uploading range", err)
 			return

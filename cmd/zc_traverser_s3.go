@@ -216,6 +216,7 @@ func (t *s3Traverser) Traverse(preprocessor objectMorpher, processor objectProce
 	// Ignore *s in URLs and treat them as normal characters
 	// This is because * is both a valid URL path character and a valid portion of an object key in S3.
 	searchPrefix := t.s3URLParts.ObjectKey
+	listingPrefix := common.RateLimitS3Prefix(providerKind, searchPrefix)
 
 	// The traverser emits objects in raw S3 listing order (files and sub-dirs as ListObjects
 	// returns them) via processOne — it does NO per-level buffering. Any ordering the streaming
@@ -242,7 +243,15 @@ func (t *s3Traverser) Traverse(preprocessor objectMorpher, processor objectProce
 
 	// It's a bucket or virtual directory.
 	listObjectOptions := minio.ListObjectsOptions{Prefix: searchPrefix, Recursive: t.recursive}
-	for objectInfo := range t.s3Client.ListObjects(t.ctx, t.s3URLParts.BucketName, listObjectOptions) {
+	listCtx := withEnumerationRateLimitAttempt(
+		t.ctx,
+		common.RateLimitS3EndpointIdentity(t.s3URLParts.Endpoint, t.s3URLParts.BucketName),
+		common.RateLimitSource,
+		common.RateLimitProviderS3,
+		"ListObjects",
+		listingPrefix,
+	)
+	for objectInfo := range t.s3Client.ListObjects(listCtx, t.s3URLParts.BucketName, listObjectOptions) {
 		// re-join the unescaped path.
 		relativePath := strings.TrimPrefix(objectInfo.Key, searchPrefix)
 

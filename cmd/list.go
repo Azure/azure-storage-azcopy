@@ -136,7 +136,7 @@ func (raw rawListCmdArgs) cook() (cookedListCmdArgs, error) {
 	// Only support listing for Azure locations
 	switch cooked.location {
 	case common.ELocation.Blob():
-	case common.ELocation.File(),common.ELocation.FileNFS():
+	case common.ELocation.File(), common.ELocation.FileNFS():
 	case common.ELocation.BlobFS():
 		break
 	default:
@@ -232,6 +232,7 @@ func init() {
 // handleListContainerCommand handles the list container command
 func (cooked cookedListCmdArgs) handleListContainerCommand() (err error) {
 	ctx := context.WithValue(context.TODO(), ste.ServiceAPIVersionOverride, ste.DefaultServiceApiVersion)
+	ctx = ensureRateLimitAccounting(ctx)
 
 	var credentialInfo cred.CredentialInfo
 
