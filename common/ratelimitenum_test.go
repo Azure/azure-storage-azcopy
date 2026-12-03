@@ -25,6 +25,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -2074,5 +2075,445 @@ func TestRateLimitResponseBodyRestorationUsesOriginalReader(t *testing.T) {
 	}
 	if string(got) != "payload" {
 		t.Fatalf("restored body: got %q", got)
+	}
+}
+
+type adaptiveTestStream struct {
+	stream   RateLimitStreamKey
+	provider RateLimitProvider
+	work     RateLimitWorkKey
+}
+
+func newAdaptiveTestStream(dimension RateLimitDimension) adaptiveTestStream {
+	stream := RateLimitStreamKey{
+		Endpoint:     "target.blob.core.windows.net",
+		Side:         RateLimitTarget,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitClientSideCopy,
+		Dimension:    dimension,
+	}
+	return adaptiveTestStream{
+		stream:   stream,
+		provider: RateLimitProviderAzureBlob,
+		work: RateLimitWorkKey{
+			Endpoint:     stream.Endpoint,
+			Side:         stream.Side,
+			TrafficClass: stream.TrafficClass,
+			Path:         stream.Path,
+			Dimension:    RateLimitWorkBandwidth,
+		},
+	}
+}
+
+// newAdaptiveTestAccounting uses scripted random draws (0 once exhausted) and a
+// fixed admission clock so controller decisions are deterministic.
+func newAdaptiveTestAccounting(mode RateLimitAdaptiveMode, draws ...float64) *RateLimitAccounting {
+	accounting := NewRateLimitAccounting()
+	accounting.adaptive = newRateLimitAdaptive(mode, func() float64 {
+		if len(draws) == 0 {
+			return 0
+		}
+		draw := draws[0]
+		draws = draws[1:]
+		return draw
+	})
+	accounting.adaptive.logf = func(string) {}
+	accounting.adaptive.clock = func() time.Time { return time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC) }
+	return accounting
+}
+
+// recordAdaptiveTestResponses records total responses at at; the first
+// throttles are throttles and each response offers units of work.
+func recordAdaptiveTestResponses(t *testing.T, accounting *RateLimitAccounting, s adaptiveTestStream, units uint64, total, throttles int, at time.Time) {
+	t.Helper()
+	ref := rateLimitEvidenceKey{stream: s.stream, shard: rateLimitEvidenceShardIndex(s.stream), provider: s.provider}
+	for i := 0; i < total; i++ {
+		outcome, goodput := RateLimitOutcomeSuccess, units
+		if i < throttles {
+			outcome, goodput = RateLimitOutcomeThrottle, 0
+		}
+		var work []rateLimitWorkDelta
+		if units > 0 {
+			work = []rateLimitWorkDelta{{key: s.work, offered: units, goodput: goodput}}
+		}
+		sample := rateLimitResponseSample{key: s.stream, evidenceKey: ref, outcome: outcome}
+		if err := accounting.recordResponseSamples([]rateLimitResponseSample{sample}, at, work); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func adaptiveTestTick(accounting *RateLimitAccounting, now time.Time) {
+	accounting.AdvanceRateLimitEvidence(now)
+	accounting.adaptive.tick(accounting, now)
+}
+
+func assertRateLimitRate(t *testing.T, name string, got, want float64) {
+	t.Helper()
+	if math.Abs(got-want) > 1 {
+		t.Fatalf("%s: got %.1f, want %.1f", name, got, want)
+	}
+}
+
+func TestParseRateLimitAdaptiveMode(t *testing.T) {
+	for _, test := range []struct {
+		value   string
+		want    RateLimitAdaptiveMode
+		wantErr bool
+	}{
+		{"", RateLimitAdaptiveOff, false},
+		{"off", RateLimitAdaptiveOff, false},
+		{" Shadow ", RateLimitAdaptiveShadow, false},
+		{"ENFORCE", RateLimitAdaptiveEnforce, false},
+		{"on", RateLimitAdaptiveOff, true},
+	} {
+		got, err := ParseRateLimitAdaptiveMode(test.value)
+		if got != test.want || (err != nil) != test.wantErr {
+			t.Errorf("ParseRateLimitAdaptiveMode(%q) = %q, %v", test.value, got, err)
+		}
+	}
+	if NewRateLimitAccounting().RateLimitAdaptiveSnapshot().Mode != RateLimitAdaptiveOff {
+		t.Fatal("default accounting must keep adaptive control off")
+	}
+}
+
+func TestRateLimitAdaptiveTripRequiresSufficientPoolAndSeverity(t *testing.T) {
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	s := newAdaptiveTestStream(RateLimitBandwidth)
+
+	t.Run("19 responses with 3 throttles are insufficient", func(t *testing.T) {
+		accounting := newAdaptiveTestAccounting(RateLimitAdaptiveShadow)
+		recordAdaptiveTestResponses(t, accounting, s, 10e6, 19, 3, start.Add(100*time.Millisecond))
+		for second := 1; second <= 6; second++ {
+			adaptiveTestTick(accounting, start.Add(time.Duration(second)*time.Second))
+		}
+		if accounting.adaptive.bandwidth.capped {
+			t.Fatal("an insufficient pool must not trip the controller")
+		}
+	})
+
+	t.Run("20 responses with 3 throttles over 3 seconds trip severely", func(t *testing.T) {
+		accounting := newAdaptiveTestAccounting(RateLimitAdaptiveShadow)
+		for second, batch := range []int{7, 7, 6} {
+			at := start.Add(time.Duration(second)*time.Second + 100*time.Millisecond)
+			recordAdaptiveTestResponses(t, accounting, s, 10e6, batch, 1, at)
+			adaptiveTestTick(accounting, start.Add(time.Duration(second+1)*time.Second))
+		}
+		c := accounting.adaptive.bandwidth
+		if !c.capped || c.trips != 1 {
+			t.Fatalf("expected one trip, got capped=%v trips=%d", c.capped, c.trips)
+		}
+		goodput := 17 * 10e6 / 3
+		assertRateLimitRate(t, "severe seed", c.rate, 0.95*goodput)
+		assertRateLimitRate(t, "wmax", c.wmax, goodput)
+	})
+
+	t.Run("one second above 50 percent trips and zero goodput uses the floor", func(t *testing.T) {
+		accounting := newAdaptiveTestAccounting(RateLimitAdaptiveShadow)
+		recordAdaptiveTestResponses(t, accounting, s, 10e6, 20, 20, start.Add(100*time.Millisecond))
+		adaptiveTestTick(accounting, start.Add(time.Second))
+		c := accounting.adaptive.bandwidth
+		if !c.capped {
+			t.Fatal("a >50% pool must fast-trip")
+		}
+		assertRateLimitRate(t, "floor seed", c.rate, rateLimitAdaptiveBandwidthFloor)
+		assertRateLimitRate(t, "floor wmax", c.wmax, rateLimitAdaptiveBandwidthFloor)
+	})
+
+	t.Run("sustained mild throttling trips after 24 covered seconds", func(t *testing.T) {
+		accounting := newAdaptiveTestAccounting(RateLimitAdaptiveShadow)
+		for second := 0; second < 24; second++ {
+			if accounting.adaptive.bandwidth.capped {
+				t.Fatalf("tripped after only %d covered seconds", second)
+			}
+			recordAdaptiveTestResponses(t, accounting, s, 1e6, 100, 3, start.Add(time.Duration(second)*time.Second+100*time.Millisecond))
+			adaptiveTestTick(accounting, start.Add(time.Duration(second+1)*time.Second))
+		}
+		c := accounting.adaptive.bandwidth
+		if !c.capped {
+			t.Fatal("24 covered seconds must trip the sustained gate")
+		}
+		assertRateLimitRate(t, "non-severe seed", c.rate, 100e6*0.9)
+	})
+
+	t.Run("incomplete work history defers the trip", func(t *testing.T) {
+		accounting := newAdaptiveTestAccounting(RateLimitAdaptiveShadow)
+		// Evidence without work leaves the pool's first second outside history.
+		for i := 0; i < 20; i++ {
+			if err := accounting.RecordResponseAt(s.stream, RateLimitOutcomeThrottle, start.Add(100*time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		accounting.workHistory = newRateLimitWorkHistory()
+		adaptiveTestTick(accounting, start.Add(time.Second))
+		c := accounting.adaptive.bandwidth
+		if c.capped || c.deferrals != 1 {
+			t.Fatalf("expected a deferred trip, got capped=%v deferrals=%d", c.capped, c.deferrals)
+		}
+	})
+}
+
+func TestRateLimitAdaptiveDecreaseIsProbabilisticGuardedAndDebounced(t *testing.T) {
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	bandwidth := newAdaptiveTestStream(RateLimitBandwidth)
+	egress := newAdaptiveTestStream(RateLimitEgress)
+	// Draws: trip jitter, then a 2% cut (0.3 < 0.4), then a 2% no-cut (0.7).
+	accounting := newAdaptiveTestAccounting(RateLimitAdaptiveEnforce, 0, 0.3, 0.7)
+	c := accounting.adaptive.bandwidth
+
+	recordAdaptiveTestResponses(t, accounting, bandwidth, 50e6, 20, 11, start.Add(100*time.Millisecond))
+	adaptiveTestTick(accounting, start.Add(time.Second))
+	assertRateLimitRate(t, "trip rate", c.rate, 0.95*9*50e6)
+	assertRateLimitRate(t, "enforced bucket", c.bucket.rate(), c.rate)
+
+	recordAdaptiveTestResponses(t, accounting, bandwidth, 2e6, 200, 4, start.Add(time.Second+100*time.Millisecond))
+	recordAdaptiveTestResponses(t, accounting, egress, 0, 10, 0, start.Add(time.Second+200*time.Millisecond))
+	adaptiveTestTick(accounting, start.Add(2*time.Second))
+	if c.decreases != 1 || c.quietNeeded != 10 {
+		t.Fatalf("expected a selected 2%% cut, got decreases=%d quietNeeded=%d", c.decreases, c.quietNeeded)
+	}
+	assertRateLimitRate(t, "mild cut", c.rate, 400e6*0.9)
+	assertRateLimitRate(t, "wmax is goodput", c.wmax, 196*2e6)
+
+	// The egress pool started before the cut, so it is the same congestion event.
+	recordAdaptiveTestResponses(t, accounting, egress, 0, 10, 3, start.Add(2*time.Second+100*time.Millisecond))
+	adaptiveTestTick(accounting, start.Add(3*time.Second))
+	if c.decreases != 1 || c.debounced != 1 || c.quiet != 0 {
+		t.Fatalf("expected debounce, got decreases=%d debounced=%d quiet=%d", c.decreases, c.debounced, c.quiet)
+	}
+
+	recordAdaptiveTestResponses(t, accounting, bandwidth, 2e6, 200, 4, start.Add(3*time.Second+100*time.Millisecond))
+	adaptiveTestTick(accounting, start.Add(4*time.Second))
+	if c.decreases != 1 || !strings.HasPrefix(c.lastDecision, "no-cut") {
+		t.Fatalf("expected an unselected 2%% cut, got decreases=%d decision=%q", c.decreases, c.lastDecision)
+	}
+	assertRateLimitRate(t, "unchanged rate", c.rate, 400e6*0.9)
+
+	// A severe pool whose goodput exceeds the current rate must not raise it.
+	recordAdaptiveTestResponses(t, accounting, bandwidth, 100e6, 20, 3, start.Add(4*time.Second+100*time.Millisecond))
+	adaptiveTestTick(accounting, start.Add(5*time.Second))
+	if c.decreases != 2 {
+		t.Fatalf("expected a severe cut, got decreases=%d", c.decreases)
+	}
+	assertRateLimitRate(t, "no increase on decrease", c.rate, 400e6*0.9)
+}
+
+func TestRateLimitAdaptiveRecoveryProbeAndAntiWindup(t *testing.T) {
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	s := newAdaptiveTestStream(RateLimitBandwidth)
+	accounting := newAdaptiveTestAccounting(RateLimitAdaptiveEnforce)
+	c := accounting.adaptive.bandwidth
+	feed := func(second int, units uint64) {
+		recordAdaptiveTestResponses(t, accounting, s, units, 20, 0, start.Add(time.Duration(second)*time.Second+100*time.Millisecond))
+		adaptiveTestTick(accounting, start.Add(time.Duration(second+1)*time.Second))
+	}
+	for second := 0; second < 5; second++ {
+		feed(second, 30e6)
+	}
+	c.capped, c.rate, c.wmax, c.uncapQuiet = true, 570e6, 600e6, 1000
+	c.quietFrom = start.Add(5 * time.Second)
+
+	// Additive recovery: max(5 MB/s, 40 MB/s × (1 − rate/wmax)) per tick.
+	for i, want := range []float64{575e6, 580e6, 585e6, 590e6, 595e6, 600e6} {
+		feed(5+i, 30e6)
+		assertRateLimitRate(t, "additive recovery", c.rate, want)
+	}
+	// At wmax with quiet ≥ quietNeeded, probe ×1.1 up to 1.25 × offered.
+	for i, want := range []float64{660e6, 726e6, 750e6} {
+		feed(11+i, 30e6)
+		assertRateLimitRate(t, "probe", c.rate, want)
+	}
+	if c.probes != 3 || c.quiet != 9 {
+		t.Fatalf("expected 3 probes after 9 quiet seconds, got probes=%d quiet=%d", c.probes, c.quiet)
+	}
+	assertRateLimitRate(t, "enforced bucket", c.bucket.rate(), 750e6)
+
+	// Anti-windup follows offered load down when the worker supplies less work.
+	for second := 14; second < 19; second++ {
+		feed(second, 1e6)
+	}
+	assertRateLimitRate(t, "anti-windup", c.rate, 1.25*20e6)
+}
+
+func TestRateLimitAdaptivePendingPoolsDelayUncap(t *testing.T) {
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	s := newAdaptiveTestStream(RateLimitBandwidth)
+	accounting := newAdaptiveTestAccounting(RateLimitAdaptiveEnforce)
+	c := accounting.adaptive.bandwidth
+	c.capped, c.rate, c.wmax, c.uncapQuiet, c.quiet = true, 50e6, 50e6, 10, 9
+	c.bucket.setRate(c.rate, start)
+	c.quietFrom = start
+
+	ref := []rateLimitEvidenceKey{{stream: s.stream, shard: rateLimitEvidenceShardIndex(s.stream), provider: s.provider}}
+	accounting.evidence.recordAttemptStarted(ref, start.Add(50*time.Millisecond))
+	recordAdaptiveTestResponses(t, accounting, s, 1e6, 20, 0, start.Add(100*time.Millisecond))
+	adaptiveTestTick(accounting, start.Add(time.Second))
+	if !c.capped || c.quiet != 9 {
+		t.Fatalf("a pool closed with work in flight is pending, got capped=%v quiet=%d", c.capped, c.quiet)
+	}
+
+	accounting.evidence.recordAttemptFinished(ref, start.Add(1100*time.Millisecond))
+	recordAdaptiveTestResponses(t, accounting, s, 1e6, 20, 0, start.Add(1200*time.Millisecond))
+	adaptiveTestTick(accounting, start.Add(2*time.Second))
+	if c.capped || c.rate != 0 || c.uncaps != 1 || c.bucket.rate() != 0 {
+		t.Fatalf("expected uncap after verified quiet, got capped=%v rate=%v uncaps=%d bucket=%v", c.capped, c.rate, c.uncaps, c.bucket.rate())
+	}
+}
+
+func TestRateLimitAdaptiveRoutesEvidenceByProviderAndDimension(t *testing.T) {
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	accounting := newAdaptiveTestAccounting(RateLimitAdaptiveShadow)
+	s3Metadata := RateLimitAttemptMetadata{
+		Endpoint:     "s3.example.test/bucket",
+		Side:         RateLimitSource,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitClientSideCopy,
+		Operation:    "GetObject",
+	}
+	s3Classification := RateLimitClassificationContext{Side: RateLimitSource, Provider: RateLimitProviderS3}
+	response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}
+	if err := observeRateLimitHTTPResponseAt(accounting, s3Metadata, s3Classification, nil, response, start); err != nil {
+		t.Fatal(err)
+	}
+	open := accounting.AdvanceRateLimitEvidence(start).OpenPools
+	if len(open) == 0 || open[0].Provider != RateLimitProviderS3 {
+		t.Fatalf("evidence windows must carry the provider, got %+v", open)
+	}
+
+	r := accounting.adaptive
+	route := func(provider RateLimitProvider, key RateLimitStreamKey) string {
+		if controller := r.route(RateLimitEvidenceWindow{Stream: key, Provider: provider}); controller != nil {
+			return controller.name
+		}
+		return ""
+	}
+	target := newAdaptiveTestStream(RateLimitBandwidth).stream
+	withDimension := func(key RateLimitStreamKey, dimension RateLimitDimension) RateLimitStreamKey {
+		key.Dimension = dimension
+		return key
+	}
+	listing := RateLimitStreamKey{Endpoint: target.Endpoint, Side: RateLimitSource, TrafficClass: RateLimitEnumeration, Path: RateLimitDirectListing}
+	download := withDimension(target, RateLimitBandwidth)
+	download.Side = RateLimitSource
+	proxy := download
+	proxy.Path = RateLimitServerSideCopy
+	s3Stream := RateLimitStreamKey{Endpoint: s3Metadata.Endpoint, Side: RateLimitSource, TrafficClass: RateLimitCopy, Path: RateLimitClientSideCopy, Dimension: RateLimitOps}
+	for _, test := range []struct {
+		name     string
+		provider RateLimitProvider
+		key      RateLimitStreamKey
+		want     string
+	}{
+		{"target bandwidth", RateLimitProviderAzureBlob, target, "bandwidth"},
+		{"target egress", RateLimitProviderAzureBlob, withDimension(target, RateLimitEgress), "bandwidth"},
+		{"target copy ops share the ops controller", RateLimitProviderAzureBlob, withDimension(target, RateLimitOps), "ops"},
+		{"empty provider is Blob", "", withDimension(target, RateLimitBandwidth), "bandwidth"},
+		{"listing ops share the ops controller", RateLimitProviderAzureBlob, withDimension(listing, RateLimitOps), "ops"},
+		{"listing never drives bandwidth", RateLimitProviderAzureBlob, withDimension(listing, RateLimitBandwidth), ""},
+		{"server-side source proxy", RateLimitProviderAzureBlob, proxy, "bandwidth"},
+		{"client-side download is not admitted", RateLimitProviderAzureBlob, download, ""},
+		{"partition is hot-prefix only", RateLimitProviderAzureBlob, withDimension(target, RateLimitPartition), ""},
+		{"timeout is diagnostic", RateLimitProviderAzureBlob, withDimension(target, RateLimitTimeout), ""},
+		{"Azure Files keeps its controller", RateLimitProviderAzureFiles, withDimension(target, RateLimitOps), ""},
+		{"S3 source requests", RateLimitProviderS3, s3Stream, "s3:" + s3Stream.Endpoint},
+	} {
+		if got := route(test.provider, test.key); got != test.want {
+			t.Errorf("%s: routed to %q, want %q", test.name, got, test.want)
+		}
+	}
+}
+
+func TestRateLimitAdaptiveOpsControllerCountsCopyAndEnumeration(t *testing.T) {
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	copyOps := newAdaptiveTestStream(RateLimitOps)
+	copyOps.work.Dimension = RateLimitWorkOps
+	listing := copyOps
+	listing.stream.Side = RateLimitSource
+	listing.stream.TrafficClass = RateLimitEnumeration
+	listing.stream.Path = RateLimitDirectListing
+	listing.work = RateLimitWorkKey{Endpoint: listing.stream.Endpoint, Side: RateLimitSource,
+		TrafficClass: RateLimitEnumeration, Path: RateLimitDirectListing, Dimension: RateLimitWorkOps}
+
+	accounting := newAdaptiveTestAccounting(RateLimitAdaptiveEnforce)
+	r := accounting.adaptive
+	if r.bucketFor(copyOps.work) != &r.ops.bucket || r.bucketFor(listing.work) != &r.ops.bucket {
+		t.Fatal("copy and listing ops must be admitted through the shared ops bucket")
+	}
+	// Copy ops throttle (11/20) while listing succeeds (40/40) in the same second.
+	recordAdaptiveTestResponses(t, accounting, copyOps, 1, 20, 11, start.Add(100*time.Millisecond))
+	recordAdaptiveTestResponses(t, accounting, listing, 1, 40, 0, start.Add(100*time.Millisecond))
+	adaptiveTestTick(accounting, start.Add(time.Second))
+	if !r.ops.capped || r.ops.trips != 1 {
+		t.Fatalf("copy-ops throttling must trip the shared ops controller, got capped=%v trips=%d", r.ops.capped, r.ops.trips)
+	}
+	// Severe seed uses goodput summed over copy (9) and listing (40) ops.
+	assertRateLimitRate(t, "shared ops seed", r.ops.rate, 0.95*49)
+	assertRateLimitRate(t, "ops admission rate", r.ops.bucket.rate(), r.ops.rate)
+	if r.bandwidth.capped {
+		t.Fatal("ops throttling must not cap bandwidth")
+	}
+}
+
+func TestRateLimitAdmissionBucketUsesDebtAndBurstCap(t *testing.T) {
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	var bucket rateLimitAdmissionBucket
+	if wait := bucket.reserve(1e9, start); wait != 0 {
+		t.Fatalf("an unlimited bucket must admit immediately, waited %v", wait)
+	}
+	bucket.setRate(100, start)
+	if wait := bucket.reserve(1000, start); wait != 0 {
+		t.Fatalf("a request larger than the burst must be admitted into debt, waited %v", wait)
+	}
+	if wait := bucket.reserve(1, start.Add(time.Second)); wait != 9*time.Second {
+		t.Fatalf("debt wait: got %v, want 9s", wait)
+	}
+	if wait := bucket.reserve(1, start.Add(10*time.Second)); wait != 0 {
+		t.Fatalf("expected admission once debt is repaid, waited %v", wait)
+	}
+	// Idle time accrues at most 0.2 s of burst.
+	if wait := bucket.reserve(1000, start.Add(time.Hour)); wait != 0 {
+		t.Fatalf("expected admission after idle, waited %v", wait)
+	}
+	if wait := bucket.reserve(1, start.Add(time.Hour)); wait != 9800*time.Millisecond {
+		t.Fatalf("burst-capped debt wait: got %v, want 9.8s", wait)
+	}
+	bucket.setRate(0, start.Add(time.Hour))
+	if wait := bucket.reserve(1, start.Add(time.Hour)); wait != 0 {
+		t.Fatalf("uncapped bucket must not wait, waited %v", wait)
+	}
+}
+
+func TestAdmitRateLimitAttemptOnlyWaitsInEnforceMode(t *testing.T) {
+	metadata := RateLimitAttemptMetadata{
+		Endpoint:     "target.blob.core.windows.net",
+		Side:         RateLimitTarget,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitClientSideCopy,
+		Operation:    "StageBlock",
+		Bytes:        1000,
+		Ops:          1,
+	}
+	classification := RateLimitClassificationContext{Side: RateLimitTarget, Provider: RateLimitProviderAzureBlob}
+	for _, mode := range []RateLimitAdaptiveMode{RateLimitAdaptiveShadow, RateLimitAdaptiveEnforce} {
+		t.Run(string(mode), func(t *testing.T) {
+			accounting := newAdaptiveTestAccounting(mode)
+			accounting.adaptive.bandwidth.bucket.setRate(1, time.Now())
+			ctx, cancel := context.WithCancel(WithRateLimitAccounting(context.Background(), accounting))
+			ctx, err := WithRateLimitAttempt(ctx, metadata, classification)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := AdmitRateLimitAttempt(ctx); err != nil {
+				t.Fatalf("first attempt: %v", err)
+			}
+			cancel()
+			err = AdmitRateLimitAttempt(ctx)
+			if mode == RateLimitAdaptiveShadow && err != nil {
+				t.Fatalf("shadow mode must never wait, got %v", err)
+			}
+			if mode == RateLimitAdaptiveEnforce && !errors.Is(err, context.Canceled) {
+				t.Fatalf("enforce mode must wait for debt and honor cancellation, got %v", err)
+			}
+		})
 	}
 }

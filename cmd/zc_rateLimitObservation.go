@@ -35,6 +35,15 @@ func ensureRateLimitAccounting(ctx context.Context) context.Context {
 	return common.WithRateLimitAccounting(ctx, common.NewRateLimitAccounting())
 }
 
+// ensureJobRateLimitAccounting binds the job's shared accounting so listing
+// and transfers in this process feed the same adaptive controllers.
+func ensureJobRateLimitAccounting(ctx context.Context, jobID common.JobID) context.Context {
+	if _, ok := common.RateLimitAccountingFromContext(ctx); ok {
+		return ctx
+	}
+	return common.WithRateLimitAccounting(ctx, common.RateLimitAccountingForJob(jobID))
+}
+
 // withEnumerationRateLimitAttempt tags a listing call as one enumeration
 // operation, keeping its response samples separate from copy traffic.
 func withEnumerationRateLimitAttempt(

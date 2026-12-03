@@ -36,7 +36,7 @@ func setPropertiesEnumerator(cca *CookedCopyCmdArgs) (enumerator *CopyEnumerator
 	var sourceTraverser ResourceTraverser
 
 	ctx := context.WithValue(context.TODO(), ste.ServiceAPIVersionOverride, ste.DefaultServiceApiVersion)
-	ctx = ensureRateLimitAccounting(ctx)
+	ctx = ensureJobRateLimitAccounting(ctx, cca.jobID)
 
 	targetCredInfo, err := GetTargetCredInfo(cca.Source, cca.FromTo.From(), GetTargetCredInfoOptions{
 		Context:            ctx,

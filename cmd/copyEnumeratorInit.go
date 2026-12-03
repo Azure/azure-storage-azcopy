@@ -51,7 +51,7 @@ func (cca *CookedCopyCmdArgs) validateSourceDir(traverser ResourceTraverser) err
 }
 
 func (cca *CookedCopyCmdArgs) initEnumerator(jobPartOrder common.CopyJobPartOrderRequest, srcCredInfo cred.CredentialInfo, ctx context.Context) (*CopyEnumerator, error) {
-	ctx = ensureRateLimitAccounting(ctx)
+	ctx = ensureJobRateLimitAccounting(ctx, cca.jobID)
 	var traverser ResourceTraverser
 	var err error
 	jobPartOrder.FileAttributes = common.FileTransferAttributes{

@@ -282,11 +282,19 @@ func NewRateLimitRoundTripper(next http.RoundTripper) http.RoundTripper {
 	return rateLimitRoundTripper{next: next}
 }
 
-// RoundTrip forwards the request and records its annotated HTTP outcome.
+// RoundTrip admits, forwards, and records an annotated request. Admission
+// waits only in adaptive enforce mode, before the attempt is marked in flight.
 func (t rateLimitRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
 	_, metadata, _, annotated := RateLimitAttemptFromContext(request.Context())
 	attemptStarted := false
 	if annotated {
+		if err := AdmitRateLimitAttempt(request.Context()); err != nil {
+			// RoundTripper must close the request body even on errors.
+			if request.Body != nil {
+				_ = request.Body.Close()
+			}
+			return nil, err
+		}
 		if err := RecordRateLimitAttemptStarted(request.Context(), time.Now()); err != nil {
 			LogRateLimitObservationError(nil, "S3 transport attempt start", metadata.Operation, err)
 		} else {
@@ -511,7 +519,7 @@ func appendRateLimitResponseSamples(
 			}
 		}
 		if !found {
-			ref = rateLimitEvidenceKey{stream: key, shard: rateLimitEvidenceShardIndex(key)}
+			ref = rateLimitEvidenceKey{stream: key, shard: rateLimitEvidenceShardIndex(key), provider: provider}
 		}
 		sample := rateLimitResponseSample{key: key, evidenceKey: ref, outcome: streamOutcome}
 		if statusCode > 0 {
@@ -569,6 +577,10 @@ func observeRateLimitTransportFailureAt(
 		return errors.New("rate-limit accounting is nil")
 	}
 	dimensions := rateLimitObservationDimensions(metadata, classificationContext, metadata.Side)
+	provider := classificationContext.Provider
+	if metadata.Side == RateLimitSource && classificationContext.SourceProvider != "" {
+		provider = classificationContext.SourceProvider
+	}
 	var sampleStorage [5]rateLimitResponseSample
 	samples := sampleStorage[:0]
 	for _, dimension := range dimensions {
@@ -580,7 +592,7 @@ func observeRateLimitTransportFailureAt(
 			Dimension:    dimension,
 			Prefix:       metadata.Prefix,
 		}
-		ref := rateLimitEvidenceKey{stream: key, shard: rateLimitEvidenceShardIndex(key)}
+		ref := rateLimitEvidenceKey{stream: key, shard: rateLimitEvidenceShardIndex(key), provider: provider}
 		for _, prepared := range preparedKeys {
 			if prepared.stream == key {
 				ref = prepared
@@ -1067,6 +1079,8 @@ type RateLimitAccounting struct {
 	work                map[RateLimitWorkKey]RateLimitWorkCounts
 	workHistory         rateLimitWorkHistory
 	evidence            *rateLimitEvidenceCollector
+	// adaptive is nil when AZCOPY_RATE_LIMIT_ADAPTIVE is off.
+	adaptive *rateLimitAdaptive
 }
 
 // NewRateLimitAccounting creates empty passive-observation counters.

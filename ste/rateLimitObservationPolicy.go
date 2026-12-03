@@ -35,13 +35,17 @@ func newRateLimitObservationPolicy() policy.Policy {
 	return rateLimitObservationPolicy{}
 }
 
-// Do records an annotated HTTP attempt without changing the response or error
-// returned to the SDK's retry policy.
+// Do admits and records an annotated HTTP attempt. Admission waits only in
+// adaptive enforce mode and happens before the attempt is marked in flight;
+// the response or error is returned to the SDK's retry policy unchanged.
 func (rateLimitObservationPolicy) Do(req *policy.Request) (*http.Response, error) {
 	requestContext := req.Raw().Context()
 	_, metadata, _, annotated := common.RateLimitAttemptFromContext(requestContext)
 	attemptStarted := false
 	if annotated {
+		if err := common.AdmitRateLimitAttempt(requestContext); err != nil {
+			return nil, err
+		}
 		if err := common.RecordRateLimitAttemptStarted(requestContext, time.Now()); err != nil {
 			common.LogRateLimitObservationError(nil, "Azure SDK attempt start", metadata.Operation, err)
 		} else {

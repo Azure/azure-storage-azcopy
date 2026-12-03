@@ -46,13 +46,18 @@ type rateLimitEvidenceShard struct {
 	streams map[RateLimitStreamKey]*rateLimitEvidenceStream
 }
 
+// rateLimitEvidenceKey is a prepared stream key. Provider is carried so
+// controllers can route windows (for example, exclude Azure Files) without
+// making the provider part of the stream identity.
 type rateLimitEvidenceKey struct {
-	stream RateLimitStreamKey
-	shard  uint8
+	stream   RateLimitStreamKey
+	shard    uint8
+	provider RateLimitProvider
 }
 
 type rateLimitEvidenceStream struct {
 	inFlight int64
+	provider RateLimitProvider
 	open     *RateLimitEvidenceWindow
 	closed   []RateLimitEvidenceWindow
 }
@@ -62,6 +67,7 @@ type rateLimitEvidenceStream struct {
 // denominator and cannot establish quiet evidence.
 type RateLimitEvidenceWindow struct {
 	Stream             RateLimitStreamKey
+	Provider           RateLimitProvider
 	StartedAt          time.Time
 	ClosedAt           time.Time
 	EligibleResponses  uint64
@@ -187,6 +193,7 @@ func rateLimitEvidenceStreamKeys(
 		if provider != "" {
 			context.Provider = provider
 		}
+		provider = context.Provider
 		sideMetadata := metadata
 		sideMetadata.Side = side
 		sideMetadata.Prefix = prefix
@@ -207,7 +214,7 @@ func rateLimitEvidenceStreamKeys(
 				}
 			}
 			if !duplicate {
-				keys = append(keys, rateLimitEvidenceKey{stream: key, shard: rateLimitEvidenceShardIndex(key)})
+				keys = append(keys, rateLimitEvidenceKey{stream: key, shard: rateLimitEvidenceShardIndex(key), provider: provider})
 			}
 		}
 	}
@@ -269,7 +276,7 @@ func (c *rateLimitEvidenceCollector) recordResponses(samples []rateLimitResponse
 			}
 			c.closeExpiredWindowLocked(candidateRef.stream, stream, at)
 			if stream.open == nil {
-				stream.open = newRateLimitEvidenceWindow(candidateRef.stream, at)
+				stream.open = newRateLimitEvidenceWindow(candidateRef.stream, stream.provider, at)
 			}
 			window := stream.open
 			window.Activity = true
@@ -319,7 +326,7 @@ func (c *rateLimitEvidenceCollector) recordAttemptStarted(keys []rateLimitEviden
 			}
 			c.closeExpiredWindowLocked(candidate.stream, stream, at)
 			if stream.open == nil {
-				stream.open = newRateLimitEvidenceWindow(candidate.stream, at)
+				stream.open = newRateLimitEvidenceWindow(candidate.stream, stream.provider, at)
 			}
 			stream.open.Activity = true
 			stream.inFlight++
@@ -362,6 +369,12 @@ func (c *rateLimitEvidenceCollector) recordAttemptFinished(keys []rateLimitEvide
 // streamLocked looks up or creates a stream while the caller holds shard.mu.
 func (c *rateLimitEvidenceCollector) streamLocked(shard *rateLimitEvidenceShard, ref rateLimitEvidenceKey, at time.Time) *rateLimitEvidenceStream {
 	if stream := shard.streams[ref.stream]; stream != nil {
+		if stream.provider == "" && ref.provider != "" {
+			stream.provider = ref.provider
+			if stream.open != nil {
+				stream.open.Provider = ref.provider
+			}
+		}
 		return stream
 	}
 	if !c.reserveStreamSlot() {
@@ -372,7 +385,7 @@ func (c *rateLimitEvidenceCollector) streamLocked(shard *rateLimitEvidenceShard,
 			return nil
 		}
 	}
-	stream := &rateLimitEvidenceStream{}
+	stream := &rateLimitEvidenceStream{provider: ref.provider}
 	shard.streams[ref.stream] = stream
 	return stream
 }
@@ -401,8 +414,8 @@ func (c *rateLimitEvidenceCollector) reserveStreamSlot() bool {
 }
 
 // newRateLimitEvidenceWindow opens a stream window at the start of at's second.
-func newRateLimitEvidenceWindow(key RateLimitStreamKey, at time.Time) *RateLimitEvidenceWindow {
-	return &RateLimitEvidenceWindow{Stream: key, StartedAt: rateLimitSecondStart(at)}
+func newRateLimitEvidenceWindow(key RateLimitStreamKey, provider RateLimitProvider, at time.Time) *RateLimitEvidenceWindow {
+	return &RateLimitEvidenceWindow{Stream: key, Provider: provider, StartedAt: rateLimitSecondStart(at)}
 }
 
 // closeExpiredWindowLocked closes a window at its five-second boundary when
@@ -427,14 +440,14 @@ func (c *rateLimitEvidenceCollector) closeWindowLocked(key RateLimitStreamKey, s
 		ratio := float64(window.Throttles) / float64(window.EligibleResponses)
 		window.Qualified = window.Throttles >= rateLimitEvidenceMinThrottles && ratio > rateLimitEvidenceMinRatio
 		window.Quiet = !window.Qualified &&
+			window.InFlightAtClose == 0 &&
 			window.Unknown == 0 &&
-			window.TransportFailures == 0 &&
-			window.InFlightAtClose == 0
+			window.TransportFailures == 0
 	}
 	stream.closed = append(stream.closed, *window)
 	stream.open = nil
 	if stream.inFlight > 0 {
-		stream.open = newRateLimitEvidenceWindow(key, now)
+		stream.open = newRateLimitEvidenceWindow(key, stream.provider, now)
 		stream.open.Activity = true
 	}
 }
@@ -558,7 +571,8 @@ func rateLimitEvidenceWindowLess(left, right RateLimitEvidenceWindow) bool {
 	return left.StartedAt.Before(right.StartedAt)
 }
 
-// startRateLimitEvidenceTicker advances evidence and work history until ctx ends.
+// startRateLimitEvidenceTicker advances evidence and work history until ctx
+// ends and, when adaptive control is enabled, runs one controller step per tick.
 func (a *RateLimitAccounting) startRateLimitEvidenceTicker(ctx context.Context) {
 	if a == nil || a.evidence == nil || ctx == nil || ctx.Done() == nil {
 		return
@@ -575,6 +589,7 @@ func (a *RateLimitAccounting) startRateLimitEvidenceTicker(ctx context.Context) 
 				case now := <-ticker.C:
 					a.advanceRateLimitWork(now)
 					a.evidence.advanceWindows(now)
+					a.adaptive.tick(a, now)
 				}
 			}
 		}()
