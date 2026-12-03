@@ -89,7 +89,7 @@ type PreparedSyncState struct {
 	JobID                   common.JobID
 	FirstPartOrdered        bool
 	ScanningComplete        bool
-	DeletionCount           uint32
+	DeletionCount           uint64
 	SkippedSymlinkCount     uint32
 	SkippedSpecialFileCount uint32
 	SkippedHardlinkCount    uint32
@@ -143,6 +143,7 @@ func (s *syncExecutor) enumerate(ctx context.Context, enumerator *traverser.Sync
 		JobID: s.spt.jobID, Recursive: s.opts.recursive, DeleteDestination: s.opts.deleteDestination,
 		PreserveInfo: s.opts.preserveInfo, UseStreamingMergeJoin: s.opts.useStreamingMergeJoin,
 		UseFlatListing:        s.opts.useFlatListing,
+		EncodeSourcePath:      func(path string) string { return PathEncodeRules(path, s.opts.fromTo, false, true) },
 		EncodeDestinationPath: func(path string) string { return PathEncodeRules(path, s.opts.fromTo, false, false) },
 		Log: func(level common.LogLevel, message string, console bool) {
 			if logger != nil {
