@@ -427,3 +427,16 @@ func TestManifestSyncAdmissionPrecedesResourceAccess(t *testing.T) {
 	_, err = cca.InitEnumerator(context.Background(), options)
 	require.ErrorContains(t, err, "cannot be combined")
 }
+
+func TestManifestSkippedEntitiesDoNotBecomeRequiredFailures(t *testing.T) {
+	state := &manifestTraversalState{kind: ManifestSubtree}
+	events := make(chan TraverserErrorItemInfo, 2)
+	options := WalkWithSymlinksOptions{manifest: state, ErrorChannel: events}
+	options.reportError(ErrorFileInfo{ErrorMsg: GetUnsupportedFileErrorMessage(common.EEntityType.Other(), nil)})
+	require.NoError(t, state.failure())
+	require.Len(t, events, 1)
+	failure := errors.New("permission denied")
+	options.reportError(ErrorFileInfo{ErrorMsg: failure})
+	require.ErrorIs(t, state.failure(), failure)
+	require.Len(t, events, 1, "required failure is retained, not double-accounted through the lossy channel")
+}

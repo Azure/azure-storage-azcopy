@@ -108,6 +108,7 @@ func (cca *cookedSyncCmdArgs) newManifestSyncEnumerator(ctx context.Context, opt
 	if cca.deleteDestination != common.EDeleteDestination.False() || cca.mirrorMode {
 		return nil, ErrManifestMirror
 	}
+	sourceOptions.IncrementEnumerationFailure = nil // Host retains entry-level failures.
 	source, err := NewManifestResolver(ctx, cca.source, cca.fromTo.From(), sourceOptions)
 	if err != nil {
 		return nil, err

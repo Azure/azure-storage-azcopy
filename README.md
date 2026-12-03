@@ -26,7 +26,7 @@ AzCopy V10 presents easy-to-use commands that are optimized for high performance
 
 :white_check_mark: Recover from failures by restarting previous jobs.
 
-## Storage Mover manifest library port (not enabled)
+## Storage Mover manifest library integration
 
 `cmd.NewManifestResolver` resolves explicit exact paths and literal subtrees
 beneath one configured source scope. It retains the stage2 credential contract
@@ -42,10 +42,12 @@ Local comparison retains stage2 metadata/symlink behavior. This port does not
 add C2C named credentials, Azure Files source comparison optimizations, flat
 listing, IOPS pacing or asynchronous plan dispatch.
 
-The agent still needs its normal Create/Resume/Abort wiring, persistent failure
-accounting, approved manifest acquisition contract and lab-only SAS integration.
-Adding this API or updating the dependency alone does not enable manifest jobs.
-Native non-manifest routes remain unchanged.
+The host must connect normal Create/Resume/Abort handling, durable failure
+accounting and authenticated manifest acquisition; these APIs alone do not enable
+manifest jobs or expose a CLI switch. The corresponding agent development branch
+provides that lifecycle integration with an opt-in, run-scoped lab SAS provider.
+The production RP acquisition contract and real-appliance acceptance validation
+remain separate requirements. Native non-manifest routes remain unchanged.
 
 ## Download AzCopy
 

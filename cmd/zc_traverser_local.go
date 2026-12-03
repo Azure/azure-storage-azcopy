@@ -301,6 +301,12 @@ type WalkWithSymlinksOptions struct {
 
 func (o WalkWithSymlinksOptions) reportError(err ErrorFileInfo) {
 	if o.manifest != nil {
+		if failure := err.ErrorMessage(); failure != nil &&
+			(strings.HasPrefix(failure.Error(), SkippedItemErrorPrefix) ||
+				strings.HasPrefix(failure.Error(), UnsupportedItemErrorPrefix)) {
+			writeToErrorChannel(o.ErrorChannel, err)
+			return
+		}
 		o.manifest.record(err.ErrorMessage())
 		return
 	}
@@ -309,6 +315,12 @@ func (o WalkWithSymlinksOptions) reportError(err ErrorFileInfo) {
 
 func (t *localTraverser) reportError(err ErrorFileInfo) {
 	if t.manifest != nil {
+		if failure := err.ErrorMessage(); failure != nil &&
+			(strings.HasPrefix(failure.Error(), SkippedItemErrorPrefix) ||
+				strings.HasPrefix(failure.Error(), UnsupportedItemErrorPrefix)) {
+			writeToErrorChannel(t.errorChannel, err)
+			return
+		}
 		t.manifest.record(err.ErrorMessage())
 		return
 	}

@@ -119,6 +119,9 @@ func (s *StoredObject) isSingleSourceFile() bool {
 	return s.relativePath == "" && (s.entityType == common.EEntityType.File() || s.entityType == common.EEntityType.Hardlink())
 }
 
+// RelativePath is the literal job-root-relative name, before destination encoding.
+func (s StoredObject) RelativePath() string { return s.relativePath }
+
 func (s *StoredObject) isSourceRootFolder() bool {
 	return s.relativePath == "" && s.entityType == common.EEntityType.Folder()
 }
