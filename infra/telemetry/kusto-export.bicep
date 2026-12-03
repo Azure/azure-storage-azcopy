@@ -47,6 +47,9 @@ param kustoIngestionBatchingTime string
 @description('Kusto database admins: objects with principalId, principalType (User, Group or App) and tenantId.')
 param kustoDatabaseAdmins array
 
+@description('Kusto database viewers (query access), shaped like kustoDatabaseAdmins. The completeness alert identity is added to them.')
+param kustoDatabaseViewers array
+
 @description('Event Hub partitions. Fixed at creation on the Standard tier.')
 param eventHubPartitionCount int
 
@@ -198,9 +201,13 @@ module kustoDatabase 'kusto-database.bicep' = {
     stagingRetentionDays: kustoStagingRetentionDays
     ingestionBatchingTime: kustoIngestionBatchingTime
     databaseAdmins: kustoDatabaseAdmins
-    viewerAppIds: [
-      completenessAlertIdentity.properties.clientId
-    ]
+    databaseViewers: concat(kustoDatabaseViewers, [
+      {
+        principalId: completenessAlertIdentity.properties.clientId
+        principalType: 'App'
+        tenantId: tenant().tenantId
+      }
+    ])
     eventHubResourceId: exportHub.id
     consumerGroupName: kustoConsumerGroup.name
     dataConnectionName: dataConnectionName

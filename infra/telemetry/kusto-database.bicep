@@ -31,8 +31,8 @@ param ingestionBatchingTime string
 @description('Database admins: objects with principalId, principalType (User, Group or App) and tenantId. App principals use the application (client) ID.')
 param databaseAdmins array
 
-@description('Application (client) IDs of managed identities that may query the database.')
-param viewerAppIds array
+@description('Database viewers, who may query the database: objects shaped like databaseAdmins.')
+param databaseViewers array
 
 @description('Resource ID of the Event Hub that carries the diagnostic-setting stream.')
 param eventHubResourceId string
@@ -84,10 +84,9 @@ var principalPrefixes = {
   Group: 'aadgroup'
   App: 'aadapp'
 }
-var tenantId = tenant().tenantId
 var principalCommands = concat(
   map(databaseAdmins, admin => '.add database ["${databaseName}"] admins ("${principalPrefixes[admin.principalType]}=${admin.principalId};${admin.tenantId}")'),
-  map(viewerAppIds, appId => '.add database ["${databaseName}"] viewers ("aadapp=${appId};${tenantId}")'))
+  map(databaseViewers, viewer => '.add database ["${databaseName}"] viewers ("${principalPrefixes[viewer.principalType]}=${viewer.principalId};${viewer.tenantId}")'))
 var principalScript = join(principalCommands, '\n\n')
 
 resource principals 'Microsoft.Kusto/clusters/databases/scripts@2023-08-15' = if (!empty(principalCommands)) {

@@ -22,12 +22,21 @@ param location string = resourceGroup().location
 @description('Base name used to derive resource names.')
 param baseName string = 'azcopy-telemetry'
 
-@description('Interactive (searchable) retention in days for every workspace table. Application Insights tables include 90 days at no retention charge.')
-@minValue(30)
-@maxValue(730)
+@description('Interactive (searchable) retention in days for every workspace table and the Application Insights component, which accepts only these values. Application Insights tables include 90 days at no retention charge.')
+@allowed([
+  30
+  60
+  90
+  120
+  180
+  270
+  365
+  550
+  730
+])
 param retentionInDays int = 90
 
-@description('Total retention in days for AzCopy events (the AppEvents table). Days beyond retentionInDays are kept in low-cost long-term retention and are read with search jobs or restore. 730 (2 years) satisfies the telemetry design requirement.')
+@description('Total retention in days for AzCopy events (the AppEvents table). Days beyond retentionInDays are kept in low-cost long-term retention and are read with search jobs or restore. Prod keeps 730 days here (180 searchable), the same two years as its Kusto export.')
 @minValue(30)
 @maxValue(4383)
 param totalRetentionInDays int = 730
@@ -35,7 +44,7 @@ param totalRetentionInDays int = 730
 @description('Log Analytics workspace daily ingestion cap in GB. Decimal values are passed as strings because Bicep has no floating-point type.')
 param dailyQuotaGb string = '10'
 
-@description('Application Insights daily cap in whole GB. Keep it at least twice dailyQuotaGb so the workspace cap, which raises the daily cap alert, is the one that stops ingestion: the two caps reset at different hours, so one Application Insights day can span two workspace days.')
+@description('Application Insights daily cap in whole GB. Keep it above dailyQuotaGb, ideally twice it, so the workspace cap, which raises the daily cap alert, is the one that stops ingestion: the two caps reset at different hours, so one Application Insights day can span two workspace days. Reaching this cap also stops the Kusto export, which ignores the workspace cap.')
 @minValue(1)
 param appInsightsDailyCapGb int = 20
 
@@ -49,7 +58,7 @@ param capAlertActionGroupIds array = []
 @minValue(0)
 param monthlyBudget int = 0
 
-@description('Start of the budget. A monthly budget rejects a start date before the current month, so this defaults to the current month and redeploys keep working.')
+@description('Start of the budget. A new budget can\'t start before the current month, and an existing budget\'s start date can\'t change, so each environment pins the month its budget was created; the default (the current month) only suits a first deployment.')
 param budgetStartDate string = '${utcNow('yyyy')}-${utcNow('MM')}-01T00:00:00Z'
 
 @description('Optional object ID of the E2E workload identity. When provided, grants only the read/query roles required by telemetry validation.')
@@ -87,6 +96,9 @@ param kustoIngestionBatchingTime string = '00:05:00'
 
 @description('Kusto database admins: objects with principalId, principalType (User, Group or App; App uses the application ID) and tenantId.')
 param kustoDatabaseAdmins array = []
+
+@description('Kusto database viewers (query access), shaped like kustoDatabaseAdmins.')
+param kustoDatabaseViewers array = []
 
 @description('Partitions of the export Event Hub. Fixed at creation on the Standard tier.')
 @minValue(1)
@@ -333,6 +345,7 @@ module kustoExport 'kusto-export.bicep' = if (!empty(kustoClusterResourceId)) {
     kustoStagingRetentionDays: kustoStagingRetentionDays
     kustoIngestionBatchingTime: kustoIngestionBatchingTime
     kustoDatabaseAdmins: kustoDatabaseAdmins
+    kustoDatabaseViewers: kustoDatabaseViewers
     eventHubPartitionCount: exportEventHubPartitionCount
     eventHubMaxThroughputUnits: exportEventHubMaxThroughputUnits
     eventHubRetentionHours: exportEventHubRetentionHours
