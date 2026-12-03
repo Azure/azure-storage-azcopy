@@ -22,6 +22,7 @@ package ste
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-storage-azcopy/v10/common"
@@ -37,22 +38,37 @@ func newRateLimitObservationPolicy() policy.Policy {
 // Do records an annotated HTTP attempt without changing the response or error
 // returned to the SDK's retry policy.
 func (rateLimitObservationPolicy) Do(req *policy.Request) (*http.Response, error) {
+	requestContext := req.Raw().Context()
+	_, metadata, _, annotated := common.RateLimitAttemptFromContext(requestContext)
+	attemptStarted := false
+	if annotated {
+		if err := common.RecordRateLimitAttemptStarted(requestContext, time.Now()); err != nil {
+			common.LogRateLimitObservationError(nil, "Azure SDK attempt start", metadata.Operation, err)
+		} else {
+			attemptStarted = true
+		}
+	}
+
 	response, requestErr := req.Next()
-	accounting, metadata, classification, ok := common.RateLimitAttemptFromContext(req.Raw().Context())
-	if !ok {
+	if !annotated {
 		return response, requestErr
 	}
 
 	var observationErr error
 	if response == nil {
 		if requestErr != nil {
-			observationErr = common.ObserveRateLimitTransportFailure(accounting, metadata, classification)
+			observationErr = common.ObserveRateLimitTransportFailureFromContext(requestContext)
 		}
 	} else {
-		observationErr = common.ObserveRateLimitHTTPResponse(accounting, metadata, classification, response)
+		observationErr = common.ObserveRateLimitHTTPResponseFromContext(requestContext, response)
 	}
 	if observationErr != nil {
 		common.LogRateLimitObservationError(nil, "Azure SDK retry observation", metadata.Operation, observationErr)
+	}
+	if attemptStarted {
+		if err := common.RecordRateLimitAttemptFinished(requestContext, time.Now()); err != nil {
+			common.LogRateLimitObservationError(nil, "Azure SDK attempt finish", metadata.Operation, err)
+		}
 	}
 	return response, requestErr
 }

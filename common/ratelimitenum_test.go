@@ -1166,19 +1166,25 @@ func TestObserveRateLimitHTTPResponseRecordsPerDimensionSamples(t *testing.T) {
 		RateLimitEgress:    {Responses: 1},
 		RateLimitTimeout:   {Responses: 1},
 	}
-	if len(snapshot) != len(want) {
-		t.Fatalf("got %d streams, want %d: %+v", len(snapshot), len(want), snapshot)
+	if len(snapshot) != 2*len(want) {
+		t.Fatalf("got %d streams, want target and source-proxy dimensions: %+v", len(snapshot), snapshot)
 	}
 	for dimension, wantCounts := range want {
-		key := RateLimitStreamKey{
+		targetKey := RateLimitStreamKey{
 			Endpoint:     metadata.Endpoint,
 			Side:         RateLimitTarget,
 			TrafficClass: RateLimitCopy,
 			Path:         RateLimitServerSideCopy,
 			Dimension:    dimension,
 		}
-		if got := snapshot[key]; got != wantCounts {
+		if got := snapshot[targetKey]; got != wantCounts {
 			t.Errorf("%s counts: got %+v, want %+v", dimension, got, wantCounts)
+		}
+		sourceKey := targetKey
+		sourceKey.Endpoint = metadata.SourceEndpoint
+		sourceKey.Side = RateLimitSource
+		if got, want := snapshot[sourceKey], (RateLimitResponseCounts{Responses: 1}); got != want {
+			t.Errorf("%s source-proxy counts: got %+v, want %+v", dimension, got, want)
 		}
 	}
 	diagnostics := accounting.DiagnosticSnapshot()
@@ -1234,9 +1240,6 @@ func TestObserveRateLimitHTTPResponseUsesProviderForWrappedSource(t *testing.T) 
 	}]; got != (RateLimitResponseCounts{Responses: 1, Throttles: 1}) {
 		t.Fatalf("source S3 counts: got %+v", got)
 	}
-	if len(snapshot) != 2 {
-		t.Fatalf("got streams %+v, want source request-rate and timeout streams", snapshot)
-	}
 	if got := snapshot[RateLimitStreamKey{
 		Endpoint:     metadata.SourceEndpoint,
 		Side:         RateLimitSource,
@@ -1246,6 +1249,18 @@ func TestObserveRateLimitHTTPResponseUsesProviderForWrappedSource(t *testing.T) 
 		Prefix:       "logs/",
 	}]; got != (RateLimitResponseCounts{Responses: 1}) {
 		t.Fatalf("source timeout denominator: got %+v", got)
+	}
+	if got := snapshot[RateLimitStreamKey{
+		Endpoint:     metadata.Endpoint,
+		Side:         RateLimitTarget,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitServerSideCopy,
+		Dimension:    RateLimitOps,
+	}]; got != (RateLimitResponseCounts{Responses: 1}) {
+		t.Fatalf("target denominator: got %+v, want one classified response", got)
+	}
+	if len(snapshot) != 7 {
+		t.Fatalf("got %d streams, want target streams and source request-rate/timeout streams", len(snapshot))
 	}
 }
 
@@ -1473,6 +1488,327 @@ func TestRateLimitAccountingSeparatesResponseStreamsAndWork(t *testing.T) {
 	}
 }
 
+func TestRateLimitWorkRatesAssignRetriesToCompletionSecond(t *testing.T) {
+	accounting := NewRateLimitAccounting()
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	metadata := RateLimitAttemptMetadata{
+		Endpoint:     "target.blob.core.windows.net",
+		Side:         RateLimitTarget,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitClientSideCopy,
+		Operation:    "StageBlock",
+		Bytes:        8 * 1024 * 1024,
+		Ops:          1,
+	}
+	classification := RateLimitClassificationContext{Side: RateLimitTarget, Provider: RateLimitProviderAzureBlob}
+
+	for _, attempt := range []struct {
+		at     time.Time
+		status int
+	}{
+		{at: start.Add(900 * time.Millisecond), status: http.StatusServiceUnavailable},
+		{at: start.Add(2300 * time.Millisecond), status: http.StatusCreated},
+	} {
+		response := &http.Response{
+			StatusCode: attempt.status,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("")),
+		}
+		if err := observeRateLimitHTTPResponseAt(accounting, metadata, classification, nil, response, attempt.at); err != nil {
+			t.Fatalf("observe response at %s: %v", attempt.at, err)
+		}
+	}
+
+	bandwidthKey := RateLimitWorkKey{
+		Endpoint:     metadata.Endpoint,
+		Side:         metadata.Side,
+		TrafficClass: metadata.TrafficClass,
+		Path:         metadata.Path,
+		Dimension:    RateLimitWorkBandwidth,
+	}
+	opsKey := bandwidthKey
+	opsKey.Dimension = RateLimitWorkOps
+	for _, test := range []struct {
+		name        string
+		start       time.Time
+		wantOffered float64
+		wantGoodput float64
+	}{
+		{"initial failed attempt", start, 8 * 1024 * 1024, 0},
+		{"empty intervening second", start.Add(time.Second), 0, 0},
+		{"successful retry", start.Add(2 * time.Second), 8 * 1024 * 1024, 8 * 1024 * 1024},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			snapshot, err := accounting.RateLimitWorkRatesAt(test.start, test.start.Add(time.Second), start.Add(3*time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !snapshot.Complete {
+				t.Fatal("expected a complete one-second work interval")
+			}
+			if got := snapshot.Rates[bandwidthKey]; got.OfferedUnitsPerSecond != test.wantOffered || got.GoodputUnitsPerSecond != test.wantGoodput {
+				t.Errorf("bandwidth rate: got %+v, want offered=%v goodput=%v", got, test.wantOffered, test.wantGoodput)
+			}
+			wantOpsOffered, wantOpsGoodput := float64(1), float64(0)
+			if test.name == "empty intervening second" {
+				wantOpsOffered = 0
+			}
+			if test.name == "successful retry" {
+				wantOpsGoodput = 1
+			}
+			if got := snapshot.Rates[opsKey]; got.OfferedUnitsPerSecond != wantOpsOffered || got.GoodputUnitsPerSecond != wantOpsGoodput {
+				t.Errorf("ops rate: got %+v, want offered=%v goodput=%v", got, wantOpsOffered, wantOpsGoodput)
+			}
+		})
+	}
+}
+
+func TestRateLimitWorkRatesClientSideCopyKeepsLegsSeparate(t *testing.T) {
+	accounting := NewRateLimitAccounting()
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	sourceMetadata := RateLimitAttemptMetadata{
+		Endpoint:     "s3.example.test/bucket",
+		Side:         RateLimitSource,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitClientSideCopy,
+		Operation:    "GetObject",
+		Prefix:       "folder/",
+		Bytes:        8 * 1024 * 1024,
+		Ops:          1,
+	}
+	sourceResponse := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}
+	if err := observeRateLimitHTTPResponseAt(
+		accounting,
+		sourceMetadata,
+		RateLimitClassificationContext{Side: RateLimitSource, Provider: RateLimitProviderS3},
+		nil,
+		sourceResponse,
+		start.Add(800*time.Millisecond),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	targetMetadata := RateLimitAttemptMetadata{
+		Endpoint:     "target.blob.core.windows.net",
+		Side:         RateLimitTarget,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitClientSideCopy,
+		Operation:    "StageBlock",
+		Bytes:        8 * 1024 * 1024,
+		Ops:          1,
+	}
+	targetResponse := &http.Response{StatusCode: http.StatusCreated, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}
+	if err := observeRateLimitHTTPResponseAt(
+		accounting,
+		targetMetadata,
+		RateLimitClassificationContext{Side: RateLimitTarget, Provider: RateLimitProviderAzureBlob},
+		nil,
+		targetResponse,
+		start.Add(2200*time.Millisecond),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	sourceKey := RateLimitWorkKey{
+		Endpoint:     sourceMetadata.Endpoint,
+		Side:         RateLimitSource,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitClientSideCopy,
+		Dimension:    RateLimitWorkRequests,
+		Prefix:       sourceMetadata.Prefix,
+	}
+	targetBandwidthKey := RateLimitWorkKey{
+		Endpoint:     targetMetadata.Endpoint,
+		Side:         RateLimitTarget,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitClientSideCopy,
+		Dimension:    RateLimitWorkBandwidth,
+	}
+	source, err := accounting.RateLimitWorkRatesAt(start, start.Add(time.Second), start.Add(3*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := source.Rates[sourceKey]; got.OfferedUnitsPerSecond != 1 || got.GoodputUnitsPerSecond != 1 {
+		t.Fatalf("source request rate: got %+v, want one offered and successful request", got)
+	}
+	if _, exists := source.Rates[targetBandwidthKey]; exists {
+		t.Fatal("target write work was mixed into the source request interval")
+	}
+
+	target, err := accounting.RateLimitWorkRatesAt(start.Add(2*time.Second), start.Add(3*time.Second), start.Add(3*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := target.Rates[targetBandwidthKey]; got.OfferedUnitsPerSecond != 8*1024*1024 || got.GoodputUnitsPerSecond != 8*1024*1024 {
+		t.Fatalf("target bandwidth rate: got %+v", got)
+	}
+	if _, exists := target.Rates[sourceKey]; exists {
+		t.Fatal("source request work was mixed into the target bandwidth interval")
+	}
+	for key := range accounting.WorkSnapshot() {
+		if key.Endpoint == sourceMetadata.Endpoint && key.Dimension != RateLimitWorkRequests {
+			t.Fatalf("source GET contributed non-request work: %+v", key)
+		}
+	}
+}
+
+func TestRateLimitWorkRatesCommitAndListingCountOpsOnly(t *testing.T) {
+	accounting := NewRateLimitAccounting()
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	attempts := []struct {
+		metadata       RateLimitAttemptMetadata
+		classification RateLimitClassificationContext
+	}{
+		{
+			metadata: RateLimitAttemptMetadata{
+				Endpoint:     "target.blob.core.windows.net",
+				Side:         RateLimitTarget,
+				TrafficClass: RateLimitCopy,
+				Path:         RateLimitClientSideCopy,
+				Operation:    "CommitBlockList",
+				Ops:          1,
+			},
+			classification: RateLimitClassificationContext{Side: RateLimitTarget, Provider: RateLimitProviderAzureBlob},
+		},
+		{
+			metadata: RateLimitAttemptMetadata{
+				Endpoint:     "source.blob.core.windows.net",
+				Side:         RateLimitSource,
+				TrafficClass: RateLimitEnumeration,
+				Path:         RateLimitDirectListing,
+				Operation:    "ListBlobs",
+				Ops:          1,
+			},
+			classification: RateLimitClassificationContext{Side: RateLimitSource, Provider: RateLimitProviderAzureBlob},
+		},
+	}
+	for i, attempt := range attempts {
+		response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}
+		if err := observeRateLimitHTTPResponseAt(
+			accounting,
+			attempt.metadata,
+			attempt.classification,
+			nil,
+			response,
+			start.Add(time.Duration(i)*100*time.Millisecond),
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot, err := accounting.RateLimitWorkRatesAt(start, start.Add(time.Second), start.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, attempt := range attempts {
+		key := RateLimitWorkKey{
+			Endpoint:     attempt.metadata.Endpoint,
+			Side:         attempt.metadata.Side,
+			TrafficClass: attempt.metadata.TrafficClass,
+			Path:         attempt.metadata.Path,
+			Dimension:    RateLimitWorkOps,
+		}
+		if got := snapshot.Rates[key]; got.OfferedUnitsPerSecond != 1 || got.GoodputUnitsPerSecond != 1 {
+			t.Errorf("%s work: got %+v, want one offered and successful op", attempt.metadata.Operation, got)
+		}
+		bandwidthKey := key
+		bandwidthKey.Dimension = RateLimitWorkBandwidth
+		if _, exists := snapshot.Rates[bandwidthKey]; exists {
+			t.Errorf("%s unexpectedly contributed bandwidth work", attempt.metadata.Operation)
+		}
+	}
+}
+
+func TestRateLimitWorkRatesServerSideCopyCountsTargetOnce(t *testing.T) {
+	accounting := NewRateLimitAccounting()
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	metadata := RateLimitAttemptMetadata{
+		Endpoint:       "target.blob.core.windows.net",
+		Side:           RateLimitTarget,
+		TrafficClass:   RateLimitCopy,
+		Path:           RateLimitServerSideCopy,
+		Operation:      "PutBlockFromURL",
+		SourceEndpoint: "source.blob.core.windows.net",
+		Bytes:          4096,
+		Ops:            1,
+	}
+	response := &http.Response{StatusCode: http.StatusCreated, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}
+	if err := observeRateLimitHTTPResponseAt(
+		accounting,
+		metadata,
+		RateLimitClassificationContext{
+			Side:           RateLimitTarget,
+			Provider:       RateLimitProviderAzureBlob,
+			SourceProvider: RateLimitProviderAzureBlob,
+		},
+		nil,
+		response,
+		start.Add(100*time.Millisecond),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := len(accounting.WorkSnapshot()), 2; got != want {
+		t.Fatalf("server-side copy work streams: got %d, want target bandwidth and ops only", got)
+	}
+	for key := range accounting.WorkSnapshot() {
+		if key.Endpoint != metadata.Endpoint || key.Side != RateLimitTarget {
+			t.Fatalf("server-side source proxy was double-counted as work: %+v", key)
+		}
+	}
+}
+
+func TestRateLimitWorkRatesTransportFailureAndRetention(t *testing.T) {
+	accounting := NewRateLimitAccounting()
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	metadata := RateLimitAttemptMetadata{
+		Endpoint:     "target.blob.core.windows.net",
+		Side:         RateLimitTarget,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitClientSideCopy,
+		Operation:    "StageBlock",
+		Bytes:        1024,
+		Ops:          1,
+	}
+	if err := observeRateLimitTransportFailureAt(
+		accounting,
+		metadata,
+		RateLimitClassificationContext{Side: RateLimitTarget, Provider: RateLimitProviderAzureBlob},
+		nil,
+		start.Add(500*time.Millisecond),
+	); err != nil {
+		t.Fatal(err)
+	}
+	bandwidthKey := RateLimitWorkKey{
+		Endpoint:     metadata.Endpoint,
+		Side:         RateLimitTarget,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitClientSideCopy,
+		Dimension:    RateLimitWorkBandwidth,
+	}
+	snapshot, err := accounting.RateLimitWorkRatesAt(start, start.Add(time.Second), start.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshot.Rates[bandwidthKey]; got.OfferedUnitsPerSecond != 1024 || got.GoodputUnitsPerSecond != 0 {
+		t.Fatalf("transport failure work: got %+v, want offered only", got)
+	}
+
+	accounting.AdvanceRateLimitEvidence(start.Add(33 * time.Second))
+	empty, err := accounting.RateLimitWorkRatesAt(start.Add(32*time.Second), start.Add(33*time.Second), start.Add(33*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !empty.Complete || len(empty.Rates) != 0 {
+		t.Fatalf("known-empty interval was not reported as complete zero: %+v", empty)
+	}
+	expired, err := accounting.RateLimitWorkRatesAt(start, start.Add(time.Second), start.Add(33*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expired.Complete {
+		t.Fatal("overwritten work history was reported as complete")
+	}
+}
+
 func TestRateLimitAccountingRejectsInvalidInputWithoutRecording(t *testing.T) {
 	accounting := NewRateLimitAccounting()
 	validStream := RateLimitStreamKey{
@@ -1548,6 +1884,181 @@ func TestRateLimitAccountingConcurrentUpdates(t *testing.T) {
 
 	if got, want := accounting.ResponseSnapshot()[key].Successes, uint64(workers*updates); got != want {
 		t.Fatalf("concurrent success count: got %d, want %d", got, want)
+	}
+}
+
+func TestRateLimitEvidenceClosesAndQualifiesOnWorkerTick(t *testing.T) {
+	accounting := NewRateLimitAccounting()
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	key := RateLimitStreamKey{
+		Endpoint:     "s3.example.test/bucket",
+		Side:         RateLimitSource,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitClientSideCopy,
+		Dimension:    RateLimitOps,
+	}
+
+	for i := range 20 {
+		outcome := RateLimitOutcomeSuccess
+		if i < 3 {
+			outcome = RateLimitOutcomeThrottle
+		}
+		if err := accounting.RecordResponseAt(key, outcome, start.Add(100*time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	snapshot := accounting.AdvanceRateLimitEvidence(start.Add(time.Second))
+	if len(snapshot.ClosedPools) != 1 {
+		t.Fatalf("closed pools: got %d, want 1", len(snapshot.ClosedPools))
+	}
+	window := snapshot.ClosedPools[0]
+	if window.Stream != key ||
+		!window.StartedAt.Equal(start) ||
+		!window.ClosedAt.Equal(start.Add(time.Second)) ||
+		window.EligibleResponses != 20 ||
+		window.Throttles != 3 ||
+		!window.Sufficient ||
+		!window.Qualified ||
+		window.Quiet {
+		t.Fatalf("unexpected evidence window or unaligned interval: %+v", window)
+	}
+}
+
+func TestRateLimitEvidenceUnknownAndPendingCannotEstablishQuiet(t *testing.T) {
+	accounting := NewRateLimitAccounting()
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	metadata := RateLimitAttemptMetadata{
+		Endpoint:     "s3.example.test/bucket",
+		Side:         RateLimitSource,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitClientSideCopy,
+		Operation:    "GetObject",
+		Ops:          1,
+	}
+	classification := RateLimitClassificationContext{Side: RateLimitSource, Provider: RateLimitProviderS3}
+	if err := accounting.RecordAttemptStarted(metadata, classification, start); err != nil {
+		t.Fatal(err)
+	}
+	key := RateLimitStreamKey{
+		Endpoint:     metadata.Endpoint,
+		Side:         RateLimitSource,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitClientSideCopy,
+		Dimension:    RateLimitOps,
+	}
+	if err := accounting.RecordResponseAt(key, RateLimitOutcomeUnknown, start.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot := accounting.AdvanceRateLimitEvidence(start.Add(5 * time.Second))
+	var window *RateLimitEvidenceWindow
+	for i := range snapshot.ClosedPools {
+		if snapshot.ClosedPools[i].Stream == key {
+			window = &snapshot.ClosedPools[i]
+			break
+		}
+	}
+	if window == nil {
+		t.Fatalf("missing closed evidence window for %+v", key)
+	}
+	if window.EligibleResponses != 0 ||
+		window.Unknown != 1 ||
+		window.InFlightAtClose != 1 ||
+		window.Sufficient ||
+		window.Qualified ||
+		window.Quiet {
+		t.Fatalf("unknown/pending window incorrectly supplied evidence: %+v", window)
+	}
+
+	if err := accounting.RecordAttemptFinished(metadata, classification, start.Add(6*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRateLimitEvidenceStrictRatioAndStreamIsolation(t *testing.T) {
+	accounting := NewRateLimitAccounting()
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	copyKey := RateLimitStreamKey{
+		Endpoint:     "account-a",
+		Side:         RateLimitTarget,
+		TrafficClass: RateLimitCopy,
+		Path:         RateLimitClientSideCopy,
+		Dimension:    RateLimitOps,
+	}
+	listingKey := copyKey
+	listingKey.TrafficClass = RateLimitEnumeration
+	listingKey.Path = RateLimitDirectListing
+
+	for i := range 300 {
+		outcome := RateLimitOutcomeSuccess
+		if i < 3 {
+			outcome = RateLimitOutcomeThrottle
+		}
+		if err := accounting.RecordResponseAt(copyKey, outcome, start); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 20 {
+		if err := accounting.RecordResponseAt(listingKey, RateLimitOutcomeSuccess, start); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	snapshot := accounting.AdvanceRateLimitEvidence(start.Add(time.Second))
+	if len(snapshot.ClosedPools) != 2 {
+		t.Fatalf("closed pools: got %d, want separate copy and listing windows", len(snapshot.ClosedPools))
+	}
+	for _, window := range snapshot.ClosedPools {
+		switch window.Stream.TrafficClass {
+		case RateLimitCopy:
+			if window.Throttles != 3 || window.Qualified || !window.Quiet {
+				t.Fatalf("exact 1%% ratio must not qualify: %+v", window)
+			}
+		case RateLimitEnumeration:
+			if window.EligibleResponses != 20 || window.Throttles != 0 || !window.Quiet {
+				t.Fatalf("unexpected enumeration window: %+v", window)
+			}
+		default:
+			t.Fatalf("unexpected traffic class: %+v", window.Stream)
+		}
+	}
+}
+
+func TestRateLimitEvidenceSourceStreamsOnlyForServerSideCopy(t *testing.T) {
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	classification := RateLimitClassificationContext{
+		Side:           RateLimitTarget,
+		Provider:       RateLimitProviderAzureBlob,
+		SourceProvider: RateLimitProviderAzureBlob,
+	}
+	for _, path := range []RateLimitPath{RateLimitClientSideCopy, RateLimitServerSideCopy} {
+		accounting := NewRateLimitAccounting()
+		metadata := RateLimitAttemptMetadata{
+			Endpoint:       "dstacct.blob.core.windows.net",
+			Side:           RateLimitTarget,
+			TrafficClass:   RateLimitCopy,
+			Path:           path,
+			Operation:      "CommitBlockList",
+			SourceEndpoint: "srcacct.blob.core.windows.net",
+			Ops:            1,
+		}
+		if err := accounting.RecordAttemptStarted(metadata, classification, start); err != nil {
+			t.Fatal(err)
+		}
+		sourceStreams := 0
+		for _, window := range accounting.AdvanceRateLimitEvidence(start).OpenPools {
+			if window.Stream.Side == RateLimitSource {
+				sourceStreams++
+			}
+		}
+		wantSource := 0
+		if path == RateLimitServerSideCopy {
+			wantSource = 5
+		}
+		if sourceStreams != wantSource {
+			t.Errorf("%s: source in-flight streams got %d, want %d", path, sourceStreams, wantSource)
+		}
 	}
 }
 

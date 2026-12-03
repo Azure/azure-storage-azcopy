@@ -57,6 +57,26 @@ func TestEnumerationAttemptContextPreservesProviderAndScope(t *testing.T) {
 	}
 }
 
+func TestEnumerationAttemptContextCollapsesAzureBlobDirectoryPrefixes(t *testing.T) {
+	ctx := ensureRateLimitAccounting(context.Background())
+	ctx = withEnumerationRateLimitAttempt(
+		ctx,
+		"srcacct.blob.core.windows.net",
+		common.RateLimitSource,
+		common.RateLimitProviderAzureBlob,
+		"ListBlobsHierarchy",
+		"a/",
+	)
+
+	_, metadata, _, ok := common.RateLimitAttemptFromContext(ctx)
+	if !ok {
+		t.Fatal("expected annotated enumeration attempt")
+	}
+	if metadata.Prefix != "" {
+		t.Fatalf("Azure Blob listing prefix: got %q, want account-scoped stream", metadata.Prefix)
+	}
+}
+
 func TestEnumerationAttemptContextIsNoopWithoutAccounting(t *testing.T) {
 	ctx := context.Background()
 	got := withEnumerationRateLimitAttempt(

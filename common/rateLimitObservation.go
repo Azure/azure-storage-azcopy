@@ -137,10 +137,14 @@ type rateLimitAttemptContextKey struct{}
 type rateLimitAttemptContext struct {
 	metadata       RateLimitAttemptMetadata
 	classification RateLimitClassificationContext
+	evidenceKeys   []rateLimitEvidenceKey
 }
 
 // WithRateLimitAccounting binds worker-local accounting to a job context.
 func WithRateLimitAccounting(ctx context.Context, accounting *RateLimitAccounting) context.Context {
+	if accounting != nil {
+		accounting.startRateLimitEvidenceTicker(ctx)
+	}
 	return context.WithValue(ctx, rateLimitAccountingContextKey{}, accounting)
 }
 
@@ -165,6 +169,7 @@ func WithRateLimitAttempt(ctx context.Context, metadata RateLimitAttemptMetadata
 	return context.WithValue(ctx, rateLimitAttemptContextKey{}, rateLimitAttemptContext{
 		metadata:       metadata,
 		classification: classification,
+		evidenceKeys:   rateLimitEvidenceStreamKeys(metadata, classification),
 	}), nil
 }
 
@@ -179,15 +184,49 @@ func RateLimitAccountingFromContext(ctx context.Context) (*RateLimitAccounting, 
 
 // RateLimitAttemptFromContext exposes the metadata attached to an SDK call.
 func RateLimitAttemptFromContext(ctx context.Context) (*RateLimitAccounting, RateLimitAttemptMetadata, RateLimitClassificationContext, bool) {
-	accounting, ok := RateLimitAccountingFromContext(ctx)
-	if !ok {
-		return nil, RateLimitAttemptMetadata{}, RateLimitClassificationContext{}, false
-	}
-	attempt, ok := ctx.Value(rateLimitAttemptContextKey{}).(rateLimitAttemptContext)
+	accounting, attempt, ok := rateLimitAttemptFromContext(ctx)
 	if !ok {
 		return nil, RateLimitAttemptMetadata{}, RateLimitClassificationContext{}, false
 	}
 	return accounting, attempt.metadata, attempt.classification, true
+}
+
+func rateLimitAttemptFromContext(ctx context.Context) (*RateLimitAccounting, rateLimitAttemptContext, bool) {
+	accounting, ok := RateLimitAccountingFromContext(ctx)
+	if !ok {
+		return nil, rateLimitAttemptContext{}, false
+	}
+	attempt, ok := ctx.Value(rateLimitAttemptContextKey{}).(rateLimitAttemptContext)
+	if !ok {
+		return nil, rateLimitAttemptContext{}, false
+	}
+	return accounting, attempt, true
+}
+
+// RecordRateLimitAttemptStarted records in-flight state for the annotated request in ctx.
+func RecordRateLimitAttemptStarted(ctx context.Context, at time.Time) error {
+	accounting, attempt, ok := rateLimitAttemptFromContext(ctx)
+	if !ok {
+		return errors.New("rate-limit attempt annotation is missing from request context")
+	}
+	if accounting.evidence == nil {
+		return nil
+	}
+	accounting.evidence.recordAttemptStarted(attempt.evidenceKeys, at)
+	return nil
+}
+
+// RecordRateLimitAttemptFinished removes in-flight state for the annotated request in ctx.
+func RecordRateLimitAttemptFinished(ctx context.Context, at time.Time) error {
+	accounting, attempt, ok := rateLimitAttemptFromContext(ctx)
+	if !ok {
+		return errors.New("rate-limit attempt annotation is missing from request context")
+	}
+	if accounting.evidence == nil {
+		return nil
+	}
+	accounting.evidence.recordAttemptFinished(attempt.evidenceKeys, at)
+	return nil
 }
 
 // RateLimitEndpointIdentity returns a sanitized endpoint identity without path,
@@ -245,22 +284,36 @@ func NewRateLimitRoundTripper(next http.RoundTripper) http.RoundTripper {
 
 // RoundTrip forwards the request and records its annotated HTTP outcome.
 func (t rateLimitRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	_, metadata, _, annotated := RateLimitAttemptFromContext(request.Context())
+	attemptStarted := false
+	if annotated {
+		if err := RecordRateLimitAttemptStarted(request.Context(), time.Now()); err != nil {
+			LogRateLimitObservationError(nil, "S3 transport attempt start", metadata.Operation, err)
+		} else {
+			attemptStarted = true
+		}
+	}
+
 	response, requestErr := t.next.RoundTrip(request)
-	accounting, metadata, classification, ok := RateLimitAttemptFromContext(request.Context())
-	if !ok {
+	if !annotated {
 		return response, requestErr
 	}
 
 	var observationErr error
 	if response == nil {
 		if requestErr != nil {
-			observationErr = ObserveRateLimitTransportFailure(accounting, metadata, classification)
+			observationErr = ObserveRateLimitTransportFailureFromContext(request.Context())
 		}
 	} else {
-		observationErr = ObserveRateLimitHTTPResponse(accounting, metadata, classification, response)
+		observationErr = ObserveRateLimitHTTPResponseFromContext(request.Context(), response)
 	}
 	if observationErr != nil {
 		LogRateLimitObservationError(nil, "S3 transport observation", metadata.Operation, observationErr)
+	}
+	if attemptStarted {
+		if err := RecordRateLimitAttemptFinished(request.Context(), time.Now()); err != nil {
+			LogRateLimitObservationError(nil, "S3 transport attempt finish", metadata.Operation, err)
+		}
 	}
 	return response, requestErr
 }
@@ -269,6 +322,38 @@ func (t rateLimitRoundTripper) RoundTrip(request *http.Request) (*http.Response,
 // attempt. Eligible dimensions receive denominator samples; only the primary
 // classified throttle dimension receives a throttle numerator.
 func ObserveRateLimitHTTPResponse(accounting *RateLimitAccounting, metadata RateLimitAttemptMetadata, classificationContext RateLimitClassificationContext, response *http.Response) error {
+	return observeRateLimitHTTPResponse(accounting, metadata, classificationContext, nil, response)
+}
+
+// ObserveRateLimitHTTPResponseFromContext observes the response using the precomputed streams on ctx.
+func ObserveRateLimitHTTPResponseFromContext(ctx context.Context, response *http.Response) error {
+	accounting, attempt, ok := rateLimitAttemptFromContext(ctx)
+	if !ok {
+		return errors.New("rate-limit attempt annotation is missing from request context")
+	}
+	return observeRateLimitHTTPResponse(accounting, attempt.metadata, attempt.classification, attempt.evidenceKeys, response)
+}
+
+func observeRateLimitHTTPResponse(
+	accounting *RateLimitAccounting,
+	metadata RateLimitAttemptMetadata,
+	classificationContext RateLimitClassificationContext,
+	preparedKeys []rateLimitEvidenceKey,
+	response *http.Response,
+) error {
+	return observeRateLimitHTTPResponseAt(accounting, metadata, classificationContext, preparedKeys, response, time.Now())
+}
+
+// observeRateLimitHTTPResponseAt classifies and records a response and its work
+// at the supplied completion timestamp.
+func observeRateLimitHTTPResponseAt(
+	accounting *RateLimitAccounting,
+	metadata RateLimitAttemptMetadata,
+	classificationContext RateLimitClassificationContext,
+	preparedKeys []rateLimitEvidenceKey,
+	response *http.Response,
+	observedAt time.Time,
+) error {
 	if response == nil {
 		return errors.New("cannot observe rate-limit response: response is nil")
 	}
@@ -277,41 +362,101 @@ func ObserveRateLimitHTTPResponse(accounting *RateLimitAccounting, metadata Rate
 	}
 	parsed, parseErr := ParseRateLimitHTTPResponse(response)
 	classification := ClassifyRateLimitResponse(parsed, classificationContext)
-	dimensions := rateLimitObservationDimensions(metadata, classificationContext, classification.Side)
 	if parseErr != nil {
 		classification.Outcome = RateLimitOutcomeUnknown
 		classification.Dimension = RateLimitUnknown
 	}
+	workStorage, workCount := rateLimitAttemptWork(metadata, classificationContext, classification.Outcome)
 
-	endpoint := metadata.Endpoint
-	prefix := metadata.Prefix
-	if classification.Side == RateLimitSource && metadata.SourceEndpoint != "" {
-		endpoint = metadata.SourceEndpoint
-	}
-	if classification.Side == RateLimitSource && metadata.SourcePrefix != "" {
-		prefix = metadata.SourcePrefix
-	}
-	for _, dimension := range dimensions {
-		outcome := classification.Outcome
-		if outcome == RateLimitOutcomeThrottle && dimension != classification.Dimension {
-			outcome = RateLimitOutcomeFailure
+	isSourceProxy := metadata.Path == RateLimitServerSideCopy && metadata.SourceEndpoint != ""
+	if isSourceProxy {
+		targetOutcome := classification.Outcome
+		targetThrottleDimension := classification.Dimension
+		if classification.Side == RateLimitSource {
+			targetOutcome = RateLimitOutcomeFailure
+			targetThrottleDimension = RateLimitUnknown
 		}
-		key := RateLimitStreamKey{
-			Endpoint:     endpoint,
-			Side:         classification.Side,
-			TrafficClass: metadata.TrafficClass,
-			Path:         metadata.Path,
-			Dimension:    dimension,
-			Prefix:       prefix,
+		if parseErr != nil {
+			targetOutcome = RateLimitOutcomeUnknown
+			targetThrottleDimension = RateLimitUnknown
 		}
-		if err := accounting.RecordResponse(key, outcome); err != nil {
+		var sampleStorage [10]rateLimitResponseSample
+		samples := appendRateLimitResponseSamples(
+			sampleStorage[:0],
+			metadata,
+			classificationContext,
+			metadata.Side,
+			metadata.Endpoint,
+			metadata.Prefix,
+			classificationContext.Provider,
+			targetOutcome,
+			targetThrottleDimension,
+			parsed.StatusCode,
+			preparedKeys,
+		)
+
+		sourceOutcome := classification.Outcome
+		sourceThrottleDimension := classification.Dimension
+		sourceStatusCode := parsed.CopySourceStatusCode
+		if classification.Side != RateLimitSource {
+			sourceOutcome = classification.Outcome
+			if sourceOutcome == RateLimitOutcomeThrottle {
+				sourceOutcome = RateLimitOutcomeFailure
+			}
+			sourceThrottleDimension = RateLimitUnknown
+			sourceStatusCode = parsed.StatusCode
+		}
+		if sourceStatusCode == 0 {
+			sourceStatusCode = parsed.StatusCode
+		}
+		if parseErr != nil {
+			sourceOutcome = RateLimitOutcomeUnknown
+			sourceThrottleDimension = RateLimitUnknown
+		}
+		sourceProvider := classificationContext.SourceProvider
+		if sourceProvider == "" {
+			sourceProvider = classificationContext.Provider
+		}
+		samples = appendRateLimitResponseSamples(
+			samples,
+			metadata,
+			classificationContext,
+			RateLimitSource,
+			metadata.SourceEndpoint,
+			metadata.SourcePrefix,
+			sourceProvider,
+			sourceOutcome,
+			sourceThrottleDimension,
+			sourceStatusCode,
+			preparedKeys,
+		)
+		if err := accounting.recordResponseSamples(samples, observedAt, workStorage[:workCount]); err != nil {
 			return err
 		}
-		if err := accounting.RecordDiagnostic(RateLimitDiagnosticKey{
-			Stream:     key,
-			Operation:  metadata.Operation,
-			StatusCode: parsed.StatusCode,
-		}); err != nil {
+	} else {
+		endpoint := metadata.Endpoint
+		prefix := metadata.Prefix
+		if classification.Side == RateLimitSource && metadata.SourceEndpoint != "" {
+			endpoint = metadata.SourceEndpoint
+		}
+		if classification.Side == RateLimitSource && metadata.SourcePrefix != "" {
+			prefix = metadata.SourcePrefix
+		}
+		var sampleStorage [5]rateLimitResponseSample
+		samples := appendRateLimitResponseSamples(
+			sampleStorage[:0],
+			metadata,
+			classificationContext,
+			classification.Side,
+			endpoint,
+			prefix,
+			classificationContext.Provider,
+			classification.Outcome,
+			classification.Dimension,
+			parsed.StatusCode,
+			preparedKeys,
+		)
+		if err := accounting.recordResponseSamples(samples, observedAt, workStorage[:workCount]); err != nil {
 			return err
 		}
 	}
@@ -321,25 +466,133 @@ func ObserveRateLimitHTTPResponse(accounting *RateLimitAccounting, metadata Rate
 	return nil
 }
 
+// appendRateLimitResponseSamples builds one outcome sample per eligible
+// dimension, reusing prepared evidence keys when available.
+func appendRateLimitResponseSamples(
+	samples []rateLimitResponseSample,
+	metadata RateLimitAttemptMetadata,
+	classificationContext RateLimitClassificationContext,
+	side RateLimitSide,
+	endpoint string,
+	prefix string,
+	provider RateLimitProvider,
+	outcome RateLimitOutcome,
+	throttleDimension RateLimitDimension,
+	statusCode int,
+	preparedKeys []rateLimitEvidenceKey,
+) []rateLimitResponseSample {
+	context := classificationContext
+	context.Side = side
+	context.Provider = provider
+	sideMetadata := metadata
+	sideMetadata.Side = side
+	sideMetadata.Prefix = prefix
+	dimensions := rateLimitObservationDimensions(sideMetadata, context, side)
+	for _, dimension := range dimensions {
+		streamOutcome := outcome
+		if streamOutcome == RateLimitOutcomeThrottle && dimension != throttleDimension {
+			streamOutcome = RateLimitOutcomeFailure
+		}
+		key := RateLimitStreamKey{
+			Endpoint:     endpoint,
+			Side:         side,
+			TrafficClass: metadata.TrafficClass,
+			Path:         metadata.Path,
+			Dimension:    dimension,
+			Prefix:       prefix,
+		}
+		var ref rateLimitEvidenceKey
+		found := false
+		for _, prepared := range preparedKeys {
+			if prepared.stream == key {
+				ref = prepared
+				found = true
+				break
+			}
+		}
+		if !found {
+			ref = rateLimitEvidenceKey{stream: key, shard: rateLimitEvidenceShardIndex(key)}
+		}
+		sample := rateLimitResponseSample{key: key, evidenceKey: ref, outcome: streamOutcome}
+		if statusCode > 0 {
+			sample.diagnostic = RateLimitDiagnosticKey{
+				Stream:     key,
+				Operation:  metadata.Operation,
+				StatusCode: statusCode,
+			}
+			sample.hasDiagnostic = true
+		}
+		samples = append(samples, sample)
+	}
+	return samples
+}
+
 // ObserveRateLimitTransportFailure records an attempt that failed without an
 // HTTP response.
 func ObserveRateLimitTransportFailure(accounting *RateLimitAccounting, metadata RateLimitAttemptMetadata, classificationContext RateLimitClassificationContext) error {
+	return observeRateLimitTransportFailure(
+		accounting,
+		metadata,
+		classificationContext,
+		rateLimitEvidenceStreamKeys(metadata, classificationContext),
+	)
+}
+
+// ObserveRateLimitTransportFailureFromContext records a transport error for the annotated request in ctx.
+func ObserveRateLimitTransportFailureFromContext(ctx context.Context) error {
+	accounting, attempt, ok := rateLimitAttemptFromContext(ctx)
+	if !ok {
+		return errors.New("rate-limit attempt annotation is missing from request context")
+	}
+	return observeRateLimitTransportFailure(accounting, attempt.metadata, attempt.classification, attempt.evidenceKeys)
+}
+
+func observeRateLimitTransportFailure(
+	accounting *RateLimitAccounting,
+	metadata RateLimitAttemptMetadata,
+	classificationContext RateLimitClassificationContext,
+	preparedKeys []rateLimitEvidenceKey,
+) error {
+	return observeRateLimitTransportFailureAt(accounting, metadata, classificationContext, preparedKeys, time.Now())
+}
+
+// observeRateLimitTransportFailureAt records a response-free attempt and its
+// offered work at the supplied completion timestamp.
+func observeRateLimitTransportFailureAt(
+	accounting *RateLimitAccounting,
+	metadata RateLimitAttemptMetadata,
+	classificationContext RateLimitClassificationContext,
+	preparedKeys []rateLimitEvidenceKey,
+	observedAt time.Time,
+) error {
 	if accounting == nil {
 		return errors.New("rate-limit accounting is nil")
 	}
-	for _, dimension := range rateLimitObservationDimensions(metadata, classificationContext, metadata.Side) {
-		if err := accounting.RecordResponse(RateLimitStreamKey{
+	dimensions := rateLimitObservationDimensions(metadata, classificationContext, metadata.Side)
+	var sampleStorage [5]rateLimitResponseSample
+	samples := sampleStorage[:0]
+	for _, dimension := range dimensions {
+		key := RateLimitStreamKey{
 			Endpoint:     metadata.Endpoint,
 			Side:         metadata.Side,
 			TrafficClass: metadata.TrafficClass,
 			Path:         metadata.Path,
 			Dimension:    dimension,
 			Prefix:       metadata.Prefix,
-		}, RateLimitOutcomeTransportFailure); err != nil {
-			return err
 		}
+		ref := rateLimitEvidenceKey{stream: key, shard: rateLimitEvidenceShardIndex(key)}
+		for _, prepared := range preparedKeys {
+			if prepared.stream == key {
+				ref = prepared
+				break
+			}
+		}
+		samples = append(samples, rateLimitResponseSample{
+			key: key, evidenceKey: ref, outcome: RateLimitOutcomeTransportFailure,
+		})
 	}
-	return nil
+	workStorage, workCount := rateLimitAttemptWork(metadata, classificationContext, RateLimitOutcomeTransportFailure)
+	return accounting.recordResponseSamples(samples, observedAt, workStorage[:workCount])
 }
 
 // rateLimitObservationDimensions selects the dimensions eligible for a sample.
@@ -768,32 +1021,52 @@ type RateLimitResponseCounts struct {
 	TransportFailures uint64
 }
 
+// RateLimitWorkDimension identifies the units controlled by a work-rate series.
 type RateLimitWorkDimension string
 
 const (
 	RateLimitWorkBandwidth RateLimitWorkDimension = "bandwidth"
 	RateLimitWorkOps       RateLimitWorkDimension = "ops"
 	RateLimitWorkPrefix    RateLimitWorkDimension = "prefix"
+	RateLimitWorkRequests  RateLimitWorkDimension = "requests"
 )
 
+// RateLimitWorkKey scopes work totals to the endpoint, side, traffic class,
+// request path, controller dimension, and optional provider prefix.
 type RateLimitWorkKey struct {
-	Dimension RateLimitWorkDimension
-	Prefix    string
+	Endpoint     string
+	Side         RateLimitSide
+	TrafficClass RateLimitTrafficClass
+	Path         RateLimitPath
+	Dimension    RateLimitWorkDimension
+	Prefix       string
 }
 
+// RateLimitWorkCounts holds cumulative offered and successful units for a key.
 type RateLimitWorkCounts struct {
 	OfferedUnits uint64
 	GoodputUnits uint64
 }
 
-// RateLimitAccounting stores classified response counts and work rates' raw
-// units. It is intentionally agnostic to scheduling and controller policy.
+type rateLimitResponseSample struct {
+	key           RateLimitStreamKey
+	evidenceKey   rateLimitEvidenceKey
+	outcome       RateLimitOutcome
+	diagnostic    RateLimitDiagnosticKey
+	hasDiagnostic bool
+}
+
+// RateLimitAccounting stores classified response counts, cumulative work units,
+// and bounded work-rate history. It is agnostic to scheduling and controller policy.
 type RateLimitAccounting struct {
 	traceActivationOnce sync.Once
+	evidenceTickerOnce  sync.Once
 	mu                  sync.Mutex
 	responses           map[RateLimitStreamKey]RateLimitResponseCounts
 	diagnostics         map[RateLimitDiagnosticKey]uint64
 	work                map[RateLimitWorkKey]RateLimitWorkCounts
+	workHistory         rateLimitWorkHistory
+	evidence            *rateLimitEvidenceCollector
 }
 
 // NewRateLimitAccounting creates empty passive-observation counters.
@@ -802,38 +1075,91 @@ func NewRateLimitAccounting() *RateLimitAccounting {
 		responses:   make(map[RateLimitStreamKey]RateLimitResponseCounts),
 		diagnostics: make(map[RateLimitDiagnosticKey]uint64),
 		work:        make(map[RateLimitWorkKey]RateLimitWorkCounts),
+		workHistory: newRateLimitWorkHistory(),
+		evidence:    newRateLimitEvidenceCollector(),
 	}
 }
 
 // RecordResponse adds one response outcome to the specified stream.
 func (a *RateLimitAccounting) RecordResponse(key RateLimitStreamKey, outcome RateLimitOutcome) error {
+	return a.RecordResponseAt(key, outcome, time.Now())
+}
+
+// RecordResponseAt adds one outcome using its observation time for evidence pooling.
+func (a *RateLimitAccounting) RecordResponseAt(key RateLimitStreamKey, outcome RateLimitOutcome, observedAt time.Time) error {
 	if a == nil {
 		return errors.New("rate-limit accounting is nil")
 	}
 	if err := validateRateLimitStreamKey(key); err != nil {
 		return err
 	}
+	return a.recordResponseSamples([]rateLimitResponseSample{{
+		key:         key,
+		evidenceKey: rateLimitEvidenceKey{stream: key, shard: rateLimitEvidenceShardIndex(key)},
+		outcome:     outcome,
+	}}, observedAt, nil)
+}
+
+// recordResponseSamples atomically updates cumulative response/work counters,
+// then updates bounded evidence windows for the same response timestamp.
+func (a *RateLimitAccounting) recordResponseSamples(samples []rateLimitResponseSample, observedAt time.Time, work []rateLimitWorkDelta) error {
+	if a == nil {
+		return errors.New("rate-limit accounting is nil")
+	}
+	for _, sample := range samples {
+		if err := validateRateLimitStreamKey(sample.key); err != nil {
+			return err
+		}
+		if sample.outcome < RateLimitOutcomeSuccess || sample.outcome > RateLimitOutcomeTransportFailure {
+			return fmt.Errorf("invalid rate-limit response outcome %d", sample.outcome)
+		}
+		if sample.hasDiagnostic {
+			if err := validateRateLimitStreamKey(sample.diagnostic.Stream); err != nil {
+				return err
+			}
+			if sample.diagnostic.Operation == "" {
+				return errors.New("rate-limit diagnostic operation is required")
+			}
+			if sample.diagnostic.StatusCode < http.StatusOK || sample.diagnostic.StatusCode > 999 {
+				return fmt.Errorf("invalid rate-limit diagnostic status code %d", sample.diagnostic.StatusCode)
+			}
+		}
+	}
 
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	counts := a.responses[key]
-	switch outcome {
-	case RateLimitOutcomeSuccess:
-		counts.Responses++
-		counts.Successes++
-	case RateLimitOutcomeFailure:
-		counts.Responses++
-	case RateLimitOutcomeThrottle:
-		counts.Responses++
-		counts.Throttles++
-	case RateLimitOutcomeUnknown:
-		counts.Unknown++
-	case RateLimitOutcomeTransportFailure:
-		counts.TransportFailures++
-	default:
-		return fmt.Errorf("invalid rate-limit response outcome %d", outcome)
+	for _, sample := range samples {
+		counts := a.responses[sample.key]
+		switch sample.outcome {
+		case RateLimitOutcomeSuccess:
+			counts.Responses++
+			counts.Successes++
+		case RateLimitOutcomeFailure:
+			counts.Responses++
+		case RateLimitOutcomeThrottle:
+			counts.Responses++
+			counts.Throttles++
+		case RateLimitOutcomeUnknown:
+			counts.Unknown++
+		case RateLimitOutcomeTransportFailure:
+			counts.TransportFailures++
+		}
+		a.responses[sample.key] = counts
+		if sample.hasDiagnostic {
+			a.diagnostics[sample.diagnostic]++
+		}
 	}
-	a.responses[key] = counts
+	for _, delta := range work {
+		counts := a.work[delta.key]
+		counts.OfferedUnits += delta.offered
+		counts.GoodputUnits += delta.goodput
+		a.work[delta.key] = counts
+		a.workHistory.record(delta.key, delta.offered, delta.goodput, observedAt)
+	}
+	a.mu.Unlock()
+
+	if a.evidence != nil {
+		a.evidence.recordResponses(samples, observedAt)
+	}
 	return nil
 }
 
@@ -868,6 +1194,8 @@ func (a *RateLimitAccounting) RecordGoodput(key RateLimitWorkKey, units int64) e
 }
 
 // recordWork validates and atomically adds offered or completed work units.
+// recordWork adds caller-supplied work to cumulative totals and the current
+// history bucket.
 func (a *RateLimitAccounting) recordWork(key RateLimitWorkKey, units int64, goodput bool) error {
 	if a == nil {
 		return errors.New("rate-limit accounting is nil")
@@ -882,12 +1210,17 @@ func (a *RateLimitAccounting) recordWork(key RateLimitWorkKey, units int64, good
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	counts := a.work[key]
+	var delta rateLimitWorkDelta
+	delta.key = key
 	if goodput {
 		counts.GoodputUnits += uint64(units)
+		delta.goodput = uint64(units)
 	} else {
 		counts.OfferedUnits += uint64(units)
+		delta.offered = uint64(units)
 	}
 	a.work[key] = counts
+	a.workHistory.record(delta.key, delta.offered, delta.goodput, time.Now())
 	return nil
 }
 
@@ -964,6 +1297,7 @@ func validateRateLimitWorkKey(key RateLimitWorkKey) error {
 		if key.Prefix == "" {
 			return errors.New("prefix is required for prefix work")
 		}
+	case RateLimitWorkRequests:
 	default:
 		return fmt.Errorf("invalid rate-limit work dimension %q", key.Dimension)
 	}

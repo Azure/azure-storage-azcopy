@@ -50,6 +50,9 @@ func withEnumerationRateLimitAttempt(
 	}
 	dimensions := []common.RateLimitDimension{common.RateLimitOps, common.RateLimitTimeout}
 	if provider == common.RateLimitProviderAzureBlob {
+		// Azure Blob does not scale by virtual directory; per-directory keys
+		// would fragment evidence and exhaust the stream cap on wide trees.
+		prefix = ""
 		dimensions = []common.RateLimitDimension{
 			common.RateLimitBandwidth,
 			common.RateLimitOps,

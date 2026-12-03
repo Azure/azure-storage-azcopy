@@ -251,6 +251,22 @@ func TestRateLimitObservationPolicyCountsEachRetryOnce(t *testing.T) {
 	if got, want := snapshot[bandwidthKey], (common.RateLimitResponseCounts{Responses: 2, Successes: 1, Throttles: 1}); got != want {
 		t.Fatalf("bandwidth response counts: got %+v, want %+v", got, want)
 	}
+	work := accounting.WorkSnapshot()
+	bandwidthWorkKey := common.RateLimitWorkKey{
+		Endpoint:     "target.blob.core.windows.net",
+		Side:         common.RateLimitTarget,
+		TrafficClass: common.RateLimitCopy,
+		Path:         common.RateLimitClientSideCopy,
+		Dimension:    common.RateLimitWorkBandwidth,
+	}
+	if got, want := work[bandwidthWorkKey], (common.RateLimitWorkCounts{OfferedUnits: 2048, GoodputUnits: 1024}); got != want {
+		t.Fatalf("bandwidth work: got %+v, want %+v", got, want)
+	}
+	opsWorkKey := bandwidthWorkKey
+	opsWorkKey.Dimension = common.RateLimitWorkOps
+	if got, want := work[opsWorkKey], (common.RateLimitWorkCounts{OfferedUnits: 2, GoodputUnits: 1}); got != want {
+		t.Fatalf("ops work: got %+v, want %+v", got, want)
+	}
 }
 
 type rateLimitAttemptInfoStub struct {
