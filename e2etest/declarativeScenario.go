@@ -803,6 +803,10 @@ func (s *scenario) validateCPKByValue(expected, actual *blob.CPKInfo) {
 
 // Validate blob tags
 func (s *scenario) validateBlobTags(expected, actual common.BlobTags) {
+	// Trim malware scanning tags from actual received ones
+	delete(actual, "Malware+Scanning+scan+result")
+	delete(actual, "Malware+Scanning+scan+time+UTC")
+
 	s.a.Assert(len(expected), equals(), len(actual), fmt.Sprintf("Both should have same number of tags (expected: `%s`, actual: `%s`)", expected.ToString(), actual.ToString()))
 	for k, v := range expected {
 		exKey := url.QueryEscape(k)
