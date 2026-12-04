@@ -58,7 +58,10 @@ func CreateAccount(a Asserter, accountType AccountType, options *CreateAccountOp
 	accountARMDefinition := ARMStorageAccountCreateParams{
 		Location: "West US 2", // todo configurable
 		Properties: &ARMStorageAccountCreateProperties{
-			Tags: map[string]string{"Az.Sec.DisableAllowSharedKeyAccess::Skip": "Needed for AzCopy testing"},
+			// Disable anonymous public access on dynamically created accounts by default.
+			// Tests that need public access can re-enable it via ParamMutator.
+			AllowBlobPublicAccess: pointerTo(false),
+			Tags:                  map[string]string{"Az.Sec.DisableAllowSharedKeyAccess::Skip": "Needed for AzCopy testing"},
 		},
 	}
 
