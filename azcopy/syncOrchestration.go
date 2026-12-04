@@ -159,6 +159,7 @@ func (s *syncExecutor) enumerate(ctx context.Context, enumerator *traverser.Sync
 		},
 		IncrementSourceFolderEnumerationFailed:       func() { s.spt.incSourceEnumerationFailure(common.EEntityType.Folder()) },
 		IncrementDestinationFolderEnumerationFailed:  s.spt.IncrementDestinationFolderEnumerationFailed,
+		IncrementDestinationFileEnumerationFailed:    s.spt.IncrementDestinationFileEnumerationFailed,
 		IncrementDestinationFolderEnumerationSkipped: s.spt.IncrementDestinationFolderEnumerationSkipped,
 	}
 	if monitor != nil {

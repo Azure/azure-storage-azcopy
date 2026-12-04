@@ -25,6 +25,7 @@ type SyncJob struct {
 	EncodeDestinationPath                        func(string) string
 	IncrementSourceFolderEnumerationFailed       func()
 	IncrementDestinationFolderEnumerationFailed  func()
+	IncrementDestinationFileEnumerationFailed    func()
 	IncrementDestinationFolderEnumerationSkipped func()
 	Log                                          func(common.LogLevel, string, bool)
 	RegisterStats                                func(common.CustomStatsID, common.CustomStatsCallback)

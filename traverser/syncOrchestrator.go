@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/fileerror"
 	"github.com/Azure/azure-storage-azcopy/v10/common"
 	"github.com/Azure/azure-storage-azcopy/v10/common/buildmode"
 	"github.com/Azure/azure-storage-azcopy/v10/common/enum"
@@ -73,6 +74,7 @@ type minimalStoredObject struct {
 
 	isPresentAtDestination bool // Indicates if the object is present at the secondary location
 	IsVirtualPrefix        bool // Virtual directory prefix, not a real dir stub or HNS directory
+	invalidAtDestination   bool // An ancestor's name was rejected by the destination, so nothing below it can be transferred
 }
 
 // GetCustomSyncHandlerInfo returns a description of the current sync handler implementation.
@@ -95,39 +97,41 @@ type SyncTraverser struct {
 	sub_dirs []minimalStoredObject // Subdirectories discovered during traversal (queued for enqueueing post processing)
 }
 
-// SyncOrchErrorInfo holds information about files and folders that failed enumeration.
+// SyncOrchErrorInfo holds information about a file or folder that the sync orchestrator could not process,
+// on either the source or the destination.
 // Implements TraverserErrorItemInfo interface to provide consistent error reporting.
 type SyncOrchErrorInfo struct {
-	DirPath           string          // Full path to the directory or file that failed
-	DirName           string          // Name of the directory or file that failed
-	ErrorMsg          error           // The actual error that occurred during processing
-	TraverserLocation common.Location // The location of the error (source or destination)
+	ItemPath          string            // Full path to the file or folder that failed
+	ItemName          string            // Name of the file or folder that failed
+	ErrorMsg          error             // The actual error that occurred during processing
+	TraverserLocation common.Location   // The location of the error (source or destination)
+	EntityType        common.EntityType // Whether the failed item is a file, folder, symlink, etc.
 }
 
-// Compile-time check to ensure ErrorFileInfo implements TraverserErrorItemInfo
+// Compile-time check to ensure SyncOrchErrorInfo implements TraverserErrorItemInfo
 var _ TraverserErrorItemInfo = (*SyncOrchErrorInfo)(nil)
 
 ///////////////////////////////////////////////////////////////////////////
 // START - Implementing methods defined in TraverserErrorItemInfo
 
 func (e SyncOrchErrorInfo) FullPath() string {
-	return e.DirPath
+	return e.ItemPath
 }
 
 func (e SyncOrchErrorInfo) Name() string {
-	return e.DirName
+	return e.ItemName
 }
 
 func (e SyncOrchErrorInfo) Size() int64 {
-	return 0 // Size is not applicable for directories, so we return 0.
+	return 0 // Not tracked by the orchestrator.
 }
 
 func (e SyncOrchErrorInfo) LastModifiedTime() time.Time {
-	return time.Time{} // Last modified time is not applicable for directories, so we return zero time.
+	return time.Time{} // Not tracked by the orchestrator.
 }
 
 func (e SyncOrchErrorInfo) IsDir() bool {
-	return true // This struct is used for directories, so we return true.
+	return e.EntityType == common.EEntityType.Folder()
 }
 
 func (e SyncOrchErrorInfo) ErrorMessage() error {
@@ -397,6 +401,52 @@ func (st *SyncTraverser) finalize(scheduleTransfer bool) error {
 		}
 	}
 
+	return nil
+}
+
+// failChildrenInvalidAtDestination reports this directory's pending children as failed without
+// scheduling them, then queues its subdirectories to do the same without listing the destination.
+func (st *SyncTraverser) failChildrenInvalidAtDestination(errorChannel chan<- TraverserErrorItemInfo, enqueueDir func(parallel.Directory)) error {
+	r := st.run
+	dirPrefix := strings.TrimPrefix(st.dir, common.AZCOPY_PATH_SEPARATOR_STRING)
+
+	var children []StoredObject
+	st.enumerator.ObjectIndexer.rwMutex.RLock()
+	for path, child := range st.enumerator.ObjectIndexer.IndexMap {
+		// The directory's own entry is accounted for by its parent.
+		if path != dirPrefix && st.belongsToCurrentDirectory(path, dirPrefix) {
+			children = append(children, child)
+		}
+	}
+	st.enumerator.ObjectIndexer.rwMutex.RUnlock()
+
+	for _, child := range children {
+		_, destination := r.syncDirectoryResources(common.AZCOPY_PATH_SEPARATOR_STRING + child.RelativePath)
+		r.writeSyncErrToChannel(errorChannel, SyncOrchErrorInfo{
+			ItemPath:          destination.Value,
+			ItemName:          child.Name,
+			ErrorMsg:          fmt.Errorf("%s was not transferred: the destination does not support the name of an ancestor directory (%s)", child.RelativePath, fileerror.InvalidResourceName),
+			TraverserLocation: r.job.FromTo.To(),
+			EntityType:        child.EntityType,
+		})
+		if child.EntityType == common.EEntityType.Folder() {
+			r.reportDestinationFailure()
+		} else {
+			r.reportDestinationFileFailure()
+		}
+	}
+
+	if err := st.finalize(false); err != nil {
+		return err
+	}
+
+	for _, subDir := range st.sub_dirs {
+		enqueueDir(minimalStoredObject{
+			RelativePath:         subDir.RelativePath,
+			ChangeTime:           subDir.ChangeTime,
+			invalidAtDestination: true,
+		})
+	}
 	return nil
 }
 
@@ -760,10 +810,11 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 				errMsg = fmt.Sprintf("Creating source traverser failed for dir %s: %s", pt_src.Value, ptErr)
 				r.syncOrchestratorLog(common.LogError, errMsg)
 				r.writeSyncErrToChannel(ptt.Options.ErrorChannel, SyncOrchErrorInfo{
-					DirPath:           pt_src.Value,
-					DirName:           dir.(minimalStoredObject).RelativePath,
+					ItemPath:          pt_src.Value,
+					ItemName:          dir.(minimalStoredObject).RelativePath,
 					ErrorMsg:          errors.New(errMsg),
 					TraverserLocation: cca.FromTo.From(),
+					EntityType:        common.EEntityType.Folder(),
 				})
 				r.srcDirEnumerating.Add(-1)
 				if r.enableThrottling {
@@ -782,10 +833,11 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 				errMsg = fmt.Sprintf("Creating target traverser failed for dir %s: %s\n", st_src.Value, stErr)
 				r.syncOrchestratorLog(common.LogError, errMsg)
 				r.writeSyncErrToChannel(stt.Options.ErrorChannel, SyncOrchErrorInfo{
-					DirPath:           st_src.Value,
-					DirName:           dir.(minimalStoredObject).RelativePath,
+					ItemPath:          st_src.Value,
+					ItemName:          dir.(minimalStoredObject).RelativePath,
 					ErrorMsg:          errors.New(errMsg),
 					TraverserLocation: cca.FromTo.To(),
+					EntityType:        common.EEntityType.Folder(),
 				})
 				r.srcDirEnumerating.Add(-1)
 				if r.enableThrottling {
@@ -840,10 +892,11 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 				errMsg = fmt.Sprintf("Merge-join sync failed for dir %s: %s", errPath, mergeErr)
 				r.syncOrchestratorLog(common.LogError, errMsg, true)
 				r.writeSyncErrToChannel(ptt.Options.ErrorChannel, SyncOrchErrorInfo{
-					DirPath:           errPath,
-					DirName:           dir.(minimalStoredObject).RelativePath,
+					ItemPath:          errPath,
+					ItemName:          dir.(minimalStoredObject).RelativePath,
 					ErrorMsg:          errors.New(errMsg),
 					TraverserLocation: errLocation,
+					EntityType:        common.EEntityType.Folder(),
 				})
 				return mergeErr
 			}
@@ -870,10 +923,11 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 			errMsg = fmt.Sprintf("SyncOrchestrator: Creating source traverser failed for dir %s: %s", pt_src.Value, err)
 			r.syncOrchestratorLog(common.LogError, errMsg)
 			r.writeSyncErrToChannel(ptt.Options.ErrorChannel, SyncOrchErrorInfo{
-				DirPath:           pt_src.Value,
-				DirName:           dir.(minimalStoredObject).RelativePath,
+				ItemPath:          pt_src.Value,
+				ItemName:          dir.(minimalStoredObject).RelativePath,
 				ErrorMsg:          errors.New(errMsg),
 				TraverserLocation: cca.FromTo.From(),
+				EntityType:        common.EEntityType.Folder(),
 			})
 			r.reportSourceFailure()
 			return err
@@ -889,10 +943,11 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 			errMsg = fmt.Sprintf("SyncOrchestrator: Creating target traverser failed for dir %s: %s\n", st_src.Value, err)
 			r.syncOrchestratorLog(common.LogError, errMsg)
 			r.writeSyncErrToChannel(stt.Options.ErrorChannel, SyncOrchErrorInfo{
-				DirPath:           st_src.Value,
-				DirName:           dir.(minimalStoredObject).RelativePath,
+				ItemPath:          st_src.Value,
+				ItemName:          dir.(minimalStoredObject).RelativePath,
 				ErrorMsg:          errors.New(errMsg),
 				TraverserLocation: cca.FromTo.To(),
+				EntityType:        common.EEntityType.Folder(),
 			})
 			r.reportDestinationFailure()
 			return err
@@ -913,10 +968,11 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 			errMsg = fmt.Sprintf("SyncOrchestrator: primary traversal failed for dir %s : %s\n", pt_src.Value, err)
 			r.syncOrchestratorLog(common.LogError, errMsg)
 			r.writeSyncErrToChannel(ptt.Options.ErrorChannel, SyncOrchErrorInfo{
-				DirPath:           pt_src.Value,
-				DirName:           dir.(minimalStoredObject).RelativePath,
+				ItemPath:          pt_src.Value,
+				ItemName:          dir.(minimalStoredObject).RelativePath,
 				ErrorMsg:          errors.New(errMsg),
 				TraverserLocation: cca.FromTo.From(),
+				EntityType:        common.EEntityType.Folder(),
 			})
 			// Traversers count their own failures, except a root path they could not scan.
 			var rootErr *rootScanError
@@ -924,6 +980,10 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 				r.reportSourceFailure()
 			}
 			return err
+		}
+
+		if dir.(minimalStoredObject).invalidAtDestination {
+			return stra.failChildrenInvalidAtDestination(stt.Options.ErrorChannel, enqueueDir)
 		}
 
 		// Flag to control whether we traverse the destination
@@ -947,10 +1007,11 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 					errMsg = fmt.Sprintf("SyncOrchestrator: Sync finalize to skip target enumeration failed for source dir %s.\n", pt_src.Value)
 					r.syncOrchestratorLog(common.LogError, errMsg)
 					r.writeSyncErrToChannel(ptt.Options.ErrorChannel, SyncOrchErrorInfo{
-						DirPath:           pt_src.Value,
-						DirName:           dir.(minimalStoredObject).RelativePath,
+						ItemPath:          pt_src.Value,
+						ItemName:          dir.(minimalStoredObject).RelativePath,
 						ErrorMsg:          errors.New(errMsg),
 						TraverserLocation: cca.FromTo.From(),
+						EntityType:        common.EEntityType.Folder(),
 					})
 					return err
 				}
@@ -1007,23 +1068,30 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 					isDestinationPresent = false // Destination not found
 				} else {
 					r.writeSyncErrToChannel(stt.Options.ErrorChannel, SyncOrchErrorInfo{
-						DirPath:           st_src.Value,
-						DirName:           dir.(minimalStoredObject).RelativePath,
+						ItemPath:          st_src.Value,
+						ItemName:          dir.(minimalStoredObject).RelativePath,
 						ErrorMsg:          errors.New(errMsg),
 						TraverserLocation: cca.FromTo.To(),
+						EntityType:        common.EEntityType.Folder(),
 					})
 
 					r.reportDestinationFailure()
+
+					// Report the subtree once here rather than sending each item to storage to be rejected.
+					if fileerror.HasCode(err, fileerror.InvalidResourceName) {
+						return stra.failChildrenInvalidAtDestination(stt.Options.ErrorChannel, enqueueDir)
+					}
 
 					err = stra.finalize(false) // false indicates we do not want to schedule transfers yet
 					if err != nil {
 						errMsg = fmt.Sprintf("SyncOrchestrator: Failed to cleanup indexer object due to target traversal failure - %s. There may be unintended transfers.\n", pt_src.Value)
 						r.syncOrchestratorLog(common.LogError, errMsg)
 						r.writeSyncErrToChannel(ptt.Options.ErrorChannel, SyncOrchErrorInfo{
-							DirPath:           pt_src.Value,
-							DirName:           dir.(minimalStoredObject).RelativePath,
+							ItemPath:          pt_src.Value,
+							ItemName:          dir.(minimalStoredObject).RelativePath,
 							ErrorMsg:          errors.New(errMsg),
 							TraverserLocation: cca.FromTo.From(),
+							EntityType:        common.EEntityType.Folder(),
 						})
 						return err
 					}
@@ -1044,10 +1112,11 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 				errMsg = fmt.Sprintf("SyncOrchestrator: Sync finalize failed for source dir %s.\n", pt_src.Value)
 				r.syncOrchestratorLog(common.LogError, errMsg)
 				r.writeSyncErrToChannel(ptt.Options.ErrorChannel, SyncOrchErrorInfo{
-					DirPath:           pt_src.Value,
-					DirName:           dir.(minimalStoredObject).RelativePath,
+					ItemPath:          pt_src.Value,
+					ItemName:          dir.(minimalStoredObject).RelativePath,
 					ErrorMsg:          errors.New(errMsg),
 					TraverserLocation: cca.FromTo.From(),
+					EntityType:        common.EEntityType.Folder(),
 				})
 				return err
 			}

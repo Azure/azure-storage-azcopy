@@ -42,6 +42,7 @@ type SyncEnumerationStats struct {
 	SourceFileEnumerationFailed         uint64
 	SourceFolderEnumerationFailed       uint64
 	DestinationFolderEnumerationFailed  uint64
+	DestinationFileEnumerationFailed    uint64
 	DestinationFolderEnumerationSkipped uint64
 	SkippedArchiveFileCount             uint64
 	FirstPartOrdered                    bool
@@ -71,6 +72,7 @@ type syncProgressTracker struct {
 	atomicSourceFileEnumerationFailed         uint64
 	atomicSourceFolderEnumerationFailed       uint64
 	atomicDestinationFolderEnumerationFailed  uint64
+	atomicDestinationFileEnumerationFailed    uint64
 	atomicDestinationFolderEnumerationSkipped uint64
 	atomicSkippedArchiveFileCount             uint64
 	atomicScanningStatus                      uint32
@@ -322,6 +324,10 @@ func (spt *syncProgressTracker) IncrementDestinationFolderEnumerationFailed() {
 	spt.incDestinationFolderFailed()
 }
 
+func (spt *syncProgressTracker) IncrementDestinationFileEnumerationFailed() {
+	atomic.AddUint64(&spt.atomicDestinationFileEnumerationFailed, 1)
+}
+
 func (spt *syncProgressTracker) IncrementDestinationFolderEnumerationSkipped() {
 	spt.incDestinationFolderSkipped()
 }
@@ -365,6 +371,7 @@ func (spt *syncProgressTracker) GetEnumerationStats() SyncEnumerationStats {
 		SourceFileEnumerationFailed:         atomic.LoadUint64(&spt.atomicSourceFileEnumerationFailed),
 		SourceFolderEnumerationFailed:       atomic.LoadUint64(&spt.atomicSourceFolderEnumerationFailed),
 		DestinationFolderEnumerationFailed:  atomic.LoadUint64(&spt.atomicDestinationFolderEnumerationFailed),
+		DestinationFileEnumerationFailed:    atomic.LoadUint64(&spt.atomicDestinationFileEnumerationFailed),
 		DestinationFolderEnumerationSkipped: atomic.LoadUint64(&spt.atomicDestinationFolderEnumerationSkipped),
 		SkippedArchiveFileCount:             atomic.LoadUint64(&spt.atomicSkippedArchiveFileCount),
 		FirstPartOrdered:                    spt.firstPartOrdered(),

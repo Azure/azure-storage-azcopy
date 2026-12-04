@@ -480,6 +480,7 @@ type cookedSyncCmdArgs struct {
 
 	// defined the failure counters for sync operation through SyncOrchestrator
 	atomicDestinationFolderEnumerationFailed  atomic.Uint64
+	atomicDestinationFileEnumerationFailed    atomic.Uint64
 	atomicDestinationFolderEnumerationSkipped atomic.Uint64
 
 	source      common.ResourceString
@@ -1017,6 +1018,7 @@ Number of Folders Not Requiring Transfer: ...... %12v
 Source Folders Failed During Enumeration: ...... %12v
 Source Files Failed During Enumeration: ........ %12v
 Destination Folders Failed During Enumeration: . %12v
+Destination Files Failed During Enumeration: ... %12v
 Destination Folders Skipped During Enumeration: %13v
 ------------------------------------------------------------
 Total Number of Bytes Transferred: ............. %12v
@@ -1053,6 +1055,7 @@ Final Job Status: .............................. %12v
 		cca.atomicSourceFolderEnumerationFailed.Load(),
 		cca.atomicSourceFileEnumerationFailed.Load(),
 		cca.atomicDestinationFolderEnumerationFailed.Load(),
+		cca.atomicDestinationFileEnumerationFailed.Load(),
 		cca.atomicDestinationFolderEnumerationSkipped.Load(),
 
 		summary.TotalBytesTransferred,
@@ -1078,6 +1081,7 @@ Elapsed Time (Minutes): ........................ %12v
 Source Folders Failed During Enumeration: ...... %12v
 Source Files Failed During Enumeration: ........ %12v
 Destination Folders Failed During Enumeration: . %12v
+Destination Files Failed During Enumeration: ... %12v
 Destination Folders Skipped During Enumeration: %13v
 ------------------------------------------------------------
 `,
@@ -1092,6 +1096,7 @@ Destination Folders Skipped During Enumeration: %13v
 		cca.atomicSourceFolderEnumerationFailed.Load(),
 		cca.atomicSourceFileEnumerationFailed.Load(),
 		cca.atomicDestinationFolderEnumerationFailed.Load(),
+		cca.atomicDestinationFileEnumerationFailed.Load(),
 		cca.atomicDestinationFolderEnumerationSkipped.Load())
 }
 

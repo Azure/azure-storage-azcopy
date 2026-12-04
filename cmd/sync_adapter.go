@@ -173,6 +173,7 @@ func (h cliSyncHandler) OnEnumerationStats(stats azcopy.SyncEnumerationStats) {
 	c.atomicSourceFileEnumerationFailed.Store(stats.SourceFileEnumerationFailed)
 	c.atomicSourceFolderEnumerationFailed.Store(stats.SourceFolderEnumerationFailed)
 	c.atomicDestinationFolderEnumerationFailed.Store(stats.DestinationFolderEnumerationFailed)
+	c.atomicDestinationFileEnumerationFailed.Store(stats.DestinationFileEnumerationFailed)
 	c.atomicDestinationFolderEnumerationSkipped.Store(stats.DestinationFolderEnumerationSkipped)
 	var firstPartOrdered, scanningComplete uint32
 	if stats.FirstPartOrdered {

@@ -76,6 +76,12 @@ func (r *syncRun) reportDestinationFailure() {
 	}
 }
 
+func (r *syncRun) reportDestinationFileFailure() {
+	if r.job.IncrementDestinationFileEnumerationFailed != nil {
+		r.job.IncrementDestinationFileEnumerationFailed()
+	}
+}
+
 func (r *syncRun) reportDestinationSkipped() {
 	if r.job.IncrementDestinationFolderEnumerationSkipped != nil {
 		r.job.IncrementDestinationFolderEnumerationSkipped()
