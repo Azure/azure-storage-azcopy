@@ -86,12 +86,14 @@ func newRateLimitWorkHistory() rateLimitWorkHistory {
 
 // rateLimitAttemptWork maps one observed attempt to the controller units it
 // contributes, excluding server-side source proxies and Azure Files work.
+// Blob copy attempts with a partition prefix also contribute one request of
+// prefix work per side, which the hot-prefix controllers measure and pace.
 func rateLimitAttemptWork(
 	metadata RateLimitAttemptMetadata,
 	classification RateLimitClassificationContext,
 	outcome RateLimitOutcome,
-) ([2]rateLimitWorkDelta, int) {
-	var deltas [2]rateLimitWorkDelta
+) ([4]rateLimitWorkDelta, int) {
+	var deltas [4]rateLimitWorkDelta
 	count := 0
 	if classification.Provider == RateLimitProviderAzureFiles {
 		return deltas, count
@@ -141,8 +143,41 @@ func rateLimitAttemptWork(
 			}
 			count++
 		}
+		count = appendRateLimitPrefixWork(&deltas, count, metadata, metadata.Endpoint, RateLimitTarget, metadata.PartitionPrefix, goodput)
+		if metadata.Path == RateLimitServerSideCopy {
+			count = appendRateLimitPrefixWork(&deltas, count, metadata, metadata.SourceEndpoint, RateLimitSource, metadata.SourcePartitionPrefix, goodput)
+		}
 	}
 	return deltas, count
+}
+
+// appendRateLimitPrefixWork adds one request of prefix work for a tracked
+// partition prefix; empty and overflow prefixes contribute nothing.
+func appendRateLimitPrefixWork(
+	deltas *[4]rateLimitWorkDelta,
+	count int,
+	metadata RateLimitAttemptMetadata,
+	endpoint string,
+	side RateLimitSide,
+	prefix string,
+	goodput uint64,
+) int {
+	if endpoint == "" || prefix == "" || prefix == rateLimitOverflowPartitionPrefix {
+		return count
+	}
+	deltas[count] = rateLimitWorkDelta{
+		key: RateLimitWorkKey{
+			Endpoint:     endpoint,
+			Side:         side,
+			TrafficClass: metadata.TrafficClass,
+			Path:         metadata.Path,
+			Dimension:    RateLimitWorkPrefix,
+			Prefix:       prefix,
+		},
+		offered: 1,
+		goodput: goodput,
+	}
+	return count + 1
 }
 
 // advance marks elapsed whole-second buckets through now, reusing expired slots.

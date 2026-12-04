@@ -24,6 +24,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -2392,6 +2393,10 @@ func TestRateLimitAdaptiveRoutesEvidenceByProviderAndDimension(t *testing.T) {
 		key.Dimension = dimension
 		return key
 	}
+	withPrefix := func(key RateLimitStreamKey, prefix string) RateLimitStreamKey {
+		key.Prefix = prefix
+		return key
+	}
 	listing := RateLimitStreamKey{Endpoint: target.Endpoint, Side: RateLimitSource, TrafficClass: RateLimitEnumeration, Path: RateLimitDirectListing}
 	download := withDimension(target, RateLimitBandwidth)
 	download.Side = RateLimitSource
@@ -2413,6 +2418,8 @@ func TestRateLimitAdaptiveRoutesEvidenceByProviderAndDimension(t *testing.T) {
 		{"server-side source proxy", RateLimitProviderAzureBlob, proxy, "bandwidth"},
 		{"client-side download is not admitted", RateLimitProviderAzureBlob, download, ""},
 		{"partition is hot-prefix only", RateLimitProviderAzureBlob, withDimension(target, RateLimitPartition), ""},
+		{"overflow partition prefix is not controlled", RateLimitProviderAzureBlob, withPrefix(withDimension(target, RateLimitPartition), rateLimitOverflowPartitionPrefix), ""},
+		{"listing partition is not controlled", RateLimitProviderAzureBlob, withPrefix(withDimension(listing, RateLimitPartition), "c/d/"), ""},
 		{"timeout is diagnostic", RateLimitProviderAzureBlob, withDimension(target, RateLimitTimeout), ""},
 		{"Azure Files keeps its controller", RateLimitProviderAzureFiles, withDimension(target, RateLimitOps), ""},
 		{"S3 source requests", RateLimitProviderS3, s3Stream, "s3:" + s3Stream.Endpoint},
@@ -2451,6 +2458,278 @@ func TestRateLimitAdaptiveOpsControllerCountsCopyAndEnumeration(t *testing.T) {
 	assertRateLimitRate(t, "ops admission rate", r.ops.bucket.rate(), r.ops.rate)
 	if r.bandwidth.capped {
 		t.Fatal("ops throttling must not cap bandwidth")
+	}
+}
+
+func TestRateLimitBlobPartitionPrefix(t *testing.T) {
+	for _, test := range []struct{ url, want string }{
+		{"https://acct.blob.core.windows.net/c/dir/sub/b.txt?sig=secret", "c/dir/"},
+		{"https://acct.blob.core.windows.net/c/b.txt", "c/"},
+		{"http://127.0.0.1:10000/devstoreaccount1/c/d/b", "c/d/"},
+		{"https://acct.blob.core.windows.net/", ""},
+		{"://bad", ""},
+	} {
+		if got := RateLimitBlobPartitionPrefix(test.url); got != test.want {
+			t.Errorf("%s: got %q, want %q", test.url, got, test.want)
+		}
+	}
+}
+
+func TestRateLimitPartitionPrefixSlotsAreBoundedAndFreedWhenIdle(t *testing.T) {
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	accounting := NewRateLimitAccounting()
+	const endpoint = "target.blob.core.windows.net"
+	bound := func(prefix string, at time.Time) string {
+		got, _ := accounting.boundPartitionPrefix(endpoint, RateLimitTarget, prefix, at)
+		return got
+	}
+	for i := 0; i < rateLimitMaxPartitionPrefixes; i++ {
+		prefix := fmt.Sprintf("c/a%d/", i)
+		if got := bound(prefix, start); got != prefix {
+			t.Fatalf("prefix %d: got %q", i, got)
+		}
+	}
+	if got := bound("c/a330/", start); got != rateLimitOverflowPartitionPrefix {
+		t.Fatalf("prefix beyond the cap: got %q, want overflow", got)
+	}
+	if got := bound("", start); got != "" {
+		t.Fatalf("an empty prefix stays empty, got %q", got)
+	}
+	// c/a0/ stays busy; every other folder goes idle.
+	if got := bound("c/a0/", start.Add(30*time.Second)); got != "c/a0/" {
+		t.Fatalf("a tracked prefix keeps its slot while every slot is used, got %q", got)
+	}
+	accounting.releaseIdlePartitionPrefixes(start.Add(rateLimitPartitionPrefixIdle - time.Second))
+	if got := accounting.partitionPrefixCount.Load(); got != rateLimitMaxPartitionPrefixes {
+		t.Fatalf("slots must not be freed before the idle period, got %d", got)
+	}
+	accounting.releaseIdlePartitionPrefixes(start.Add(rateLimitPartitionPrefixIdle))
+	if got := accounting.partitionPrefixCount.Load(); got != 1 {
+		t.Fatalf("only the busy prefix keeps its slot, got %d", got)
+	}
+	if got := bound("c/a330/", start.Add(rateLimitPartitionPrefixIdle)); got != "c/a330/" {
+		t.Fatalf("a later folder takes a freed slot, got %q", got)
+	}
+	if got := bound("c/a1/", start.Add(rateLimitPartitionPrefixIdle)); got != "c/a1/" {
+		t.Fatalf("a returning folder is tracked again under its own name, got %q", got)
+	}
+}
+
+func TestRateLimitAttemptsKeepTheirPartitionPrefixSlot(t *testing.T) {
+	accounting := NewRateLimitAccounting()
+	ctx := WithRateLimitAccounting(context.Background(), accounting)
+	ctx, err := WithRateLimitAttempt(ctx, RateLimitAttemptMetadata{
+		Endpoint:        "target.blob.core.windows.net",
+		Side:            RateLimitTarget,
+		TrafficClass:    RateLimitCopy,
+		Path:            RateLimitClientSideCopy,
+		Operation:       "StageBlock",
+		PartitionPrefix: "c/a110/",
+		Bytes:           1,
+		Ops:             1,
+	}, RateLimitClassificationContext{Side: RateLimitTarget, Provider: RateLimitProviderAzureBlob})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := rateLimitPrefixKey{endpoint: "target.blob.core.windows.net", side: RateLimitTarget, prefix: "c/a110/"}
+	retryAt := time.Now().Add(50 * time.Second)
+	if err := RecordRateLimitAttemptStarted(ctx, retryAt); err != nil {
+		t.Fatal(err)
+	}
+	accounting.releaseIdlePartitionPrefixes(retryAt.Add(rateLimitPartitionPrefixIdle - time.Second))
+	if !accounting.partitionPrefixTracked(key) {
+		t.Fatal("an attempt start (including a retry) must keep its prefix slot")
+	}
+	accounting.releaseIdlePartitionPrefixes(retryAt.Add(rateLimitPartitionPrefixIdle))
+	if accounting.partitionPrefixTracked(key) {
+		t.Fatal("the slot must be freed once the prefix is idle")
+	}
+}
+
+func TestRateLimitPartitionPrefixKeysOnlyPartitionStreamAndPrefixWork(t *testing.T) {
+	accounting := NewRateLimitAccounting()
+	metadata := RateLimitAttemptMetadata{
+		Endpoint:              "target.blob.core.windows.net",
+		Side:                  RateLimitTarget,
+		TrafficClass:          RateLimitCopy,
+		Path:                  RateLimitServerSideCopy,
+		Operation:             "PutBlobFromURL",
+		SourceEndpoint:        "source.blob.core.windows.net",
+		PartitionPrefix:       "c/d/",
+		SourcePartitionPrefix: "s/e/",
+		Bytes:                 1024,
+		Ops:                   1,
+	}
+	classification := RateLimitClassificationContext{
+		Side: RateLimitTarget, Provider: RateLimitProviderAzureBlob, SourceProvider: RateLimitProviderAzureBlob,
+	}
+	response := &http.Response{
+		StatusCode: http.StatusServiceUnavailable,
+		Header:     http.Header{},
+		Body:       io.NopCloser(strings.NewReader(`<Error><Code>ServerBusy</Code><Message>The server is busy.</Message></Error>`)),
+	}
+	if err := ObserveRateLimitHTTPResponse(accounting, metadata, classification, response); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := accounting.ResponseSnapshot()
+	target := RateLimitStreamKey{Endpoint: metadata.Endpoint, Side: RateLimitTarget, TrafficClass: RateLimitCopy,
+		Path: RateLimitServerSideCopy, Dimension: RateLimitPartition, Prefix: "c/d/"}
+	if got := snapshot[target]; got != (RateLimitResponseCounts{Responses: 1, Throttles: 1}) {
+		t.Fatalf("target partition stream: got %+v", got)
+	}
+	source := target
+	source.Endpoint, source.Side, source.Prefix = metadata.SourceEndpoint, RateLimitSource, "s/e/"
+	if got := snapshot[source]; got != (RateLimitResponseCounts{Responses: 1}) {
+		t.Fatalf("source-proxy partition stream: got %+v", got)
+	}
+	bandwidth := target
+	bandwidth.Dimension, bandwidth.Prefix = RateLimitBandwidth, ""
+	if got := snapshot[bandwidth]; got != (RateLimitResponseCounts{Responses: 1}) {
+		t.Fatalf("bandwidth stream must stay unprefixed, got %+v", got)
+	}
+
+	deltas, count := rateLimitAttemptWork(metadata, classification, RateLimitOutcomeSuccess)
+	var prefixWork []RateLimitWorkKey
+	for _, delta := range deltas[:count] {
+		if delta.key.Dimension == RateLimitWorkPrefix {
+			if delta.offered != 1 || delta.goodput != 1 {
+				t.Fatalf("prefix work must offer one request, got %+v", delta)
+			}
+			prefixWork = append(prefixWork, delta.key)
+		} else if delta.key.Prefix != "" {
+			t.Fatalf("account-level work must stay unprefixed, got %+v", delta.key)
+		}
+	}
+	if len(prefixWork) != 2 || prefixWork[0].Side != RateLimitTarget || prefixWork[0].Prefix != "c/d/" ||
+		prefixWork[1].Side != RateLimitSource || prefixWork[1].Endpoint != metadata.SourceEndpoint || prefixWork[1].Prefix != "s/e/" {
+		t.Fatalf("expected target and source prefix work, got %+v", prefixWork)
+	}
+
+	metadata.PartitionPrefix, metadata.SourcePartitionPrefix = rateLimitOverflowPartitionPrefix, ""
+	if _, count := rateLimitAttemptWork(metadata, classification, RateLimitOutcomeSuccess); count != 2 {
+		t.Fatalf("overflow and empty prefixes must add no prefix work, got %d deltas", count)
+	}
+}
+
+func newAdaptivePrefixTestStream(prefix string) adaptiveTestStream {
+	s := newAdaptiveTestStream(RateLimitPartition)
+	s.stream.Prefix = prefix
+	s.work.Dimension = RateLimitWorkPrefix
+	s.work.Prefix = prefix
+	return s
+}
+
+// trackAdaptivePrefix gives the test prefix a slot last used at, as an
+// annotated attempt would.
+func trackAdaptivePrefix(accounting *RateLimitAccounting, s adaptiveTestStream, at time.Time) {
+	accounting.boundPartitionPrefix(s.stream.Endpoint, s.stream.Side, s.stream.Prefix, at)
+}
+
+func TestRateLimitAdaptivePrefixControllerPacesOnlyHotPrefix(t *testing.T) {
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	hot, cold := newAdaptivePrefixTestStream("c/hot/"), newAdaptivePrefixTestStream("c/cold/")
+	accounting := newAdaptiveTestAccounting(RateLimitAdaptiveEnforce)
+	trackAdaptivePrefix(accounting, hot, start)
+	trackAdaptivePrefix(accounting, cold, start)
+	r := accounting.adaptive
+	if r.bucketFor(hot.work) != nil {
+		t.Fatal("no prefix is paced before it throttles")
+	}
+
+	recordAdaptiveTestResponses(t, accounting, hot, 1, 40, 21, start.Add(100*time.Millisecond))
+	recordAdaptiveTestResponses(t, accounting, cold, 1, 40, 0, start.Add(100*time.Millisecond))
+	adaptiveTestTick(accounting, start.Add(time.Second))
+
+	if len(r.prefixes) != 1 {
+		t.Fatalf("only the hot prefix gets a controller, got %d", len(r.prefixes))
+	}
+	c := r.prefixes[rateLimitPrefixKey{endpoint: hot.stream.Endpoint, side: RateLimitTarget, prefix: "c/hot/"}]
+	if c == nil || !c.capped || c.trips != 1 {
+		t.Fatalf("expected the hot prefix controller to trip, got %+v", c)
+	}
+	assertRateLimitRate(t, "hot prefix seed", c.rate, 0.95*19)
+	if r.bucketFor(hot.work) != &c.bucket || c.bucket.rate() != c.rate {
+		t.Fatal("hot prefix work must be admitted through its own bucket at the controller rate")
+	}
+	if r.bucketFor(cold.work) != nil {
+		t.Fatal("a cold prefix must not be paced")
+	}
+	if r.bandwidth.capped || r.ops.capped {
+		t.Fatal("partition throttling must not cap account-level controllers")
+	}
+	if snapshot := accounting.RateLimitAdaptiveSnapshot(); snapshot.Controllers[len(snapshot.Controllers)-1].Name !=
+		"prefix:"+string(RateLimitTarget)+":"+hot.stream.Endpoint+"/c/hot/" {
+		t.Fatalf("snapshot must list the prefix controller, got %+v", snapshot.Controllers)
+	}
+
+	// Verified quiet uncaps the controller; once its trip coverage ages out
+	// it is pruned and the prefix is no longer paced.
+	c.uncapQuiet = 1
+	quietAt := start.Add(rateLimitAdaptiveTripWindowSeconds*time.Second + 2*time.Second)
+	recordAdaptiveTestResponses(t, accounting, hot, 1, 20, 0, quietAt.Add(100*time.Millisecond))
+	adaptiveTestTick(accounting, quietAt.Add(time.Second))
+	if c.capped || c.uncaps != 1 {
+		t.Fatalf("expected the prefix controller to uncap, got capped=%v uncaps=%d", c.capped, c.uncaps)
+	}
+	if len(r.prefixes) != 0 || r.prefixBucketCount.Load() != 0 || r.bucketFor(hot.work) != nil {
+		t.Fatalf("an uncapped prefix controller without coverage must be pruned, got %d", len(r.prefixes))
+	}
+}
+
+func TestRateLimitAdaptiveCappedPrefixControllerIsReleasedWhenFolderIsIdle(t *testing.T) {
+	start := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	hot := newAdaptivePrefixTestStream("c/a110/")
+	accounting := newAdaptiveTestAccounting(RateLimitAdaptiveEnforce)
+	trackAdaptivePrefix(accounting, hot, start)
+	r := accounting.adaptive
+	recordAdaptiveTestResponses(t, accounting, hot, 1, 40, 21, start.Add(100*time.Millisecond))
+	adaptiveTestTick(accounting, start.Add(time.Second))
+	key := rateLimitPrefixKey{endpoint: hot.stream.Endpoint, side: RateLimitTarget, prefix: "c/a110/"}
+	c := r.prefixes[key]
+	if c == nil || !c.capped {
+		t.Fatal("expected a capped hot prefix controller")
+	}
+
+	// Paced attempts keep the folder busy, so the capped controller stays.
+	trackAdaptivePrefix(accounting, hot, start.Add(30*time.Second))
+	adaptiveTestTick(accounting, start.Add(rateLimitPartitionPrefixIdle+time.Second))
+	if r.prefixes[key] != c || !c.capped {
+		t.Fatal("a capped controller for a busy folder must be kept")
+	}
+
+	// The folder finishes; once idle its slot and capped controller are released.
+	adaptiveTestTick(accounting, start.Add(30*time.Second+rateLimitPartitionPrefixIdle))
+	if len(r.prefixes) != 0 || r.prefixBucketCount.Load() != 0 || r.bucketFor(hot.work) != nil {
+		t.Fatalf("a capped controller for an idle folder must be released, got %d", len(r.prefixes))
+	}
+	if c.bucket.rate() != 0 {
+		t.Fatal("a released bucket must admit any attempt still waiting on it")
+	}
+}
+
+func TestRateLimitAdaptivePrefixControllersAreBounded(t *testing.T) {
+	r := newAdaptiveTestAccounting(RateLimitAdaptiveShadow).adaptive
+	window := func(prefix string, throttles uint64) RateLimitEvidenceWindow {
+		return RateLimitEvidenceWindow{
+			Stream:    newAdaptivePrefixTestStream(prefix).stream,
+			Provider:  RateLimitProviderAzureBlob,
+			Qualified: true,
+			Throttles: throttles,
+		}
+	}
+	if r.route(window("c/quiet/", 0)) != nil {
+		t.Fatal("a prefix without throttles must not create a controller")
+	}
+	for i := 0; i < rateLimitAdaptiveMaxPrefixControllers; i++ {
+		if r.route(window(fmt.Sprintf("c/d%d/", i), 1)) == nil {
+			t.Fatalf("prefix %d must get a controller", i)
+		}
+	}
+	if r.route(window("c/extra/", 1)) != nil || !r.prefixOverflow {
+		t.Fatal("prefixes beyond the controller cap must not be controlled")
+	}
+	if r.route(window("c/d0/", 0)) == nil {
+		t.Fatal("an existing prefix controller keeps receiving its evidence")
 	}
 }
 

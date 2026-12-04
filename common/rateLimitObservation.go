@@ -33,10 +33,27 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 )
 
 const maxRateLimitErrorBodyBytes = 64 * 1024
+
+const (
+	// rateLimitMaxPartitionPrefixes bounds partition prefixes tracked at once
+	// per accounting (all endpoints and sides share it) so wide trees cannot
+	// exhaust the evidence stream cap.
+	rateLimitMaxPartitionPrefixes = 256
+	// rateLimitOverflowPartitionPrefix groups prefixes that arrive while every
+	// slot is in use. It is observed but never gets a controller or prefix work.
+	rateLimitOverflowPartitionPrefix = "*"
+	// rateLimitPartitionPrefixIdle frees a prefix slot, and releases its
+	// controller, once no attempt for the prefix was annotated, started, or
+	// finished for this long.
+	rateLimitPartitionPrefixIdle = 2 * rateLimitEvidenceRetention
+)
 
 type RateLimitSide string
 
@@ -103,9 +120,14 @@ type RateLimitAttemptMetadata struct {
 	Prefix         string
 	SourcePrefix   string
 	SourceEndpoint string
-	Dimensions     []RateLimitDimension
-	Bytes          int64
-	Ops            int64
+	// PartitionPrefix and SourcePartitionPrefix group Azure Blob partition
+	// throttles by blob-name prefix (§5.4). They key only the partition stream
+	// and prefix work, so bandwidth and ops streams are not split per prefix.
+	PartitionPrefix       string
+	SourcePartitionPrefix string
+	Dimensions            []RateLimitDimension
+	Bytes                 int64
+	Ops                   int64
 }
 
 // Validate checks that attempt metadata has the required identity and valid costs.
@@ -138,6 +160,14 @@ type rateLimitAttemptContext struct {
 	metadata       RateLimitAttemptMetadata
 	classification RateLimitClassificationContext
 	evidenceKeys   []rateLimitEvidenceKey
+	// partitionSlots are the target and source prefix slots, touched on each
+	// attempt so retries and long transfers keep their prefix tracked.
+	partitionSlots [2]*rateLimitPrefixSlot
+}
+
+func (c rateLimitAttemptContext) touchPartitionSlots(at time.Time) {
+	c.partitionSlots[0].touch(at)
+	c.partitionSlots[1].touch(at)
 }
 
 // WithRateLimitAccounting binds worker-local accounting to a job context.
@@ -165,11 +195,16 @@ func WithRateLimitAttempt(ctx context.Context, metadata RateLimitAttemptMetadata
 	accounting.traceActivationOnce.Do(func() {
 		LogToJobLogWithPrefix("[ratelimit] passive observation active for "+string(metadata.TrafficClass)+" requests", LogInfo)
 	})
+	now := time.Now()
+	var slots [2]*rateLimitPrefixSlot
+	metadata.PartitionPrefix, slots[0] = accounting.boundPartitionPrefix(metadata.Endpoint, metadata.Side, metadata.PartitionPrefix, now)
+	metadata.SourcePartitionPrefix, slots[1] = accounting.boundPartitionPrefix(metadata.SourceEndpoint, RateLimitSource, metadata.SourcePartitionPrefix, now)
 	metadata.Dimensions = append([]RateLimitDimension(nil), metadata.Dimensions...)
 	return context.WithValue(ctx, rateLimitAttemptContextKey{}, rateLimitAttemptContext{
 		metadata:       metadata,
 		classification: classification,
 		evidenceKeys:   rateLimitEvidenceStreamKeys(metadata, classification),
+		partitionSlots: slots,
 	}), nil
 }
 
@@ -209,6 +244,7 @@ func RecordRateLimitAttemptStarted(ctx context.Context, at time.Time) error {
 	if !ok {
 		return errors.New("rate-limit attempt annotation is missing from request context")
 	}
+	attempt.touchPartitionSlots(at)
 	if accounting.evidence == nil {
 		return nil
 	}
@@ -222,6 +258,7 @@ func RecordRateLimitAttemptFinished(ctx context.Context, at time.Time) error {
 	if !ok {
 		return errors.New("rate-limit attempt annotation is missing from request context")
 	}
+	attempt.touchPartitionSlots(at)
 	if accounting.evidence == nil {
 		return nil
 	}
@@ -264,6 +301,99 @@ func RateLimitS3Prefix(provider S3ProviderKind, objectKey string) string {
 		return objectKey[:slash+1]
 	}
 	return ""
+}
+
+// RateLimitBlobPartitionPrefix returns the Azure Blob partition prefix for a
+// blob URL: the container and first virtual directory ("container/dir/"), or
+// "container/" for a blob at the container root. The account, query, and
+// credentials are never retained. It returns "" when the URL is not a blob URL.
+func RateLimitBlobPartitionPrefix(rawURL string) string {
+	parts, err := blob.ParseURL(rawURL)
+	if err != nil || parts.ContainerName == "" {
+		return ""
+	}
+	prefix := parts.ContainerName + "/"
+	if slash := strings.IndexByte(parts.BlobName, '/'); slash > 0 {
+		prefix += parts.BlobName[:slash+1]
+	}
+	return prefix
+}
+
+// rateLimitPrefixKey identifies one partition prefix on one side of an endpoint.
+type rateLimitPrefixKey struct {
+	endpoint string
+	side     RateLimitSide
+	prefix   string
+}
+
+// rateLimitPrefixSlot is one tracked partition prefix; lastSeen is in Unix
+// nanoseconds.
+type rateLimitPrefixSlot struct {
+	lastSeen atomic.Int64
+}
+
+func (s *rateLimitPrefixSlot) touch(at time.Time) {
+	if s != nil {
+		s.lastSeen.Store(at.UnixNano())
+	}
+}
+
+// boundPartitionPrefix returns prefix and its slot while a slot is free or
+// already held, and the overflow group otherwise. Slots unused for
+// rateLimitPartitionPrefixIdle are freed by releaseIdlePartitionPrefixes.
+func (a *RateLimitAccounting) boundPartitionPrefix(endpoint string, side RateLimitSide, prefix string, at time.Time) (string, *rateLimitPrefixSlot) {
+	if prefix == "" || endpoint == "" {
+		return "", nil
+	}
+	key := rateLimitPrefixKey{endpoint: endpoint, side: side, prefix: prefix}
+	if existing, ok := a.partitionPrefixes.Load(key); ok {
+		slot := existing.(*rateLimitPrefixSlot)
+		slot.touch(at)
+		return prefix, slot
+	}
+	if a.partitionPrefixCount.Add(1) > rateLimitMaxPartitionPrefixes {
+		a.partitionPrefixCount.Add(-1)
+		return rateLimitOverflowPartitionPrefix, nil
+	}
+	slot := &rateLimitPrefixSlot{}
+	slot.touch(at)
+	if existing, loaded := a.partitionPrefixes.LoadOrStore(key, slot); loaded {
+		a.partitionPrefixCount.Add(-1)
+		slot = existing.(*rateLimitPrefixSlot)
+		slot.touch(at)
+	}
+	return prefix, slot
+}
+
+// releaseIdlePartitionPrefixes frees slots whose prefix had no attempt for
+// rateLimitPartitionPrefixIdle. Attempts already annotated keep recording
+// under the prefix name; a returning prefix takes a new slot under that name.
+func (a *RateLimitAccounting) releaseIdlePartitionPrefixes(now time.Time) {
+	if a.partitionPrefixCount.Load() == 0 {
+		return
+	}
+	cutoff := now.Add(-rateLimitPartitionPrefixIdle).UnixNano()
+	a.partitionPrefixes.Range(func(key, value any) bool {
+		if value.(*rateLimitPrefixSlot).lastSeen.Load() <= cutoff && a.partitionPrefixes.CompareAndDelete(key, value) {
+			a.partitionPrefixCount.Add(-1)
+		}
+		return true
+	})
+}
+
+// partitionPrefixTracked reports whether key currently holds a slot.
+func (a *RateLimitAccounting) partitionPrefixTracked(key rateLimitPrefixKey) bool {
+	_, ok := a.partitionPrefixes.Load(key)
+	return ok
+}
+
+// rateLimitStreamPrefix keys the partition stream by the partition prefix when
+// one is set; every other dimension keeps the observation prefix.
+func rateLimitStreamPrefix(dimension RateLimitDimension, prefix, partitionPrefix string) string {
+	if dimension == RateLimitPartition && partitionPrefix != "" {
+		return partitionPrefix
+	}
+	return prefix
 }
 
 type rateLimitRoundTripper struct {
@@ -396,6 +526,7 @@ func observeRateLimitHTTPResponseAt(
 			metadata.Side,
 			metadata.Endpoint,
 			metadata.Prefix,
+			metadata.PartitionPrefix,
 			classificationContext.Provider,
 			targetOutcome,
 			targetThrottleDimension,
@@ -432,6 +563,7 @@ func observeRateLimitHTTPResponseAt(
 			RateLimitSource,
 			metadata.SourceEndpoint,
 			metadata.SourcePrefix,
+			metadata.SourcePartitionPrefix,
 			sourceProvider,
 			sourceOutcome,
 			sourceThrottleDimension,
@@ -444,8 +576,10 @@ func observeRateLimitHTTPResponseAt(
 	} else {
 		endpoint := metadata.Endpoint
 		prefix := metadata.Prefix
+		partitionPrefix := metadata.PartitionPrefix
 		if classification.Side == RateLimitSource && metadata.SourceEndpoint != "" {
 			endpoint = metadata.SourceEndpoint
+			partitionPrefix = metadata.SourcePartitionPrefix
 		}
 		if classification.Side == RateLimitSource && metadata.SourcePrefix != "" {
 			prefix = metadata.SourcePrefix
@@ -458,6 +592,7 @@ func observeRateLimitHTTPResponseAt(
 			classification.Side,
 			endpoint,
 			prefix,
+			partitionPrefix,
 			classificationContext.Provider,
 			classification.Outcome,
 			classification.Dimension,
@@ -483,6 +618,7 @@ func appendRateLimitResponseSamples(
 	side RateLimitSide,
 	endpoint string,
 	prefix string,
+	partitionPrefix string,
 	provider RateLimitProvider,
 	outcome RateLimitOutcome,
 	throttleDimension RateLimitDimension,
@@ -507,7 +643,7 @@ func appendRateLimitResponseSamples(
 			TrafficClass: metadata.TrafficClass,
 			Path:         metadata.Path,
 			Dimension:    dimension,
-			Prefix:       prefix,
+			Prefix:       rateLimitStreamPrefix(dimension, prefix, partitionPrefix),
 		}
 		var ref rateLimitEvidenceKey
 		found := false
@@ -590,7 +726,7 @@ func observeRateLimitTransportFailureAt(
 			TrafficClass: metadata.TrafficClass,
 			Path:         metadata.Path,
 			Dimension:    dimension,
-			Prefix:       metadata.Prefix,
+			Prefix:       rateLimitStreamPrefix(dimension, metadata.Prefix, metadata.PartitionPrefix),
 		}
 		ref := rateLimitEvidenceKey{stream: key, shard: rateLimitEvidenceShardIndex(key), provider: provider}
 		for _, prepared := range preparedKeys {
@@ -1079,6 +1215,10 @@ type RateLimitAccounting struct {
 	work                map[RateLimitWorkKey]RateLimitWorkCounts
 	workHistory         rateLimitWorkHistory
 	evidence            *rateLimitEvidenceCollector
+	// partitionPrefixes maps tracked rateLimitPrefixKey groups to their
+	// *rateLimitPrefixSlot; at most rateLimitMaxPartitionPrefixes at once.
+	partitionPrefixes    sync.Map
+	partitionPrefixCount atomic.Int64
 	// adaptive is nil when AZCOPY_RATE_LIMIT_ADAPTIVE is off.
 	adaptive *rateLimitAdaptive
 }

@@ -118,6 +118,7 @@ func (a *RateLimitAccounting) AdvanceRateLimitEvidence(now time.Time) RateLimitE
 	}
 	a.advanceRateLimitWork(now)
 	a.evidence.advanceWindows(now)
+	a.releaseIdlePartitionPrefixes(now)
 	return a.evidence.snapshot(now)
 }
 
@@ -184,7 +185,7 @@ func rateLimitEvidenceStreamKeys(
 	classification RateLimitClassificationContext,
 ) []rateLimitEvidenceKey {
 	keys := make([]rateLimitEvidenceKey, 0, 10)
-	appendSide := func(side RateLimitSide, endpoint, prefix string, provider RateLimitProvider) {
+	appendSide := func(side RateLimitSide, endpoint, prefix, partitionPrefix string, provider RateLimitProvider) {
 		if endpoint == "" {
 			return
 		}
@@ -204,7 +205,7 @@ func rateLimitEvidenceStreamKeys(
 				TrafficClass: metadata.TrafficClass,
 				Path:         metadata.Path,
 				Dimension:    dimension,
-				Prefix:       prefix,
+				Prefix:       rateLimitStreamPrefix(dimension, prefix, partitionPrefix),
 			}
 			duplicate := false
 			for _, existing := range keys {
@@ -219,11 +220,11 @@ func rateLimitEvidenceStreamKeys(
 		}
 	}
 
-	appendSide(metadata.Side, metadata.Endpoint, metadata.Prefix, classification.Provider)
+	appendSide(metadata.Side, metadata.Endpoint, metadata.Prefix, metadata.PartitionPrefix, classification.Provider)
 	// Must match ObserveRateLimitHTTPResponse: only server-side copy records
 	// source-proxy samples, so only it may hold source streams in flight.
 	if metadata.Path == RateLimitServerSideCopy && metadata.SourceEndpoint != "" {
-		appendSide(RateLimitSource, metadata.SourceEndpoint, metadata.SourcePrefix, classification.SourceProvider)
+		appendSide(RateLimitSource, metadata.SourceEndpoint, metadata.SourcePrefix, metadata.SourcePartitionPrefix, classification.SourceProvider)
 	}
 	return keys
 }
@@ -589,6 +590,7 @@ func (a *RateLimitAccounting) startRateLimitEvidenceTicker(ctx context.Context) 
 				case now := <-ticker.C:
 					a.advanceRateLimitWork(now)
 					a.evidence.advanceWindows(now)
+					a.releaseIdlePartitionPrefixes(now)
 					a.adaptive.tick(a, now)
 				}
 			}

@@ -66,11 +66,13 @@ const (
 	rateLimitAdaptiveUncapQuietSeconds    = 300
 	rateLimitAdaptiveUncapJitterSeconds   = 30
 	rateLimitAdaptiveMaxS3Controllers     = 64
+	rateLimitAdaptiveMaxPrefixControllers = 32
 	rateLimitAdaptiveDeferLogInterval     = 30 * time.Second
 	rateLimitAdaptiveSummaryLogInterval   = 30 * time.Second
 	rateLimitAdaptiveBandwidthFloor       = 10e6 // bytes/s (10 MB/s)
 	rateLimitAdaptiveOpsFloor             = 10   // ops admission units/s
 	rateLimitAdaptiveS3Floor              = 10   // requests/s
+	rateLimitAdaptivePrefixFloor          = 10   // requests/s per hot prefix
 	rateLimitAdaptiveBandwidthAlpha0      = 40e6 // bytes/s per s
 	rateLimitAdaptiveBandwidthFloorStep   = 5e6  // bytes/s per s
 	rateLimitAdaptiveScaledAlpha0Fraction = 0.06
@@ -110,6 +112,7 @@ const (
 	rateLimitControllerBandwidth rateLimitControllerKind = iota + 1
 	rateLimitControllerOps
 	rateLimitControllerS3
+	rateLimitControllerPrefix
 )
 
 // rateLimitAdmissionBucket paces admitted units with a debt model: an attempt
@@ -210,7 +213,10 @@ type rateLimitAdaptiveController struct {
 	name     string
 	kind     rateLimitControllerKind
 	endpoint string
-	floor    float64
+	// side and prefix identify a hot-prefix controller; empty otherwise.
+	side   RateLimitSide
+	prefix string
+	floor  float64
 
 	capped      bool
 	rate        float64
@@ -241,8 +247,8 @@ type rateLimitControllerInput struct {
 	open   []RateLimitEvidenceWindow
 }
 
-// rateLimitAdaptive owns the bandwidth, ops, and S3 request controllers for one
-// accounting instance and routes evidence pools to them.
+// rateLimitAdaptive owns the bandwidth, ops, S3 request, and hot-prefix
+// controllers for one accounting instance and routes evidence pools to them.
 type rateLimitAdaptive struct {
 	mode       RateLimitAdaptiveMode
 	mu         sync.Mutex
@@ -254,7 +260,13 @@ type rateLimitAdaptive struct {
 	s3         map[string]*rateLimitAdaptiveController
 	s3Buckets  sync.Map // endpoint -> *rateLimitAdmissionBucket
 	s3Overflow bool
-	consumed   map[RateLimitStreamKey]time.Time
+	// prefixes are created only for prefixes with qualifying partition
+	// throttling and pruned once uncapped with no recent coverage.
+	prefixes          map[rateLimitPrefixKey]*rateLimitAdaptiveController
+	prefixBuckets     sync.Map // rateLimitPrefixKey -> *rateLimitAdmissionBucket
+	prefixBucketCount atomic.Int32
+	prefixOverflow    bool
+	consumed          map[RateLimitStreamKey]time.Time
 }
 
 // newRateLimitAdaptive returns nil for off so the hot path needs one nil check.
@@ -276,6 +288,7 @@ func newRateLimitAdaptive(mode RateLimitAdaptiveMode, random func() float64) *ra
 		bandwidth: newRateLimitAdaptiveController("bandwidth", rateLimitControllerBandwidth, "", rateLimitAdaptiveBandwidthFloor),
 		ops:       newRateLimitAdaptiveController("ops", rateLimitControllerOps, "", rateLimitAdaptiveOpsFloor),
 		s3:        make(map[string]*rateLimitAdaptiveController),
+		prefixes:  make(map[rateLimitPrefixKey]*rateLimitAdaptiveController),
 		consumed:  make(map[RateLimitStreamKey]time.Time),
 	}
 }
@@ -386,6 +399,14 @@ func (r *rateLimitAdaptive) bucketFor(key RateLimitWorkKey) *rateLimitAdmissionB
 		if bucket, ok := r.s3Buckets.Load(key.Endpoint); ok {
 			return bucket.(*rateLimitAdmissionBucket)
 		}
+	case RateLimitWorkPrefix:
+		// Skip the map lookup, and its key allocation, while no prefix is hot.
+		if r.prefixBucketCount.Load() == 0 {
+			return nil
+		}
+		if bucket, ok := r.prefixBuckets.Load(rateLimitPrefixKey{endpoint: key.Endpoint, side: key.Side, prefix: key.Prefix}); ok {
+			return bucket.(*rateLimitAdmissionBucket)
+		}
 	}
 	return nil
 }
@@ -393,8 +414,10 @@ func (r *rateLimitAdaptive) bucketFor(key RateLimitWorkKey) *rateLimitAdmissionB
 // route selects the controller for an evidence pool. Enumeration and
 // copy-origin Blob ops both drive the shared ops controller (§5.1.2); until
 // the range-size adapter (§5.3) exists, copy-ops throttling lowers that rate
-// directly. Partition streams are reserved for the hot-prefix handler (§5.4),
-// deferred to the final phase. Timeout and unknown
+// directly. Blob copy partition streams carrying a tracked prefix drive a
+// per-prefix controller (§5.4), so a hot prefix is paced without lowering
+// account-level rates; unprefixed and overflow partition streams are not
+// routed. Timeout and unknown
 // streams never drive controllers; Azure Files is owned by its existing
 // controller; enumeration never supplies bandwidth; and client-side source
 // streams are excluded because their work is not admitted.
@@ -419,8 +442,61 @@ func (r *rateLimitAdaptive) route(window RateLimitEvidenceWindow) *rateLimitAdap
 		}
 	case RateLimitOps:
 		return r.ops
+	case RateLimitPartition:
+		if stream.TrafficClass == RateLimitCopy && stream.Prefix != "" && stream.Prefix != rateLimitOverflowPartitionPrefix {
+			return r.prefixController(stream, window.Qualified && window.Throttles > 0)
+		}
 	}
 	return nil
+}
+
+// prefixController returns the controller for a hot partition prefix. It is
+// created only when create is set (a qualifying throttled pool) and fewer than
+// rateLimitAdaptiveMaxPrefixControllers exist.
+func (r *rateLimitAdaptive) prefixController(stream RateLimitStreamKey, create bool) *rateLimitAdaptiveController {
+	key := rateLimitPrefixKey{endpoint: stream.Endpoint, side: stream.Side, prefix: stream.Prefix}
+	if controller := r.prefixes[key]; controller != nil {
+		return controller
+	}
+	if !create {
+		return nil
+	}
+	if len(r.prefixes) >= rateLimitAdaptiveMaxPrefixControllers {
+		if !r.prefixOverflow {
+			r.prefixOverflow = true
+			r.logf(fmt.Sprintf("[ratelimit] adaptive(%s) hot-prefix controller limit %d reached; additional prefixes are not controlled",
+				r.mode, rateLimitAdaptiveMaxPrefixControllers))
+		}
+		return nil
+	}
+	name := fmt.Sprintf("prefix:%s:%s/%s", stream.Side, stream.Endpoint, stream.Prefix)
+	controller := newRateLimitAdaptiveController(name, rateLimitControllerPrefix, stream.Endpoint, rateLimitAdaptivePrefixFloor)
+	controller.side, controller.prefix = stream.Side, stream.Prefix
+	r.prefixes[key] = controller
+	r.prefixBuckets.Store(key, &controller.bucket)
+	r.prefixBucketCount.Add(1)
+	return controller
+}
+
+// prunePrefixControllers forgets hot-prefix controllers whose prefix slot was
+// freed for idleness, even while capped, and those that are uncapped with no
+// throttling coverage left in the trip window. A released bucket is set to
+// unlimited so attempts still waiting on it are admitted.
+func (r *rateLimitAdaptive) prunePrefixControllers(accounting *RateLimitAccounting, now time.Time) {
+	for key, controller := range r.prefixes {
+		idle := !accounting.partitionPrefixTracked(key)
+		if !idle && (controller.capped || len(controller.coverage) > 0) {
+			continue
+		}
+		if idle && controller.capped {
+			r.logf(fmt.Sprintf("[ratelimit] adaptive(%s) %s released at %s after the prefix was idle for %s",
+				r.mode, controller.name, controller.formatRate(controller.rate), rateLimitPartitionPrefixIdle))
+		}
+		controller.bucket.setRate(0, now)
+		delete(r.prefixes, key)
+		r.prefixBuckets.Delete(key)
+		r.prefixBucketCount.Add(-1)
+	}
 }
 
 // s3Controller returns the request-rate controller for an S3 endpoint/bucket,
@@ -454,7 +530,12 @@ func (r *rateLimitAdaptive) controllers() []*rateLimitAdaptiveController {
 	for _, endpoint := range endpoints {
 		result = append(result, r.s3[endpoint])
 	}
-	return result
+	prefixes := make([]*rateLimitAdaptiveController, 0, len(r.prefixes))
+	for _, controller := range r.prefixes {
+		prefixes = append(prefixes, controller)
+	}
+	sort.Slice(prefixes, func(i, j int) bool { return prefixes[i].name < prefixes[j].name })
+	return append(result, prefixes...)
 }
 
 // tick runs one controller step from the current evidence snapshot. Each
@@ -504,6 +585,7 @@ func (r *rateLimitAdaptive) tick(accounting *RateLimitAccounting, now time.Time)
 		}
 		controller.tick(r, accounting, input, second)
 	}
+	r.prunePrefixControllers(accounting, now)
 	cutoff := second.Add(-2 * rateLimitEvidenceRetention)
 	for stream, closedAt := range r.consumed {
 		if closedAt.Before(cutoff) {
@@ -659,6 +741,9 @@ func (c *rateLimitAdaptiveController) ownsWork(key RateLimitWorkKey) bool {
 		return key.Dimension == RateLimitWorkOps
 	case rateLimitControllerS3:
 		return key.Dimension == RateLimitWorkRequests && key.Endpoint == c.endpoint
+	case rateLimitControllerPrefix:
+		return key.Dimension == RateLimitWorkPrefix && key.Endpoint == c.endpoint &&
+			key.Side == c.side && key.Prefix == c.prefix
 	}
 	return false
 }
@@ -877,7 +962,7 @@ func (c *rateLimitAdaptiveController) formatRate(rate float64) string {
 	switch c.kind {
 	case rateLimitControllerBandwidth:
 		return fmt.Sprintf("%.1fMB/s", rate/1e6)
-	case rateLimitControllerS3:
+	case rateLimitControllerS3, rateLimitControllerPrefix:
 		return fmt.Sprintf("%.1freq/s", rate)
 	}
 	return fmt.Sprintf("%.1fops/s", rate)

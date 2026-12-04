@@ -31,6 +31,7 @@ import (
 
 // withBlobCopyRateLimitAttempt tags a Blob write and identifies its source so
 // wrapped source throttles can be counted separately from target responses.
+// Target and Blob source partition prefixes group ServerBusy throttles (§5.4).
 func withBlobCopyRateLimitAttempt(jptm IJobPartTransferMgr, operation string, path common.RateLimitPath, bytes int64) context.Context {
 	ctx := jptm.Context()
 	if _, ok := common.RateLimitAccountingFromContext(ctx); !ok {
@@ -45,19 +46,22 @@ func withBlobCopyRateLimitAttempt(jptm IJobPartTransferMgr, operation string, pa
 	}
 
 	metadata := common.RateLimitAttemptMetadata{
-		Endpoint:     endpoint,
-		Side:         common.RateLimitTarget,
-		TrafficClass: common.RateLimitCopy,
-		Path:         path,
-		Operation:    operation,
-		Bytes:        bytes,
-		Ops:          1,
+		Endpoint:        endpoint,
+		Side:            common.RateLimitTarget,
+		TrafficClass:    common.RateLimitCopy,
+		Path:            path,
+		Operation:       operation,
+		PartitionPrefix: common.RateLimitBlobPartitionPrefix(info.Destination),
+		Bytes:           bytes,
+		Ops:             1,
 	}
 	sourceEndpoint := rateLimitSourceEndpoint(info.Source)
 	metadata.SourceEndpoint = sourceEndpoint
 
 	sourceProvider := common.RateLimitProviderAzureBlob
-	if sourceEndpoint != "" && !isAzureBlobEndpoint(info.Source) {
+	if sourceEndpoint != "" && isAzureBlobEndpoint(info.Source) {
+		metadata.SourcePartitionPrefix = common.RateLimitBlobPartitionPrefix(info.Source)
+	} else if sourceEndpoint != "" {
 		sourceProvider = common.RateLimitProviderS3
 		if sourceURL, err := url.Parse(info.Source); err == nil {
 			if s3Parts, parseErr := common.NewS3URLParts(*sourceURL); parseErr == nil {
