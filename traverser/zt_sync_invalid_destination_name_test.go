@@ -4,8 +4,10 @@ package traverser
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -98,4 +100,48 @@ func TestSyncOrchestratorReportsSubtreeOfDirectoryInvalidAtDestination(t *testin
 	}, reported)
 	require.Equal(t, 2, folderFailures, "the invalid directory's listing and its subdirectory")
 	require.Equal(t, 2, fileFailures)
+}
+
+// Both sync paths must count a failed destination listing exactly once.
+func TestSyncOrchestratorCountsDestinationListingFailure(t *testing.T) {
+	const src, dst = "https://acct.blob.core.windows.net/src", "https://acct.blob.core.windows.net/dst"
+	for _, mergeJoin := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mergeJoin=%t", mergeJoin), func(t *testing.T) {
+			var folderFailures atomic.Int32
+			job := &SyncJob{
+				FromTo:                common.EFromTo.BlobBlob(),
+				Source:                common.ResourceString{Value: src},
+				Destination:           common.ResourceString{Value: dst},
+				UseStreamingMergeJoin: mergeJoin,
+				NewTraverser: func(resource common.ResourceString, _ common.Location, _ context.Context, _ InitResourceTraverserOptions) (ResourceTraverser, error) {
+					if resource.Value == dst+"/" {
+						return &fakeMergeJoinTraverser{finalErr: errors.New("500 InternalError")}, nil
+					}
+					return &fakeMergeJoinTraverser{objects: []StoredObject{mjTestFile("a.txt")}}, nil
+				},
+				EncodeSourcePath:      func(path string) string { return path },
+				EncodeDestinationPath: func(path string) string { return path },
+				Log:                   func(common.LogLevel, string, bool) {},
+				IncrementDestinationFolderEnumerationFailed: func() { folderFailures.Add(1) },
+			}
+			options := InitResourceTraverserOptions{ErrorChannel: make(chan TraverserErrorItemInfo, 16)}
+			orchestratorOptions := &SyncOrchestratorOptions{fromTo: job.FromTo}
+			enumerator := &SyncEnumerator{
+				primaryTraverser:           &fakeMergeJoinTraverser{},
+				primaryTraverserTemplate:   ResourceTraverserTemplate{Location: common.ELocation.Blob(), Options: options},
+				secondaryTraverserTemplate: ResourceTraverserTemplate{Location: common.ELocation.Blob(), Options: options},
+				ObjectIndexer:              NewObjectIndexer(),
+				objectComparator:           func(StoredObject) error { return nil },
+				orchestratorOptions:        orchestratorOptions,
+				scheduleTransfer:           func(StoredObject) error { return nil },
+				finalize:                   func() error { return nil },
+			}
+			run := &syncRun{job: *job, orchestratorOptions: orchestratorOptions, crawlParallelism: 2}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			require.NoError(t, run.runSyncOrchestrator(&run.job, enumerator, ctx))
+			require.Equal(t, int32(1), folderFailures.Load())
+		})
+	}
 }

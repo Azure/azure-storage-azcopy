@@ -816,6 +816,7 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 					TraverserLocation: cca.FromTo.From(),
 					EntityType:        common.EEntityType.Folder(),
 				})
+				r.reportSourceFailure()
 				r.srcDirEnumerating.Add(-1)
 				if r.enableThrottling {
 					r.semaphore.ReleaseSourceSlot()
@@ -839,6 +840,7 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 					TraverserLocation: cca.FromTo.To(),
 					EntityType:        common.EEntityType.Folder(),
 				})
+				r.reportDestinationFailure()
 				r.srcDirEnumerating.Add(-1)
 				if r.enableThrottling {
 					r.semaphore.ReleaseSourceSlot()
@@ -888,6 +890,8 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 				if errors.As(mergeErr, &mjErr) && mjErr.location == cca.FromTo.To() {
 					errLocation = cca.FromTo.To()
 					errPath = st_src.Value
+					// Destination traversers have no failure counter, unlike source traversers.
+					r.reportDestinationFailure()
 				}
 				errMsg = fmt.Sprintf("Merge-join sync failed for dir %s: %s", errPath, mergeErr)
 				r.syncOrchestratorLog(common.LogError, errMsg, true)
