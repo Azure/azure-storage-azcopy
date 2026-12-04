@@ -24,6 +24,7 @@
 package cmd
 
 import (
+	"cmp"
 	"container/heap"
 	"context"
 	"fmt"
@@ -31,6 +32,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/Azure/azure-storage-azcopy/v10/common"
 )
@@ -90,18 +92,51 @@ type twoWayFolderEntry struct {
 }
 
 // twoWayFolderHeap is a min-heap of buffered folders ordered by canonical merge-join key.
-type twoWayFolderHeap []twoWayFolderEntry
+type twoWayFolderHeap struct {
+	entries []twoWayFolderEntry
+	compare func(string, string) int
+}
 
-func (h twoWayFolderHeap) Len() int            { return len(h) }
-func (h twoWayFolderHeap) Less(i, j int) bool  { return h[i].key < h[j].key }
-func (h twoWayFolderHeap) Swap(i, j int)       { h[i], h[j] = h[j], h[i] }
-func (h *twoWayFolderHeap) Push(x interface{}) { *h = append(*h, x.(twoWayFolderEntry)) }
+func (h twoWayFolderHeap) Len() int { return len(h.entries) }
+func (h twoWayFolderHeap) Less(i, j int) bool {
+	return h.compare(h.entries[i].key, h.entries[j].key) < 0
+}
+func (h twoWayFolderHeap) Swap(i, j int) { h.entries[i], h.entries[j] = h.entries[j], h.entries[i] }
+func (h *twoWayFolderHeap) Push(x interface{}) {
+	h.entries = append(h.entries, x.(twoWayFolderEntry))
+}
 func (h *twoWayFolderHeap) Pop() interface{} {
-	old := *h
+	old := h.entries
 	n := len(old)
 	e := old[n-1]
-	*h = old[:n-1]
+	h.entries = old[:n-1]
 	return e
+}
+
+func mergeJoinPathComparer(fromTo common.FromTo) func(string, string) int {
+	if fromTo == common.EFromTo.BlobBlob() {
+		return compareBlobNames
+	}
+	return strings.Compare
+}
+
+// Blob listings use UTF-16 ordinal order, not Go's UTF-8 byte order. Supplementary
+// runes sort at their high surrogate (before U+E000..U+FFFF), without allocating keys.
+func compareBlobNames(a, b string) int {
+	for a != "" && b != "" {
+		ra, na := utf8.DecodeRuneInString(a)
+		rb, nb := utf8.DecodeRuneInString(b)
+		if ra != rb {
+			if ra >= 0x10000 && rb < 0x10000 {
+				ra = 0xD800
+			} else if rb >= 0x10000 && ra < 0x10000 {
+				rb = 0xD800
+			}
+			return cmp.Compare(ra, rb)
+		}
+		a, b = a[na:], b[nb:]
+	}
+	return cmp.Compare(len(a), len(b))
 }
 
 // twoWayFolderKey returns the canonical folder merge-join key ("<name>/").
@@ -121,6 +156,7 @@ func traverserToTypedChannels(
 	label string,
 	sideErr *twoWaySideErr,
 	isDestination bool,
+	compare func(string, string) int,
 ) (<-chan StoredObject, <-chan StoredObject) {
 
 	folderCh := make(chan StoredObject, mergeJoinChannelBufferSize)
@@ -130,7 +166,7 @@ func traverserToTypedChannels(
 		defer close(folderCh)
 		defer close(fileCh)
 
-		var dirHeap twoWayFolderHeap
+		dirHeap := twoWayFolderHeap{compare: compare}
 		var folderSpill []twoWayFolderEntry // ready-to-emit folders that folderCh could not accept yet
 
 		// drainSpill pushes as many spilled folders to folderCh as it can WITHOUT blocking.
@@ -153,7 +189,7 @@ func traverserToTypedChannels(
 		// flushFoldersBefore releases buffered folders whose key sorts before key (folders-only stream,
 		// so this is safe and bounds the buffer to the active prefix-extension group).
 		flushFoldersBefore := func(key string) {
-			for dirHeap.Len() > 0 && dirHeap[0].key < key {
+			for dirHeap.Len() > 0 && compare(dirHeap.entries[0].key, key) < 0 {
 				readyFolder(heap.Pop(&dirHeap).(twoWayFolderEntry))
 			}
 		}
@@ -175,7 +211,7 @@ func traverserToTypedChannels(
 			// for mirror, extra deletes).
 			fileKey := obj.relativePath
 			fileCount++
-			if fileCount > 1 && fileKey < prevFileKey {
+			if fileCount > 1 && compare(fileKey, prevFileKey) < 0 {
 				return fmt.Errorf(
 					"ORDER VIOLATION in %s files: key=%q < previous key=%q — listing not lexicographically sorted; aborting merge-join",
 					label, fileKey, prevFileKey)

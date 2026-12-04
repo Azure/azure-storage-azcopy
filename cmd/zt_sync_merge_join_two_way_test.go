@@ -29,13 +29,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/Azure/azure-storage-azcopy/v10/common"
 	"github.com/Azure/azure-storage-azcopy/v10/common/enum"
@@ -261,7 +264,7 @@ func TestTwoWayTypedChannels_HNSFolderReorder(t *testing.T) {
 	fake := &fakeMergeJoinTraverser{objects: objs}
 	sideErr := &twoWaySideErr{}
 
-	folderCh, fileCh := traverserToTypedChannels(context.Background(), fake, nil, "SRC[]", sideErr, false)
+	folderCh, fileCh := traverserToTypedChannels(context.Background(), fake, nil, "SRC[]", sideErr, false, strings.Compare)
 	folders, files := drainTypedChannelsForTest(folderCh, fileCh)
 
 	// Folders reordered to canonical "<name>/" key order (dist-info before its shorter sibling).
@@ -282,7 +285,7 @@ func TestTwoWayTypedChannels_FileOrderViolation(t *testing.T) {
 	fake := &fakeMergeJoinTraverser{objects: objs}
 	sideErr := &twoWaySideErr{}
 
-	folderCh, fileCh := traverserToTypedChannels(context.Background(), fake, nil, "SRC[]", sideErr, false)
+	folderCh, fileCh := traverserToTypedChannels(context.Background(), fake, nil, "SRC[]", sideErr, false, strings.Compare)
 	drainTypedChannelsForTest(folderCh, fileCh)
 
 	a.Error(sideErr.get())
@@ -300,7 +303,7 @@ func TestTwoWayTypedChannels_TraversalErrorRecorded(t *testing.T) {
 	}
 	sideErr := &twoWaySideErr{}
 
-	folderCh, fileCh := traverserToTypedChannels(context.Background(), fake, nil, "SRC[]", sideErr, false)
+	folderCh, fileCh := traverserToTypedChannels(context.Background(), fake, nil, "SRC[]", sideErr, false, strings.Compare)
 	drainTypedChannelsForTest(folderCh, fileCh)
 
 	a.ErrorIs(sideErr.get(), boom)
@@ -318,7 +321,7 @@ func TestTwoWayTypedChannels_Cancel(t *testing.T) {
 	sideErr := &twoWaySideErr{}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	folderCh, fileCh := traverserToTypedChannels(ctx, fake, nil, "SRC[]", sideErr, false)
+	folderCh, fileCh := traverserToTypedChannels(ctx, fake, nil, "SRC[]", sideErr, false, strings.Compare)
 	cancel()
 	// Draining must terminate (channels close after the producer observes cancellation).
 	done := make(chan struct{})
@@ -711,6 +714,101 @@ func TestFlatSyncMergeNestedFiles(t *testing.T) {
 			require.Empty(t, enumerator.objectIndexer.indexMap, "flat sync must not build a whole-tree index")
 		})
 	}
+}
+
+func TestBlobMergeJoinUTF16Ordering(t *testing.T) {
+	names := []string{
+		"", "a", "a/", "a//b", "a%41", "a#b", "a?b",
+		"a\u00e9", "a\u4e2d", "a\ud7ff", "a\ue000", "a\ufeff", "a\uffff",
+		"a\U00010000", "a\U00010001", "a\U000103ff", "a\U00010400",
+		"a\U0001f600", "a\U0010ffff", "a\U0001f600/", "a\U0001f600/x",
+	}
+	compare := mergeJoinPathComparer(common.EFromTo.BlobBlob())
+	for _, a := range names {
+		for _, b := range names {
+			want := slices.Compare(utf16.Encode([]rune(a)), utf16.Encode([]rune(b)))
+			require.Equal(t, want, compare(a, b), "comparing %q and %q", a, b)
+		}
+	}
+	require.Positive(t, mergeJoinPathComparer(common.EFromTo.S3Blob())("\U0001f600", "\ufeff"),
+		"S3 merge ordering must retain its existing UTF-8 comparison")
+}
+
+func TestFlatSyncUnicodeOrdering(t *testing.T) {
+	for _, mirror := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mirror=%t", mirror), func(t *testing.T) {
+			captureCrawlLogs(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			// Service-ordered pages cross the supplementary/BMP boundary that caused
+			// the chars/ and leaf/ ranges to abort in the special-character E2E test.
+			src, _ := newFlatTestListing(t, ctx, [][]string{
+				{"chars/ %41/f.txt", "chars/#\U0001f600/f.txt"},
+				{"chars/#\ufeff/#\ufeff/f.txt", "leaf/x\U0001f600y.txt"},
+				{"leaf/x\ufeffy.txt"},
+			}, "source/", nil)
+			dst, _ := newFlatTestListing(t, ctx, [][]string{
+				{"chars/#\ufeff/#\ufeff/f.txt", "leaf/x\U0001f600y.txt"},
+				{"leaf/x\ue000extra.txt", "leaf/x\ufeffy.txt"},
+			}, "target/", nil)
+			var deleted []string
+			var mu sync.Mutex
+			enumerator := newMergeJoinRecordingEnumerator(&deleted, &mu)
+			enumerator.ctp.copyJobTemplate.FromTo = common.EFromTo.BlobBlob()
+			unchanged := 0
+			enumerator.primaryTraverserTemplate.options.IncrementNotTransferred = func(common.EntityType) { unchanged++ }
+			cca := &cookedSyncCmdArgs{fromTo: common.EFromTo.BlobBlob(), useFlatListing: true}
+			if mirror {
+				cca.deleteDestination = common.EDeleteDestination.True()
+			} else {
+				cca.deleteDestination = common.EDeleteDestination.False()
+			}
+			dirs, err := mergeJoinTwoWaySyncDir(ctx, cancel, enumerator, cca, "", src, dst, true)
+			require.NoError(t, err)
+			require.Empty(t, dirs)
+			var copied []string
+			for _, path := range scheduledTransferSources(enumerator) {
+				decoded, err := url.PathUnescape(path)
+				require.NoError(t, err)
+				copied = append(copied, decoded)
+			}
+			require.Equal(t, []string{"/chars/ %41/f.txt", "/chars/#\U0001f600/f.txt"}, copied)
+			require.Equal(t, 3, unchanged)
+			if mirror {
+				require.Equal(t, []string{"leaf/x\ue000extra.txt"}, deleted)
+			} else {
+				require.Empty(t, deleted)
+			}
+		})
+	}
+}
+
+func TestTwoWaySyncDir_UnicodeFolders(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var deleted []string
+	var mu sync.Mutex
+	enumerator := newMergeJoinRecordingEnumerator(&deleted, &mu)
+	cca := mirrorSyncArgs()
+	src := &fakeMergeJoinTraverser{objects: []StoredObject{
+		mjTestVirtualFolder("x\U0001f600"),
+		mjTestVirtualFolder("x\U0001f600-extra"),
+		mjTestVirtualFolder("x\ufeff"),
+	}}
+	dst := &fakeMergeJoinTraverser{objects: []StoredObject{
+		mjTestVirtualFolder("x\U0001f600"),
+		mjTestVirtualFolder("x\ue000-extra"),
+		mjTestVirtualFolder("x\ufeff"),
+	}}
+	dirs, err := mergeJoinTwoWaySyncDir(ctx, cancel, enumerator, cca, "", src, dst, true)
+	require.NoError(t, err)
+	var paths []string
+	for _, dir := range dirs {
+		paths = append(paths, dir.relativePath)
+	}
+	require.Equal(t, []string{"/x\U0001f600-extra/", "/x\U0001f600/", "/x\ufeff/"}, paths)
+	require.Equal(t, []string{"x\ue000-extra/"}, deleted)
+	require.Empty(t, scheduledTransferSources(enumerator))
 }
 
 func TestFlatSyncEmptyOrMissingDestination(t *testing.T) {
