@@ -35,7 +35,14 @@ func mergeStaticFlatRanges(ctx context.Context, workers int, enumerator *syncEnu
 			increment(entity)
 		}
 	}
-	return runFlatListRanges(ctx, workers, src.reportFlatRangeError, func(ctx context.Context, bounds flatListRange) error {
+	var rangeFailure error
+	var failureOnce sync.Once
+	report := func(bounds flatListRange, err error) bool {
+		// Scanner reporting must not turn an incomplete sync into a successful job.
+		failureOnce.Do(func() { rangeFailure = err })
+		return src.reportFlatRangeError(bounds, err)
+	}
+	err := runFlatListRanges(ctx, workers, report, func(ctx context.Context, bounds flatListRange) error {
 		pairCtx, cancelCause := context.WithCancelCause(ctx)
 		cancel := func() { cancelCause(nil) }
 		defer cancel()
@@ -76,4 +83,5 @@ func mergeStaticFlatRanges(ctx context.Context, workers int, enumerator *syncEnu
 		}
 		return nil
 	})
+	return errors.Join(err, rangeFailure)
 }

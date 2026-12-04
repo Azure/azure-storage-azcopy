@@ -105,6 +105,7 @@ func mergeJoinTwoWayMergeFiles(
 
 	srcObj, srcOk := srcNext()
 	dstObj, dstOk := dstNext()
+	compare := mergeJoinPathComparer(cca.fromTo)
 
 	for srcOk && dstOk {
 		if e := mergeJoinTwoWayPollErrs(cca, srcSideErr, dstSideErr); e != nil {
@@ -112,7 +113,7 @@ func mergeJoinTwoWayMergeFiles(
 		}
 		srcPath := buildChildPath(dir, srcObj.relativePath, false)
 		dstPath := buildChildPath(dir, dstObj.relativePath, false)
-		cmp := strings.Compare(srcPath, dstPath)
+		cmp := compare(srcPath, dstPath)
 		mergeJoinTraceLog("FILE-CMP dir=%q SRC=%q vs DST=%q => %s", dir, srcPath, dstPath, mergeJoinCmpLabel(cmp))
 		switch {
 		case cmp < 0:
@@ -180,6 +181,7 @@ func mergeJoinTwoWayMergeFolders(
 
 	srcObj, srcOk := srcNext()
 	dstObj, dstOk := dstNext()
+	compare := mergeJoinPathComparer(cca.fromTo)
 
 	var err error
 	for srcOk && dstOk {
@@ -189,7 +191,7 @@ func mergeJoinTwoWayMergeFolders(
 		srcOrigPath := srcObj.relativePath
 		srcPath := buildChildPath(dir, srcObj.relativePath, true)
 		dstPath := buildChildPath(dir, dstObj.relativePath, true)
-		cmp := strings.Compare(srcPath, dstPath)
+		cmp := compare(srcPath, dstPath)
 		mergeJoinTraceLog("FOLDER-CMP dir=%q SRC=%q vs DST=%q => %s", dir, srcPath, dstPath, mergeJoinCmpLabel(cmp))
 		switch {
 		case cmp < 0:
@@ -269,11 +271,12 @@ func mergeJoinTwoWaySyncDir(
 	srcSideErr := &twoWaySideErr{}
 	dstSideErr := &twoWaySideErr{}
 
-	srcFolderCh, srcFileCh := traverserToTypedChannels(ctx, pt, enumerator.filters, srcLabel, srcSideErr, false)
+	compare := mergeJoinPathComparer(cca.fromTo)
+	srcFolderCh, srcFileCh := traverserToTypedChannels(ctx, pt, enumerator.filters, srcLabel, srcSideErr, false, compare)
 
 	var dstFolderCh, dstFileCh <-chan StoredObject
 	if isDestinationPresent {
-		dstFolderCh, dstFileCh = traverserToTypedChannels(ctx, st, enumerator.filters, dstLabel, dstSideErr, true)
+		dstFolderCh, dstFileCh = traverserToTypedChannels(ctx, st, enumerator.filters, dstLabel, dstSideErr, true, compare)
 	} else {
 		dstFolderCh = twoWayClosedObjCh()
 		dstFileCh = twoWayClosedObjCh()
@@ -382,7 +385,7 @@ func mergeJoinEntityLabel(obj StoredObject) string {
 	return "file"
 }
 
-// mergeJoinCmpLabel maps a strings.Compare result to a human-readable merge-join
+// mergeJoinCmpLabel maps a path comparison result to a human-readable merge-join
 // branch label for trace logs.
 func mergeJoinCmpLabel(cmp int) string {
 	switch {

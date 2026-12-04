@@ -477,7 +477,7 @@ func TestStaticFlatRangesProcessingFailure(t *testing.T) {
 	require.Empty(t, ch)
 }
 
-// TestStaticFlatRangesOrchestratorReporting checks mixed endpoint failures, no root duplicate, and finalization.
+// TestStaticFlatRangesOrchestratorReporting checks that reported failures prevent successful finalization.
 func TestStaticFlatRangesOrchestratorReporting(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the sync orchestrator normalizes source URLs as filesystem paths on Windows")
@@ -520,13 +520,11 @@ func TestStaticFlatRangesOrchestratorReporting(t *testing.T) {
 			defer cancel()
 			err := cca.runSyncOrchestrator(e, ctx)
 			require.NoError(t, ctx.Err())
+			require.Error(t, err)
+			require.False(t, finalized, "failed ranges must not dispatch a successful final part")
 			if !channelAvailable {
-				require.Error(t, err)
-				require.False(t, finalized)
 				return
 			}
-			require.NoError(t, err)
-			require.True(t, finalized)
 			require.Equal(t, []string{"/0/early"}, scheduledTransferSources(e))
 			require.Equal(t, []string{"m/remove"}, deleted)
 			close(ch)
@@ -701,6 +699,8 @@ func TestStaticFlatRangesSyncContinuesAfterFailure(t *testing.T) {
 			}
 			src, _ := staticTestTraverser(t, []string{"a/file", "z/new"}, "source/", sourceFailure)
 			dst, _ := staticTestTraverser(t, []string{"a/keep", "z/extra"}, "destination/", destinationFailure)
+			errorChannel := make(chan TraverserErrorItemInfo, 1)
+			src.errorChannel = errorChannel
 			dst.isSyncDestination = true
 			var deleted []string
 			var mu sync.Mutex
@@ -717,6 +717,12 @@ func TestStaticFlatRangesSyncContinuesAfterFailure(t *testing.T) {
 			require.Equal(t, common.ELocation.Blob(), traversalErr.location)
 			require.Equal(t, []string{"/z/new"}, scheduledTransferSources(enumerator))
 			require.Equal(t, []string{"z/extra"}, deleted)
+			select {
+			case reported := <-errorChannel:
+				require.ErrorContains(t, reported.ErrorMessage(), failedSide+" traversal error")
+			default:
+				t.Fatal("failed range must also be reported to the scanner")
+			}
 		})
 	}
 }
@@ -782,7 +788,7 @@ func TestStaticFlatRangeSyncProducerOrdering(t *testing.T) {
 	listing, _ := newFlatTestListing(t, ctx, [][]string{{"c"}, {}, {"b"}}, "root/", nil)
 	traverser := &flatRangeTraverser{blob: listing.traverser, bounds: flatListRange{"a", "d"}}
 	sideErr := &twoWaySideErr{}
-	folderCh, fileCh := traverserToTypedChannels(ctx, traverser, nil, "SRC[]", sideErr, false)
+	folderCh, fileCh := traverserToTypedChannels(ctx, traverser, nil, "SRC[]", sideErr, false, compareBlobNames)
 	drainTypedChannelsForTest(folderCh, fileCh)
 	require.ErrorContains(t, sideErr.get(), "ORDER VIOLATION")
 }

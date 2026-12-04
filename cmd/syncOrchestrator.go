@@ -870,6 +870,11 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 			}
 
 			if mergeErr != nil {
+				var rangeErr *flatListRangeErrorInfo
+				if errors.As(mergeErr, &rangeErr) {
+					// Static ranges already log and report their endpoint-specific failures.
+					return mergeErr
+				}
 				// Attribute the failure to the correct side (source vs destination) so the error
 				// channel reports the same TraverserLocation/path as the indexMap path. Defaults
 				// to source; a tagged mergeJoinTraversalError overrides it (e.g. dest listing failed).
@@ -1214,7 +1219,7 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 		return nil
 	}
 	syncOrchestratorLog(common.LogInfo, "All sync traversers exited.")
-	// A range error returned here could not be recorded through the scanner channel.
+	// Failed ranges leave the sync incomplete even when the scanner recorded their errors.
 	if rangeFailure != nil {
 		return rangeFailure
 	}
