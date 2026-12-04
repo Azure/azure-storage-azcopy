@@ -690,6 +690,11 @@ func (cca *cookedSyncCmdArgs) GetDestinationFolderEnumerationFailed() uint64 {
 	return cca.atomicDestinationFolderEnumerationFailed.Load()
 }
 
+func (cca *cookedSyncCmdArgs) GetDestinationFileEnumerationFailed() uint64 {
+	cca.refreshPreparedStats()
+	return cca.atomicDestinationFileEnumerationFailed.Load()
+}
+
 func (cca *cookedSyncCmdArgs) GetDestinationFolderEnumerationSkipped() uint64 {
 	cca.refreshPreparedStats()
 	return cca.atomicDestinationFolderEnumerationSkipped.Load()

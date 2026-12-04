@@ -135,7 +135,7 @@ func TestM3PreparedSyncStateMirrorsLegacyGetters(t *testing.T) {
 			SourceFilesTransferNotRequired: 15, SourceFoldersTransferNotRequired: 16,
 			SourceFileEnumerationFailed: 17, SourceFolderEnumerationFailed: 18,
 			DestinationFolderEnumerationFailed: 19, DestinationFolderEnumerationSkipped: 20,
-			SkippedArchiveFileCount: 21,
+			SkippedArchiveFileCount: 21, DestinationFileEnumerationFailed: 26,
 		},
 		FirstPartOrdered: true, ScanningComplete: true, DeletionCount: 22,
 		SkippedSymlinkCount: 23, SkippedSpecialFileCount: 24, SkippedHardlinkCount: 25,
@@ -150,6 +150,7 @@ func TestM3PreparedSyncStateMirrorsLegacyGetters(t *testing.T) {
 	assert.Equal(t, uint64(17), args.GetSourceFileEnumerationFailed())
 	assert.Equal(t, uint64(18), args.GetSourceFolderEnumerationFailed())
 	assert.Equal(t, uint64(19), args.GetDestinationFolderEnumerationFailed())
+	assert.Equal(t, uint64(26), args.GetDestinationFileEnumerationFailed())
 	assert.Equal(t, uint64(20), args.GetDestinationFolderEnumerationSkipped())
 	assert.Equal(t, uint64(21), args.GetSkippedArchiveFileCount())
 	assert.True(t, args.FirstPartOrdered())
@@ -166,6 +167,7 @@ func TestM3PreparedSyncStateMirrorsLegacyGetters(t *testing.T) {
 	assert.Zero(t, args.GetSourceFilesScanned())
 	assert.Zero(t, args.GetSourceFoldersTransferredNotRequired())
 	assert.Zero(t, args.GetSourceFileEnumerationFailed())
+	assert.Zero(t, args.GetDestinationFileEnumerationFailed())
 	assert.Zero(t, args.GetDestinationFolderEnumerationSkipped())
 	assert.Zero(t, args.GetSkippedArchiveFileCount())
 	assert.Zero(t, args.GetDeletionCount())
