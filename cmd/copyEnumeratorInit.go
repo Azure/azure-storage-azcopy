@@ -764,7 +764,8 @@ func NewFolderPropertyOption(fromTo common.FromTo, recursive, stripTopDir bool, 
 		// at the destination.
 		filtersOK := true
 		for _, f := range filters {
-			if f.AppliesOnlyToFiles() {
+			_, selectsFiles := f.(*SelectionFilter)
+			if f.AppliesOnlyToFiles() || selectsFiles {
 				filtersOK = false // we have a least one filter that doesn't apply to folders
 			}
 		}

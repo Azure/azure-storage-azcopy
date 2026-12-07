@@ -694,7 +694,8 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 		// Create sync traverser for this directory
 		stra := newSyncTraverser(enumerator, dir.(minimalStoredObject).relativePath, enumerator.objectComparator)
 
-		err = pt.Traverse(noPreProccessor, stra.processor, enumerator.filters)
+		scopedFilters := scopeSelectionFilters(enumerator.filters, dir.(minimalStoredObject).relativePath)
+		err = pt.Traverse(noPreProccessor, stra.processor, scopedFilters)
 		srcDirEnumerating.Add(-1) // Decrement active directory count
 
 		// Release source slot after source traversal is complete
@@ -781,7 +782,7 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 
 			dstDirEnumerating.Add(1) // Increment active destination directory count
 
-			err = st.Traverse(noPreProccessor, stra.customComparator, enumerator.filters)
+			err = st.Traverse(noPreProccessor, stra.customComparator, scopedFilters)
 
 			dstDirEnumerating.Add(-1) // Decrement active destination directory count
 

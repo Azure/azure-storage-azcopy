@@ -37,6 +37,8 @@ import (
 )
 
 type SyncEnumeratorOptions struct {
+	// Selection is an opt-in host selector, independent of native CLI filters.
+	Selection *SelectionFilter
 	// Manifest is an explicit opt-in; it does not change native CLI list handling.
 	Manifest *ManifestSyncOptions
 	// ErrorChannel is a channel for sending errors encountered during enumeration.
@@ -70,6 +72,17 @@ func NewSyncEnumeratorOptions(errorChannelSize int, options *SyncOrchestratorOpt
 // -------------------------------------- Implemented Enumerators -------------------------------------- \\
 
 func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOptions *SyncEnumeratorOptions) (enumerator *syncEnumerator, err error) {
+	if enumeratorOptions != nil && enumeratorOptions.Selection != nil {
+		if enumeratorOptions.Selection.match == nil {
+			return nil, errors.New("selection requires a compiled path matcher")
+		}
+		if enumeratorOptions.Manifest != nil {
+			return nil, errors.New("manifest selection cannot be combined with other filters")
+		}
+		if cca.deleteDestination != common.EDeleteDestination.False() || cca.mirrorMode {
+			return nil, errors.New("filtered Mirror is not supported")
+		}
+	}
 	if enumeratorOptions != nil && enumeratorOptions.Manifest != nil {
 		if enumeratorOptions.Manifest.Enumerate == nil {
 			return nil, errors.New("manifest enumeration callback is required")
@@ -298,6 +311,9 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 	// includeRegex
 	filters = append(filters, buildRegexFilters(cca.includeRegex, true)...)
 	filters = append(filters, buildRegexFilters(cca.excludeRegex, false)...)
+	if enumeratorOptions.Selection != nil {
+		filters = append(filters, enumeratorOptions.Selection)
+	}
 
 	// after making all filters, log any search prefix computed from them
 	if prefixFilter := FilterSet(filters).GetEnumerationPreFilter(cca.recursive); prefixFilter != "" {

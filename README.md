@@ -49,6 +49,27 @@ provides that lifecycle integration with an opt-in, run-scoped lab SAS provider.
 The production RP acquisition contract and real-appliance acceptance validation
 remain separate requirements. Native non-manifest routes remain unchanged.
 
+## Host-provided file selection
+
+The filtering development branch adds `cmd.NewSelectionFilter` and
+`SyncEnumeratorOptions.Selection` for an immutable, concurrency-safe matcher
+compiled by the host. This opt-in adapter matches job-root-relative paths, even
+when the sync orchestrator enumerates one directory at a time. It does not change
+native CLI glob, regex, include-path or exclude-path behavior.
+
+Directory objects pass enumeration so unmatched parents cannot hide matching
+descendants. Folder-property/empty-directory transfers are disabled for these
+file selections; normal file scheduling creates the required destination
+hierarchy. Sync rejects this selector with Mirror or a manifest before opening
+storage clients. The host owns validation, persisted rules, system exclusions
+and selected-job lifecycle handling.
+
+Run the focused library regressions with:
+
+```
+GOWORK=off NO_CLOUD=1 go test -mod=readonly -tags=mover,smslidingwindow -race -short ./cmd -run '^(TestSelection.*|TestManifest.*)$'
+```
+
 ## Download AzCopy
 
 The latest binary for AzCopy along with installation instructions may be found
