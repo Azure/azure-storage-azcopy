@@ -953,6 +953,37 @@ func (t *localTraverser) prepareHashingThreads(preprocessor objectMorpher, proce
 }
 
 func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectProcessor, filters []ObjectFilter) (err error) {
+	if hasSelectionFilter(filters) {
+		local := *t
+		t = &local
+		recordFailure := func() {
+			for _, filter := range filters {
+				if selected, ok := filter.(*SelectionFilter); ok {
+					selected.RecordEnumerationFailure()
+				}
+			}
+		}
+		incrementFailure := t.incrementEnumerationFailureCounter
+		t.incrementEnumerationFailureCounter = func(entity common.EntityType) {
+			recordFailure()
+			if incrementFailure != nil {
+				incrementFailure(entity)
+			}
+		}
+		next := processor
+		processor = func(object StoredObject) error {
+			err := next(object)
+			if err != nil {
+				recordFailure()
+			}
+			return err
+		}
+		defer func() {
+			if err != nil {
+				recordFailure()
+			}
+		}()
+	}
 	singleFileInfo, isSingleFile, err := t.getInfoIfSingleFile()
 	// it fails here if file does not exist
 	if err != nil {
@@ -1022,6 +1053,9 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 		processFile := func(filePath string, fileInfo os.FileInfo, fileError error) error {
 			if fileError != nil {
 				WarnStdoutAndScanningLog(fmt.Sprintf("Accessing %s failed with error: %s", filePath, fileError.Error()))
+				if hasSelectionFilter(filters) {
+					return fileError
+				}
 				return nil
 			}
 
@@ -1032,6 +1066,9 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 				newFileInfo, err := WrapFolder(filePath, fileInfo)
 				if err != nil {
 					WarnStdoutAndScanningLog(fmt.Sprintf("Failed to get last change of target at %s: %s", filePath, err.Error()))
+					if hasSelectionFilter(filters) {
+						return err
+					}
 				} else {
 					// fileInfo becomes nil in case we fail to wrap folder.
 					fileInfo = newFileInfo
@@ -1279,6 +1316,9 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 								FilePath: path,
 								FileInfo: fileInfo,
 								ErrorMsg: fmt.Errorf("failed to get extended properties for %s: %s", path, err.Error())})
+						if hasSelectionFilter(filters) {
+							return fmt.Errorf("incomplete selected source properties for %s: %w", path, err)
+						}
 						continue
 					} else {
 						storedObject.updateTimestamps(
