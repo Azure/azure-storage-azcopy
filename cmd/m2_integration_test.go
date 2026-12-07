@@ -23,6 +23,25 @@ func TestM2SyncOptionsAreCopiedPerJob(t *testing.T) {
 	require.NotEqual(t, *first.SyncOrchOptions, *second.SyncOrchOptions)
 }
 
+// The caller's BeforeFinalPart hook reaches the library's sync options.
+func TestSyncBeforeFinalPartReachesLibraryOptions(t *testing.T) {
+	if common.AzcopyJobPlanFolder == "" { // the credential manager requires one
+		common.AzcopyJobPlanFolder = t.TempDir()
+		t.Cleanup(func() { common.AzcopyJobPlanFolder = "" })
+	}
+	settings := NewDefaultSyncOrchestratorOptions()
+	options := NewSyncEnumeratorOptions(1, &settings)
+	calls := 0
+	options.BeforeFinalPart = func() error { calls++; return nil }
+
+	cca := &cookedSyncCmdArgs{fromTo: common.EFromTo.BlobBlob()}
+	libraryOptions := cca.librarySyncOptions(options)
+
+	require.NotNil(t, libraryOptions.BeforeFinalPart)
+	require.NoError(t, libraryOptions.BeforeFinalPart())
+	require.Equal(t, 1, calls)
+}
+
 func TestM2SyncSchedulingPreservesTransferPaths(t *testing.T) {
 	template := &common.CopyJobPartOrderRequest{
 		FromTo:              common.EFromTo.S3Blob(),

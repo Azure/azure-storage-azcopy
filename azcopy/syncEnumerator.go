@@ -269,12 +269,7 @@ func (s *syncExecutor) initSyncEnumerator(ctx context.Context, logLevel common.L
 				return err
 			}
 
-			_, err := transferScheduler.DispatchFinalPart()
-			// sync cleanly exits if nothing is scheduled.
-			if err != nil && err != NothingScheduledError {
-				return err
-			}
-			return nil
+			return s.dispatchFinalPart(transferScheduler)
 		}
 
 		return traverser.NewSyncEnumerator(sourceTraverser, destinationTraverser, indexer, filters, comparator, finalize, enumOptions), nil
@@ -293,16 +288,32 @@ func (s *syncExecutor) initSyncEnumerator(ctx context.Context, logLevel common.L
 
 			// let the deletions happen first
 			// otherwise if the final part is executed too quickly, we might quit before deletions could finish
-			_, err := transferScheduler.DispatchFinalPart()
-			// sync cleanly exits if nothing is scheduled.
-			if err != nil && err != NothingScheduledError {
-				return err
-			}
-			return nil
+			return s.dispatchFinalPart(transferScheduler)
 		}
 
 		return traverser.NewSyncEnumerator(destinationTraverser, sourceTraverser, indexer, filters, comparator, finalize, enumOptions), nil
 	}
+}
+
+// finalPartDispatcher dispatches a sync job's final part.
+type finalPartDispatcher interface {
+	DispatchFinalPart() (copyJobInitiated bool, err error)
+}
+
+// dispatchFinalPart is the last step of both sync finalizers: it runs the
+// caller's SyncOptions.BeforeFinalPart hook, if any, and dispatches the final
+// part only if the hook succeeds. Sync cleanly exits if nothing is scheduled.
+func (s *syncExecutor) dispatchFinalPart(dispatcher finalPartDispatcher) error {
+	if s.opts.beforeFinalPart != nil {
+		if err := s.opts.beforeFinalPart(); err != nil {
+			return err
+		}
+	}
+	_, err := dispatcher.DispatchFinalPart()
+	if err != nil && err != NothingScheduledError {
+		return err
+	}
+	return nil
 }
 
 func isDestinationCaseInsensitive(fromTo common.FromTo) bool {
