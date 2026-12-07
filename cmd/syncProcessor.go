@@ -78,6 +78,7 @@ type interactiveDeleteProcessor struct {
 
 	// dryrunMode
 	dryrunMode bool
+	strict     bool
 }
 
 func (d *interactiveDeleteProcessor) removeImmediately(object StoredObject) (err error) {
@@ -121,6 +122,9 @@ func (d *interactiveDeleteProcessor) removeImmediately(object StoredObject) (err
 		glcm.Info(msg + "; check the scanning log file for more details")
 		if azcopyScanningLogger != nil {
 			azcopyScanningLogger.Log(common.LogError, msg+": "+err.Error())
+		}
+		if err != nil && d.strict {
+			return err
 		}
 	}
 
