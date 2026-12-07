@@ -117,21 +117,29 @@ func (t *BlobTraverser) IsDirectory(isSource bool) (isDirectory bool, err error)
 	searchPrefix := strings.TrimSuffix(blobURLParts.BlobName, common.AZCOPY_PATH_SEPARATOR_STRING) + common.AZCOPY_PATH_SEPARATOR_STRING
 	maxResults := int32(1)
 	pager := containerClient.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{Prefix: &searchPrefix, MaxResults: &maxResults})
-	resp, err := pager.NextPage(t.ctx)
-	if err != nil {
-		if common.AzcopyScanningLogger != nil {
-			msg := fmt.Sprintf("Failed to check if the destination is a folder or a file (Azure Files). Assuming the destination is a file: %s", err)
-			common.AzcopyScanningLogger.Log(common.LogError, msg)
+	for {
+		resp, err := pager.NextPage(t.ctx)
+		if err != nil {
+			if common.AzcopyScanningLogger != nil {
+				msg := fmt.Sprintf("Failed to check if the destination is a folder or a file (Azure Files). Assuming the destination is a file: %s", err)
+				common.AzcopyScanningLogger.Log(common.LogError, msg)
+			}
+			return false, nil
 		}
-		return false, nil
+
+		if len(resp.Segment.BlobItems) > 0 {
+			return true, nil
+		}
+
+		// Filtered entries can leave a page empty while a continuation marker remains.
+		// Keep looking instead of treating the prefix as nonexistent after one page.
+		if resp.NextMarker == nil || *resp.NextMarker == "" {
+			break
+		}
 	}
 
-	if len(resp.Segment.BlobItems) == 0 {
-		// Not a directory, but there was also no file on site. Therefore, there's nothing.
-		return false, errors.New(common.FILE_NOT_FOUND)
-	}
-
-	return true, nil
+	// No blob was found and there are no more pages. Therefore, there's nothing.
+	return false, errors.New(common.FILE_NOT_FOUND)
 }
 
 func (t *BlobTraverser) getPropertiesIfSingleBlob() (response *blob.GetPropertiesResponse, isBlob bool, isDirStub bool, blobName string, err error) {
