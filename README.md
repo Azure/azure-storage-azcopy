@@ -26,6 +26,21 @@ AzCopy V10 presents easy-to-use commands that are optimized for high performance
 
 :white_check_mark: Recover from failures by restarting previous jobs.
 
+## Mover integration: source last-modified-time selection
+
+On the `mover/stage2` branch, `RawMoverSyncCmdArgs.IncludeAfter` and
+`IncludeBefore` select mounted local source files using inclusive LMT bounds.
+Use RFC3339 timestamps with explicit time zones; fractional seconds are retained.
+`ParseLastModifiedTimeFilter` and `LastModifiedTimeFilter.Matches` provide the
+same selection for custom copy enumerators. Directories bypass time selection.
+
+Selection happens on source transfer candidates, not on the shared
+source/destination traversal filter list. Incremental comparison still decides
+whether selected files need a data or metadata update. Missing LMT produces an
+error. Filtered sync requires `delete-destination=false` and a local source.
+Unfiltered calls are unchanged. This does not add native sync CLI flags,
+relative windows, exclusions, or filtered Mirror support.
+
 ## Download AzCopy
 The latest binary for AzCopy along with installation instructions may be found
 [here](https://docs.microsoft.com/en-us/azure/storage/common/storage-use-azcopy-v10).

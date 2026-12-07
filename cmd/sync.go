@@ -48,19 +48,20 @@ type rawSyncCmdArgs struct {
 	fromTo    string
 
 	// options from flags
-	blockSizeMB           float64
-	putBlobSizeMB         float64
-	include               string
-	exclude               string
-	excludePath           string
-	includeFileAttributes string
-	excludeFileAttributes string
-	legacyInclude         string // for warning messages only
-	legacyExclude         string // for warning messages only
-	includeRegex          string
-	excludeRegex          string
-	compareHash           string
-	localHashStorageMode  string
+	blockSizeMB            float64
+	putBlobSizeMB          float64
+	include                string
+	exclude                string
+	excludePath            string
+	includeFileAttributes  string
+	excludeFileAttributes  string
+	legacyInclude          string // for warning messages only
+	legacyExclude          string // for warning messages only
+	includeRegex           string
+	excludeRegex           string
+	compareHash            string
+	localHashStorageMode   string
+	lastModifiedTimeFilter *LastModifiedTimeFilter
 
 	includeDirectoryStubs   bool // Includes hdi_isfolder objects in the sync even w/o preservePermissions.
 	preservePermissions     bool
@@ -137,6 +138,7 @@ func (raw rawSyncCmdArgs) toOptions() (cooked cookedSyncCmdArgs, err error) {
 		deleteDestinationFileIfNecessary: raw.deleteDestinationFileIfNecessary,
 		includeDirectoryStubs:            raw.includeDirectoryStubs,
 		includeRoot:                      raw.includeRoot,
+		lastModifiedTimeFilter:           raw.lastModifiedTimeFilter,
 	}
 	err = cooked.trailingDot.Parse(raw.trailingDot)
 	if err != nil {
@@ -270,6 +272,14 @@ func (raw *rawSyncCmdArgs) cook() (cooked cookedSyncCmdArgs, err error) {
 }
 
 func (cooked *cookedSyncCmdArgs) validate() (err error) {
+	if cooked.lastModifiedTimeFilter != nil {
+		if cooked.fromTo.From() != common.ELocation.Local() {
+			return fmt.Errorf("last-modified-time filtering currently requires a mounted local source")
+		}
+		if cooked.deleteDestination != common.EDeleteDestination.False() {
+			return fmt.Errorf("last-modified-time filtering requires delete-destination=false; filtered Mirror is not supported")
+		}
+	}
 	// we do not support service level sync yet
 	if cooked.fromTo.From().IsRemote() {
 		err = validateURLIsNotServiceLevel(cooked.source.Value, cooked.fromTo.From())
@@ -456,15 +466,16 @@ type cookedSyncCmdArgs struct {
 	s2sSourceCredentialType common.CredentialType
 
 	// filters
-	recursive             bool
-	symlinkHandling       common.SymlinkHandlingType
-	includePatterns       []string
-	excludePatterns       []string
-	excludePaths          []string
-	includeFileAttributes []string
-	excludeFileAttributes []string
-	includeRegex          []string
-	excludeRegex          []string
+	recursive              bool
+	symlinkHandling        common.SymlinkHandlingType
+	includePatterns        []string
+	excludePatterns        []string
+	excludePaths           []string
+	includeFileAttributes  []string
+	excludeFileAttributes  []string
+	includeRegex           []string
+	excludeRegex           []string
+	lastModifiedTimeFilter *LastModifiedTimeFilter
 
 	// options
 	compareHash             common.SyncHashType

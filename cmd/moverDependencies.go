@@ -324,11 +324,13 @@ func CreateClientOptionsExt(
 // RawMoverSyncCmdArgs - Represents the raw command line arguments for the mover sync command.
 // This struct is a subset of rawSyncCmdArgs, specifically tailored for the mover sync command.
 type RawMoverSyncCmdArgs struct {
-	Src                     string
-	Dst                     string
-	FromTo                  string
-	Recursive               bool
-	ExcludeRegex            string
+	Src           string
+	Dst           string
+	FromTo        string
+	Recursive     bool
+	ExcludeRegex  string
+	IncludeAfter  string
+	IncludeBefore string
 	// FollowSymlinks and PreserveSymlinks mirror the two bools on the internal
 	// rawSyncCmdArgs. They are mutually exclusive: setting both to true is rejected
 	// by the underlying cook() -> SymlinkHandlingType.Determine path. Leave both
@@ -369,7 +371,12 @@ type SyncCmdArgsInput struct {
 }
 
 func CookRawSyncCmdArgs(args RawMoverSyncCmdArgs) (cookedSyncCmdArgs, error) {
+	timeFilter, err := ParseLastModifiedTimeFilter(args.IncludeAfter, args.IncludeBefore)
+	if err != nil {
+		return cookedSyncCmdArgs{}, err
+	}
 	raw := rawSyncCmdArgs{
+		lastModifiedTimeFilter:  timeFilter,
 		src:                     args.Src,
 		dst:                     args.Dst,
 		fromTo:                  args.FromTo,
@@ -515,6 +522,14 @@ func (cooked *cookedSyncCmdArgs) ToStringMap() map[string]string {
 	}
 
 	// Add filters if present
+	if cooked.lastModifiedTimeFilter != nil {
+		if after := cooked.lastModifiedTimeFilter.includeAfter; after != nil {
+			result["includeAfter"] = after.Format(time.RFC3339Nano)
+		}
+		if before := cooked.lastModifiedTimeFilter.includeBefore; before != nil {
+			result["includeBefore"] = before.Format(time.RFC3339Nano)
+		}
+	}
 	if len(cooked.includePatterns) > 0 {
 		result["includePatterns"] = fmt.Sprintf("%v", cooked.includePatterns)
 	}
