@@ -48,13 +48,18 @@ feature is added. Native CLI jobs without the opt-in policy retain their paths.
 
 ## Verification
 
-Run the focused tests on Linux:
+Run both default and sliding-window configurations on Linux:
 
 ```text
-go test -tags=mover,smslidingwindow -race -short ./cmd -run '^TestSelection' -count=1
+go test -race -short ./cmd ./ste -run '^(TestSelection.*|TestIncludeFilter|TestExcludeFilter)$' -count=1
+go test -tags=mover,smslidingwindow -race -short ./cmd ./ste -run '^TestSelection' -count=1
 ```
 
 Tests cover job-relative paths, required ancestors, source-only counting,
 native-filter isolation, delayed Mirror deletion, empty selection, cancellation,
 enumeration failure, destination-only directory discovery and type conflicts.
+The tagged suite invokes the complete scale orchestrator using local source and
+target fixtures, intercepted deletion and a dry-run plan sink, including error
+and cancellation cases. A transfer-engine regression blocks the final epilog to
+verify that runtime completion is not inferred from persisted part status.
 Cloud credentials are not required for these tests.

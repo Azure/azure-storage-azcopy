@@ -21,10 +21,65 @@
 package ste
 
 import (
-	"github.com/stretchr/testify/assert"
+	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"unsafe"
+
+	"github.com/Azure/azure-storage-azcopy/v10/common"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+type selectionCompletionJobMgr struct {
+	IJobMgr
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (m *selectionCompletionJobMgr) ReportJobPartDone(jobPartProgressInfo) {
+	close(m.entered)
+	<-m.release
+}
+
+func (*selectionCompletionJobMgr) Log(common.LogLevel, string) {}
+
+func TestSelectionTransferCompletionWaitsForRuntimeEpilog(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "part")
+	require.NoError(t, err)
+	defer file.Close()
+	size := int64(unsafe.Sizeof(JobPartPlanHeader{}))
+	require.NoError(t, file.Truncate(size))
+	mapped, err := common.NewMMF(file, true, 0, size)
+	require.NoError(t, err)
+	defer mapped.Unmap()
+	manager := &selectionCompletionJobMgr{entered: make(chan struct{}), release: make(chan struct{})}
+	part := &jobPartMgr{jobMgr: manager, planMMF: (*JobPartPlanMMF)(mapped)}
+	part.Plan().NumTransfers = 1
+	part.Plan().SetJobPartStatus(common.EJobStatus.Completed())
+	atomic.StoreUint32(&part.atomicSchedulingDone, 1)
+	require.False(t, part.TransfersComplete(), "persisted completion is not runtime completion")
+
+	done := make(chan struct{})
+	var release sync.Once
+	defer func() {
+		release.Do(func() { close(manager.release) })
+		<-done
+	}()
+	go func() {
+		defer close(done)
+		part.ReportTransferDone(common.ETransferStatus.Success())
+	}()
+	<-manager.entered
+	require.False(t, part.TransfersComplete(), "the last epilog is still using the plan")
+	release.Do(func() { close(manager.release) })
+	<-done
+	require.True(t, part.TransfersComplete())
+	atomic.StoreUint32(&part.atomicSchedulingDone, 0)
+	require.False(t, part.TransfersComplete(), "scheduling must also have returned")
+}
 
 func TestInferContentType(t *testing.T) {
 	a := assert.New(t)
