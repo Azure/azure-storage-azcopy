@@ -238,6 +238,7 @@ func NewJobMgr(concurrency ConcurrencySettings, jobID common.JobID, appCtx conte
 		initMu:               &sync.Mutex{},
 		jobPartProgress:      jobPartProgressCh,
 		reportCancelCh:       make(chan struct{}, 1),
+		partReporterDone:     make(chan struct{}),
 		coordinatorChannels: CoordinatorChannels{
 			partsChannel:     partsCh,
 			normalTransferCh: normalTransferCh,
@@ -415,7 +416,8 @@ type jobMgr struct {
 	jobPartMgrs jobPartToJobPartMgr // The map of part #s to JobPartMgrs
 
 	// reportCancelCh to close the report thread.
-	reportCancelCh chan struct{}
+	reportCancelCh   chan struct{}
+	partReporterDone chan struct{}
 
 	// partsDone keep the count of completed part of the Job.
 	partsDone uint32
@@ -768,7 +770,9 @@ func (jm *jobMgr) ReportJobPartDone(progressInfo jobPartProgressInfo) {
 }
 
 func (jm *jobMgr) reportJobPartDoneHandler() {
+	defer close(jm.partReporterDone)
 	var haveFinalPart bool
+	transferReportsClosed := false
 	var jobProgressInfo jobPartProgressInfo
 	shouldLog := jm.ShouldLog(common.LogInfo)
 
@@ -786,6 +790,11 @@ func (jm *jobMgr) reportJobPartDoneHandler() {
 			} else {
 				jm.Log(common.LogError, "part0Plan of job invalid")
 			}
+			if !transferReportsClosed {
+				close(jm.jstm.xferDone)
+			}
+			jm.waitToDrainXferDone()
+			jm.ListJobSummary()
 			jm.Log(common.LogInfo, "reportJobPartDoneHandler done called")
 			return
 
@@ -822,6 +831,7 @@ func (jm *jobMgr) reportJobPartDoneHandler() {
 			if shouldComplete {
 				// Inform StatusManager that all parts are done.
 				if jm.jstm.xferDone != nil {
+					transferReportsClosed = true
 					close(jm.jstm.xferDone)
 				}
 
@@ -908,12 +918,8 @@ func (jm *jobMgr) DeferredCleanupJobMgr() {
 
 	jm.Log(common.LogInfo, "DeferredCleanupJobMgr out of sleep")
 
-	// Transfer Thread Cleanup.
+	jm.cancel()
 	jm.cleanupTransferRoutine()
-
-	// Call jm.Cancel to signal routines workdone.
-	// This will take care of any jobPartMgr release.
-	jm.Cancel()
 
 	// Remove JobPartsMgr from jobPartMgr kv.
 	jm.deleteJobPartsMgrs()
@@ -1031,6 +1037,7 @@ func (jm *jobMgr) deleteJobPartsMgrs() {
 // Note: Created the buffer channel so that, if somehow any thread missing(down), it should not stuck.
 func (jm *jobMgr) cleanupTransferRoutine() {
 	jm.reportCancelCh <- struct{}{}
+	<-jm.partReporterDone
 	jm.xferChannels.scheduleCloseCh <- struct{}{}
 	for cc := 0; cc < jm.concurrency.TransferInitiationPoolSize.Value; cc++ {
 		jm.xferChannels.closeTransferCh <- struct{}{}
