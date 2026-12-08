@@ -246,9 +246,12 @@ func (jpm *jobPartMgr) ScheduleTransfers(jobCtx context.Context) {
 	// partplan file is opened and mapped when job part is added
 	// jpm.planMMF = jpm.filename.Map() // Open the job part plan file & memory-map it in
 	plan := jpm.planMMF.Plan()
-	if plan.PartNum == 0 && plan.NumTransfers == 0 {
-		/* This will wind down the transfer and report summary */
-		plan.SetJobStatus(common.EJobStatus.Completed())
+	if plan.NumTransfers == 0 {
+		if plan.PartNum == 0 {
+			plan.SetJobStatus(common.EJobStatus.Completed())
+		}
+		plan.SetJobPartStatus(common.EJobStatus.Completed())
+		jpm.jobMgr.ReportJobPartDone(jobPartProgressInfo{completionChan: jpm.closeOnCompletion})
 		return
 	}
 

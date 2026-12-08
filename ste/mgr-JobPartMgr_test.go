@@ -107,13 +107,16 @@ func TestSelectionCancellationDoesNotCompleteAPartOrCloseTransferReports(t *test
 	defer cancel()
 	manager := &jobMgr{
 		ctx: ctx, cancel: cancel, jobPartMgrs: newJobPartToJobPartMgr(),
-		jobPartProgress: make(chan jobPartProgressInfo), reportCancelCh: make(chan struct{}, 1),
+		jobPartProgress: make(chan jobPartProgressInfo), reportCancelCh: make(chan struct{}, 1), partReporterDone: make(chan struct{}),
 		logger: selectionQuietLogger{}, chunkStatusLogger: selectionQuietChunkLogger{},
-		jstm: &jobStatusManager{xferDone: make(chan xferDoneMsg, 1), xferDoneDrained: make(chan struct{})},
+		jstm: &jobStatusManager{
+			xferDone: make(chan xferDoneMsg, 1), xferDoneDrained: make(chan struct{}),
+			statusMgrDone: make(chan struct{}), listReq: make(chan struct{}), respChan: make(chan common.ListJobSummaryResponse),
+		},
 	}
-	close(manager.jstm.xferDoneDrained)
 	manager.jobPartMgrs.Set(0, part)
 	manager.jobPartMgrs.Set(1, part)
+	go manager.handleStatusUpdateMessage()
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -123,6 +126,7 @@ func TestSelectionCancellationDoesNotCompleteAPartOrCloseTransferReports(t *test
 		manager.reportCancelCh <- struct{}{}
 		select {
 		case <-stopped:
+			require.True(t, manager.statusMgrClosed(), "cleanup left the incomplete job's status reporter running")
 		case <-time.After(time.Second):
 			t.Error("part reporter did not stop")
 		}
@@ -136,9 +140,10 @@ func TestSelectionCancellationDoesNotCompleteAPartOrCloseTransferReports(t *test
 		t.Fatal("cancellation prevented the remaining part from reporting")
 	}
 	require.Equal(t, uint32(1), atomic.LoadUint32(&manager.partsDone), "cancellation is not a completed part")
-	manager.SendXferDoneMsg(xferDoneMsg{})
-	_, open := <-manager.jstm.xferDone
-	require.True(t, open, "incomplete enumeration must still accept transfer epilogs")
+	manager.SendXferDoneMsg(xferDoneMsg{TransferStatus: common.ETransferStatus.Success()})
+	require.Eventually(t, func() bool {
+		return manager.ListJobSummary().TransfersCompleted == 1
+	}, time.Second, time.Millisecond, "incomplete enumeration must still accept transfer epilogs")
 }
 
 func TestInferContentType(t *testing.T) {

@@ -50,6 +50,9 @@ Cancellation wakeups do not count as completed parts. An incomplete job keeps
 its transfer-report channel open so already admitted work can finish its
 epilogs. Hosts must stop enumeration and check runtime part completion rather
 than `AllTransfersScheduled`, which depends on a nonempty final part.
+Empty parts report their completion too. Cleanup closes and joins the remaining
+status reporter before unmapping plans; it does not send another cancellation
+notification to a part reporter that has already exited.
 
 ## Verification
 
