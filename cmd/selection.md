@@ -46,6 +46,11 @@ incomplete attempt; it is not an enumeration checkpoint.
 No source-listing pushdown, provider-specific matching or standalone manifest
 feature is added. Native CLI jobs without the opt-in policy retain their paths.
 
+Cancellation wakeups do not count as completed parts. An incomplete job keeps
+its transfer-report channel open so already admitted work can finish its
+epilogs. Hosts must stop enumeration and check runtime part completion rather
+than `AllTransfersScheduled`, which depends on a nonempty final part.
+
 ## Verification
 
 Run both default and sliding-window configurations on Linux:
