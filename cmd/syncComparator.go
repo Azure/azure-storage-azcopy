@@ -173,9 +173,9 @@ func (f *syncDestinationComparator) processIfNecessary(destinationObject StoredO
 		}()
 
 		if f.useOrchestratorOptions {
-			processed, _ := f.processIfNecessaryWithOrchestrator(sourceObjectInMap, destinationObject)
-			if processed {
-				return nil
+			processed, err := f.processIfNecessaryWithOrchestrator(sourceObjectInMap, destinationObject)
+			if processed || err != nil {
+				return err
 			}
 		}
 
