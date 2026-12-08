@@ -37,6 +37,9 @@ import (
 )
 
 type SyncEnumeratorOptions struct {
+	// Selection is an opt-in host policy for local-source jobs.
+	Selection        *SelectionFilter
+	selectionContext context.Context
 	// ErrorChannel is a channel for sending errors encountered during enumeration.
 	ErrorChannel chan TraverserErrorItemInfo
 
@@ -71,6 +74,18 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 
 	if enumeratorOptions == nil {
 		enumeratorOptions = NewSyncDefaultEnumeratorOptions()
+	}
+	if enumeratorOptions.SyncOrchOptions == nil {
+		enumeratorOptions.SyncOrchOptions = NewSyncDefaultEnumeratorOptions().SyncOrchOptions
+	}
+	if enumeratorOptions.Selection != nil {
+		enumeratorOptions.selectionContext = ctx
+		if enumeratorOptions.Selection.match == nil {
+			return nil, errors.New("selection requires a compiled path matcher")
+		}
+		if cca.fromTo.From() != common.ELocation.Local() {
+			return nil, errors.New("host selection currently requires a local mounted source")
+		}
 	}
 
 	if enumeratorOptions.SyncOrchOptions.valid {
@@ -126,6 +141,9 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 			}
 		},
 		IncrementEnumerationFailure: func(entityType common.EntityType) {
+			if enumeratorOptions.Selection != nil {
+				enumeratorOptions.Selection.RecordEnumerationFailure()
+			}
 			if entityType == common.EEntityType.Folder() {
 				cca.IncrementSourceFolderEnumerationFailed()
 				atomic.AddUint64(&cca.atomicSourceFoldersScanned, 1)
@@ -280,6 +298,9 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 	// includeRegex
 	filters = append(filters, buildRegexFilters(cca.includeRegex, true)...)
 	filters = append(filters, buildRegexFilters(cca.excludeRegex, false)...)
+	if enumeratorOptions.Selection != nil {
+		filters = append(filters, enumeratorOptions.Selection)
+	}
 
 	// after making all filters, log any search prefix computed from them
 	if prefixFilter := FilterSet(filters).GetEnumerationPreFilter(cca.recursive); prefixFilter != "" {
@@ -533,7 +554,29 @@ func GetSyncEnumeratorWithDestComparator(
 		cca.deleteDestination,
 		srcTraverserTemplate.options.IncrementNotTransferred,
 		enumeratorOptions.SyncOrchOptions).processIfNecessary
+	var selected *selectionSyncState
+	if enumeratorOptions.Selection != nil {
+		transferScheduler.selectionFilesOnly = true
+		destinationCleaner.strict = true
+		selected, err = newSelectionSyncState(enumeratorOptions.selectionContext, enumeratorOptions.Selection,
+			cca.source.ValueLocal(), transferScheduler.scheduleTransfer, destinationCleaner.removeImmediately,
+			cca.deleteDestination == common.EDeleteDestination.True())
+		if err != nil {
+			return nil, err
+		}
+		selectionComparator := newSyncDestinationComparator(indexer, transferScheduler.scheduleCopyTransfer,
+			selected.deferDeletion, cca.compareHash, cca.preserveInfo, cca.mirrorMode,
+			cca.deleteDestination, srcTraverserTemplate.options.IncrementNotTransferred,
+			enumeratorOptions.SyncOrchOptions)
+		selectionComparator.strictSelection = true
+		comparator = selected.wrapComparator(indexer, selectionComparator.processIfNecessary)
+	}
 	finalize := func() error {
+		if selected != nil {
+			if err := selected.flushDeletions(); err != nil {
+				return err
+			}
+		}
 		// schedule every local file that doesn't exist at the destination
 		err := indexer.traverse(transferScheduler.scheduleCopyTransfer, filters)
 		if err != nil {
@@ -546,12 +589,16 @@ func GetSyncEnumeratorWithDestComparator(
 			return err
 		}
 
-		quitIfInSync(jobInitiated, cca.getDeletionCount() > 0, cca)
+		if selected == nil {
+			quitIfInSync(jobInitiated, cca.getDeletionCount() > 0, cca)
+		}
 		cca.setScanningComplete()
 		return nil
 	}
 
-	return newSyncEnumerator(sourceTraverser, destinationTraverser, indexer, filters, comparator, finalize, srcTraverserTemplate, dstTraverserTemplate, transferScheduler, enumeratorOptions.SyncOrchOptions), nil
+	enumerator := newSyncEnumerator(sourceTraverser, destinationTraverser, indexer, filters, comparator, finalize, srcTraverserTemplate, dstTraverserTemplate, transferScheduler, enumeratorOptions.SyncOrchOptions)
+	enumerator.selection = selected
+	return enumerator, nil
 }
 
 func GetSyncEnumeratorWithSrcComparator(

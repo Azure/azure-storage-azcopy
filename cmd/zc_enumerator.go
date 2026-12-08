@@ -782,6 +782,7 @@ type preFilterProvider interface {
 // they define the work flow in the most generic terms
 
 type syncEnumerator struct {
+	selection *selectionSyncState
 	// these allow us to go through the source and destination
 	// there is flexibility in which side we scan first, it could be either the source or the destination
 	primaryTraverser   ResourceTraverser
@@ -830,6 +831,9 @@ func newSyncEnumerator(primaryTraverser, secondaryTraverser ResourceTraverser, i
 }
 
 func (e *syncEnumerator) Enumerate() (err error) {
+	if e.selection != nil {
+		defer func() { err = errors.Join(err, e.selection.close()) }()
+	}
 	handleAcceptableErrors := func() {
 		switch {
 		case err == nil: // don't do any error checking
@@ -843,7 +847,23 @@ func (e *syncEnumerator) Enumerate() (err error) {
 	}
 
 	// enumerate the primary resource and build lookup map
-	err = e.primaryTraverser.Traverse(noPreProccessor, e.objectIndexer.store, e.filters)
+	sourceProcessor := e.objectIndexer.store
+	sourceFilters := e.filters
+	targetFilters := e.filters
+	if e.selection != nil {
+		sourceProcessor = e.selection.sourceProcessor(sourceProcessor)
+		sourceFilters = ScopeSelectionFilters(e.filters, "", true)
+		targetFilters = ScopeSelectionFilters(e.filters, "", false)
+	}
+	err = e.primaryTraverser.Traverse(noPreProccessor, sourceProcessor, sourceFilters)
+	if e.selection != nil {
+		if err != nil {
+			return err
+		}
+		if err = e.selection.filter.CheckEnumeration(e.selection.ctx); err != nil {
+			return err
+		}
+	}
 	handleAcceptableErrors()
 	if err != nil {
 		return err
@@ -853,7 +873,7 @@ func (e *syncEnumerator) Enumerate() (err error) {
 	// they will be passed to the object comparator
 	// which can process given objects based on what's already indexed
 	// note: transferring can start while scanning is ongoing
-	err = e.secondaryTraverser.Traverse(noPreProccessor, e.objectComparator, e.filters)
+	err = e.secondaryTraverser.Traverse(noPreProccessor, e.objectComparator, targetFilters)
 	handleAcceptableErrors()
 	if err != nil {
 		return

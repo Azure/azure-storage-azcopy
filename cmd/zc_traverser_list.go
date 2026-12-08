@@ -56,12 +56,18 @@ func (l *listTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 		//   2. a directory entity that needs to be scanned
 		childTraverser, err := l.childTraverserGenerator(childPath)
 		if err != nil {
+			if hasSelectionFilter(filters) {
+				return fmt.Errorf("selected traversal %q: %w", childPath, err)
+			}
 			glcm.Info(fmt.Sprintf("Skipping %s due to error %s", childPath, err))
 			continue
 		}
 		// listTraverser will only ever execute on the source
 
-		isDir, _ := childTraverser.IsDirectory(true)
+		isDir, dirErr := childTraverser.IsDirectory(true)
+		if dirErr != nil && hasSelectionFilter(filters) {
+			return fmt.Errorf("inspect selected traversal %q: %w", childPath, dirErr)
+		}
 		if !l.recursive && isDir {
 			continue // skip over directories
 		}
@@ -82,6 +88,9 @@ func (l *listTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 
 		err = childTraverser.Traverse(preProcessorForThisChild, processor, filters)
 		if err != nil {
+			if hasSelectionFilter(filters) {
+				return fmt.Errorf("enumerate selected path %q: %w", childPath, err)
+			}
 			glcm.Info(fmt.Sprintf("Skipping %s as it cannot be scanned due to error: %s", childPath, err))
 		}
 	}
