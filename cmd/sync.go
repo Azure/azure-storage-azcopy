@@ -459,6 +459,8 @@ type cookedSyncCmdArgs struct {
 	// deletion count keeps track of how many extra files from the destination were removed
 	atomicDeletionCount uint32
 
+	sourceSelection *SourceSelection
+
 	source                  common.ResourceString
 	destination             common.ResourceString
 	fromTo                  common.FromTo

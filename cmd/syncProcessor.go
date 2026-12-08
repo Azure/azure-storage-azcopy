@@ -29,7 +29,6 @@ import (
 	"path"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
@@ -53,10 +52,6 @@ func newSyncTransferProcessor(cca *cookedSyncCmdArgs,
 	// this means that given an object with a relative path, this processor already knows how to schedule the right kind of transfers
 	processor := newCopyTransferProcessor(copyJobTemplate, numOfTransfersPerPart, cca.source, cca.destination,
 		reportFirstPart, reportFinalPart, cca.preserveAccessTier, cca.dryrunMode)
-	processor.lastModifiedTimeFilter = cca.lastModifiedTimeFilter
-	processor.onTimeFiltered = func() {
-		atomic.AddUint64(&cca.atomicSourceFilesTransferNotRequired, 1)
-	}
 	return processor
 }
 

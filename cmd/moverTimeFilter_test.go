@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Azure/azure-storage-azcopy/v10/common"
+	"github.com/Azure/azure-storage-azcopy/v10/jobsAdmin"
 )
 
 func TestMoverTimeFilterParsing(t *testing.T) {
@@ -144,67 +146,225 @@ func TestMoverTimeFilterSyncValidation(t *testing.T) {
 	}
 }
 
-func TestMoverTimeFilterSyncScheduling(t *testing.T) {
-	cutoff := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
-	filter, err := ParseLastModifiedTimeFilter(cutoff.Format(time.RFC3339Nano), "")
+type lmtObjectTraverser struct{ objects []StoredObject }
+
+func (t lmtObjectTraverser) IsDirectory(bool) (bool, error) { return true, nil }
+func (t lmtObjectTraverser) Traverse(_ objectMorpher, process objectProcessor, _ []ObjectFilter) error {
+	for _, object := range t.objects {
+		_ = process(object) // Emulate traversers which report an item failure and continue.
+	}
+	return nil
+}
+
+func TestMoverTimeFilterMissingAndPatternComposition(t *testing.T) {
+	filter, err := ParseLastModifiedTimeFilter("2025-01-01T00:00:00Z", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, orchestrated := range []bool{false, true} {
-		t.Run(map[bool]string{false: "legacy", true: "orchestrator"}[orchestrated], func(t *testing.T) {
-			previous := UseSyncOrchestrator
-			UseSyncOrchestrator = orchestrated
-			t.Cleanup(func() { UseSyncOrchestrator = previous })
-			template := &common.CopyJobPartOrderRequest{FromTo: common.EFromTo.LocalBlob(), Fpo: common.EFolderPropertiesOption.AllFolders()}
-			cca := &cookedSyncCmdArgs{lastModifiedTimeFilter: filter}
-			processor := newSyncTransferProcessor(cca, 100, template.Fpo, template)
-			indexer := newObjectIndexer()
-			source := func(name string, stamp time.Time) StoredObject {
-				return StoredObject{name: name, relativePath: name, entityType: common.EEntityType.File(), lastModifiedTime: stamp, size: 2}
+	root := t.TempDir()
+	selection := NewSourceSelection(filter, root)
+	traverser, err := selection.wrap(context.Background(), common.ResourceString{Value: root}, lmtObjectTraverser{[]StoredObject{
+		{name: "excluded.tmp", relativePath: "excluded.tmp", entityType: common.EEntityType.File()},
+		{name: "missing.txt", relativePath: "missing.txt", entityType: common.EEntityType.File()},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	err = traverser.Traverse(nil, func(StoredObject) error { calls++; return nil }, buildIncludeFilters([]string{"*.txt"}))
+	if err == nil || calls != 0 {
+		t.Fatalf("missing source LMT did not fail before comparison: %v, calls=%d", err, calls)
+	}
+	if got := selection.Stats(); got.ExcludedByPattern != 1 || got.MissingLMT != 1 || got.SelectedFiles != 0 {
+		t.Fatalf("incorrect combined selection accounting: %+v", got)
+	}
+}
+
+func newLMTFilesystemEnumerator(t *testing.T, ctx context.Context, src, dst, after string, recursive bool, cancelOnFile context.CancelFunc) (*cookedSyncCmdArgs, *syncEnumerator, *common.CopyJobPartOrderRequest) {
+	t.Helper()
+	filter, err := ParseLastModifiedTimeFilter(after, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cca := &cookedSyncCmdArgs{
+		source: common.ResourceString{Value: src}, destination: common.ResourceString{Value: dst},
+		fromTo: common.EFromTo.LocalBlob(), recursive: recursive, deleteDestination: common.EDeleteDestination.False(),
+		lastModifiedTimeFilter: filter, sourceSelection: NewSourceSelection(filter, src),
+	}
+	srcOptions := InitResourceTraverserOptions{Recursive: recursive, SourceSelection: cca.sourceSelection, IncrementEnumeration: func(kind common.EntityType) {
+		if kind == common.EEntityType.File() && cancelOnFile != nil {
+			cancelOnFile()
+		}
+	}}
+	dstOptions := InitResourceTraverserOptions{Recursive: recursive}
+	srcTraverser, err := InitResourceTraverser(cca.source, common.ELocation.Local(), ctx, srcOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstTraverser, err := InitResourceTraverser(cca.destination, common.ELocation.Local(), ctx, dstOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	order := &common.CopyJobPartOrderRequest{FromTo: cca.fromTo, Fpo: common.EFolderPropertiesOption.AllFolders()}
+	scheduler := newSyncTransferProcessor(cca, 1000, order.Fpo, order)
+	indexer := newObjectIndexer()
+	indexer.accessUnderLock = !recursive
+	options := NewSyncOrchestratorOptions(100, true, time.Time{}, false, 2)
+	options.fromTo = cca.fromTo
+	filters := buildIncludeFilters([]string{"*.txt"})
+	comparator := newSyncDestinationComparator(indexer, scheduler.scheduleCopyTransfer, func(StoredObject) error { return nil },
+		common.ESyncHashType.None(), false, false, common.EDeleteDestination.False(), nil, &options)
+	finalize := func() error {
+		if recursive {
+			if err := indexer.traverse(scheduler.scheduleCopyTransfer, nil); err != nil {
+				return err
 			}
-			for _, object := range []StoredObject{source("selected", cutoff), source("excluded", cutoff.Add(-time.Hour))} {
-				if err := indexer.store(object); err != nil {
-					t.Fatal(err)
+		}
+		_, err := scheduler.dispatchFinalPart()
+		return err
+	}
+	enumerator := newSyncEnumerator(srcTraverser, dstTraverser, indexer, filters, comparator.processIfNecessary, finalize,
+		ResourceTraverserTemplate{location: common.ELocation.Local(), options: srcOptions},
+		ResourceTraverserTemplate{location: common.ELocation.Local(), options: dstOptions}, scheduler, &options)
+	enumerator.ctx = ctx
+	return cca, enumerator, order
+}
+
+func runLMTFilesystemWorkflow(t *testing.T, recursive bool, run func(*cookedSyncCmdArgs, *syncEnumerator, context.Context) error) {
+	t.Helper()
+	oldLogger := azcopyScanningLogger
+	azcopyScanningLogger = common.NewJobLogger(common.JobID{}, common.LogError, t.TempDir(), "-lmt-test")
+	azcopyScanningLogger.OpenLog()
+	t.Cleanup(func() { azcopyScanningLogger.CloseLog(); azcopyScanningLogger = oldLogger })
+	src, dst := t.TempDir(), t.TempDir()
+	for _, dir := range []string{"nested", "empty"} {
+		if err := os.Mkdir(filepath.Join(src, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(dst, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cutoff := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	for name, stamp := range map[string]time.Time{"old.txt": cutoff.Add(-time.Hour), "same.txt": cutoff, "nested/new.txt": cutoff.Add(time.Hour), "nested/excluded.tmp": cutoff.Add(time.Hour)} {
+		file := filepath.Join(src, name)
+		if err := os.WriteFile(file, []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(file, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dst, "same.txt"), []byte("same.txt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(dst, "same.txt"), cutoff, cutoff); err != nil {
+		t.Fatal(err)
+	}
+	// The production comparator tolerates sub-second timestamp differences.
+	// Make a metadata-only change across that boundary without changing mtime.
+	time.Sleep(1100 * time.Millisecond)
+	if err := os.Chmod(filepath.Join(src, "same.txt"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	oldRPC := jobsAdmin.ExecuteNewCopyJobPartOrder
+	finalParts := 0
+	jobsAdmin.ExecuteNewCopyJobPartOrder = func(order common.CopyJobPartOrderRequest) common.CopyJobPartOrderResponse {
+		if order.IsFinalPart {
+			finalParts++
+		}
+		return common.CopyJobPartOrderResponse{JobStarted: true}
+	}
+	t.Cleanup(func() { jobsAdmin.ExecuteNewCopyJobPartOrder = oldRPC })
+	// Each fresh enumerator models incomplete-planning restart; bounds are persisted inputs, not wall-clock recalculations.
+	for _, tc := range []struct {
+		name, after        string
+		cancel             bool
+		want               []string
+		selected, excluded uint64
+	}{
+		{"cancel", cutoff.Format(time.RFC3339), true, nil, 0, 0},
+		{"restart", cutoff.Format(time.RFC3339), false, []string{"/nested/new.txt"}, 2, 1},
+		{"new run widened", cutoff.Add(-2 * time.Hour).Format(time.RFC3339), false, []string{"/nested/new.txt", "/old.txt"}, 3, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var cancelOnFile context.CancelFunc
+			if tc.cancel {
+				cancelOnFile = cancel
+			}
+			beforeFinal := finalParts
+			cca, e, order := newLMTFilesystemEnumerator(t, ctx, src, dst, tc.after, recursive, cancelOnFile)
+			err := run(cca, e, ctx)
+			if tc.cancel {
+				if !errors.Is(err, context.Canceled) || finalParts != beforeFinal {
+					t.Fatalf("canceled enumeration finalized: %v, final=%d", err, finalParts)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var paths []string
+			for _, transfer := range order.Transfers.List {
+				if transfer.EntityType == common.EEntityType.File() || transfer.EntityType == common.EEntityType.FileProperties() {
+					paths = append(paths, transfer.Source)
 				}
 			}
-			var options *SyncOrchestratorOptions
-			if orchestrated {
-				value := NewSyncOrchestratorOptions(100, true, time.Time{}, false, 1)
-				value.fromTo = common.EFromTo.LocalBlob()
-				options = &value
+			sort.Strings(paths)
+			want := append([]string(nil), tc.want...)
+			if !recursive {
+				// Separate local files have distinct ctimes. The scale comparator
+				// can legitimately schedule a selected file's metadata update.
+				want = append(want, "/same.txt")
+				sort.Strings(want)
 			}
-			comparator := newSyncDestinationComparator(indexer, processor.scheduleCopyTransfer,
-				func(StoredObject) error { t.Fatal("unexpected deletion"); return nil },
-				common.ESyncHashType.None(), false, false, common.EDeleteDestination.False(), nil, options)
-			// A destination outside the window must not prevent a selected source update.
-			for _, name := range []string{"selected", "excluded"} {
-				dest := source(name, cutoff.Add(-2*time.Hour))
-				dest.size = 1
-				if err := comparator.processIfNecessary(dest); err != nil {
-					t.Fatal(err)
-				}
+			if !reflect.DeepEqual(paths, want) {
+				t.Fatalf("scheduled %v, want %v", paths, want)
 			}
-			// Missing target objects use the same scheduler, as does a metadata-only update.
-			if err := processor.scheduleCopyTransfer(source("missing-target", cutoff)); err != nil {
-				t.Fatal(err)
+			stats := cca.GetSourceSelectionStats()
+			if stats.SelectedFiles != tc.selected || stats.ExcludedByTime != tc.excluded || stats.ExcludedByPattern != 1 {
+				t.Fatalf("selection stats: %+v", stats)
 			}
-			metadataOnly := source("excluded-metadata", cutoff.Add(-time.Hour))
-			metadataOnly.entityType = common.EEntityType.FileProperties()
-			if err := processor.scheduleCopyTransfer(metadataOnly); err != nil {
-				t.Fatal(err)
-			}
-			if got := template.Transfers.List; len(got) != 2 || got[0].Source != "/selected" || got[1].Source != "/missing-target" {
-				t.Fatalf("unexpected transfers: %+v", got)
-			}
-			if cca.atomicSourceFilesTransferNotRequired != 2 {
-				t.Fatalf("excluded files were not accounted for: %d", cca.atomicSourceFilesTransferNotRequired)
-			}
-			if err := indexer.store(source("missing-lmt", time.Time{})); err != nil {
-				t.Fatal(err)
-			}
-			if err := comparator.processIfNecessary(source("missing-lmt", cutoff.Add(-time.Hour))); err == nil && orchestrated {
-				t.Fatal("orchestrator swallowed missing-LMT error")
+			if finalParts != beforeFinal+1 {
+				t.Fatal("successful enumeration did not finalize once")
 			}
 		})
 	}
+}
+
+func TestMoverTimeFilterDefaultSyncWorkflow(t *testing.T) {
+	old := UseSyncOrchestrator
+	UseSyncOrchestrator = false
+	t.Cleanup(func() { UseSyncOrchestrator = old })
+	runLMTFilesystemWorkflow(t, true, func(_ *cookedSyncCmdArgs, e *syncEnumerator, _ context.Context) error { return e.Enumerate() })
+}
+
+func TestMoverTimeFilterLostSourceDoesNotFinalize(t *testing.T) {
+	old := UseSyncOrchestrator
+	UseSyncOrchestrator = false
+	t.Cleanup(func() { UseSyncOrchestrator = old })
+	filter, err := ParseLastModifiedTimeFilter("2025-01-01T00:00:00Z", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection := NewSourceSelection(filter, t.TempDir())
+	finalized := false
+	e := &syncEnumerator{
+		primaryTraverser:         lmtErrorTraverser{err: os.ErrNotExist},
+		primaryTraverserTemplate: ResourceTraverserTemplate{options: InitResourceTraverserOptions{SourceSelection: selection}},
+		objectIndexer:            newObjectIndexer(),
+		finalize:                 func() error { finalized = true; return nil },
+	}
+	if err := e.Enumerate(); !errors.Is(err, os.ErrNotExist) || finalized {
+		t.Fatalf("lost source was treated as successful selection: %v", err)
+	}
+}
+
+type lmtErrorTraverser struct{ err error }
+
+func (t lmtErrorTraverser) IsDirectory(bool) (bool, error) { return true, nil }
+func (t lmtErrorTraverser) Traverse(objectMorpher, objectProcessor, []ObjectFilter) error {
+	return t.err
 }

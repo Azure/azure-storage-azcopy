@@ -34,10 +34,15 @@ Use RFC3339 timestamps with explicit time zones; fractional seconds are retained
 `ParseLastModifiedTimeFilter` and `LastModifiedTimeFilter.Matches` provide the
 same selection for custom copy enumerators. Directories bypass time selection.
 
-Selection happens on source transfer candidates, not on the shared
-source/destination traversal filter list. Incremental comparison still decides
-whether selected files need a data or metadata update. Missing LMT produces an
-error. Filtered sync requires `delete-destination=false` and a local source.
+`SourceSelection` combines native pattern and time decisions during source
+enumeration, before comparison or selection counters. It is never attached to
+the destination. Incremental comparison still decides whether selected files
+need a data or metadata update. Missing candidate LMT produces a retained
+enumeration error; failed or canceled enumeration cannot finalize a plan.
+`GetSourceSelectionStats` separates selected, pattern-excluded, time-excluded,
+and missing-LMT files. Filtered sync requires `delete-destination=false` and a local source.
+Timestamp-based target-enumeration skipping is disabled for filtered runs so
+newly widened bounds cannot inherit a previous run's selection assumptions.
 Unfiltered calls are unchanged. This does not add native sync CLI flags,
 relative windows, exclusions, or filtered Mirror support.
 

@@ -50,8 +50,6 @@ type copyTransferProcessor struct {
 	symlinkHandlingType    common.SymlinkHandlingType
 	dryrunMode             bool
 	hardlinkHandlingType   common.HardlinkHandlingType
-	lastModifiedTimeFilter *LastModifiedTimeFilter
-	onTimeFiltered         func()
 
 	//XDM: This is only essential when sync is through syncOrchestrator
 	syncTransferMutex sync.Mutex // mutex to synchronize access to the transfer scheduler
@@ -174,18 +172,6 @@ func (d DryrunTransfer) MarshalJSON() ([]byte, error) {
 }
 
 func (s *copyTransferProcessor) scheduleCopyTransfer(storedObject StoredObject) (err error) {
-	// Shared traversal filters also see destination objects. Select by source LMT here instead.
-	matches, err := s.lastModifiedTimeFilter.Matches(storedObject)
-	if err != nil {
-		return err
-	}
-	if !matches {
-		if s.onTimeFiltered != nil {
-			s.onTimeFiltered()
-		}
-		return nil
-	}
-
 	// Escape paths on destinations where the characters are invalid
 	// And re-encode them where the characters are valid.
 	var srcRelativePath, dstRelativePath string

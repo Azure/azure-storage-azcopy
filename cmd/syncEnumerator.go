@@ -27,6 +27,7 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
@@ -68,9 +69,23 @@ func NewSyncEnumeratorOptions(errorChannelSize int, options *SyncOrchestratorOpt
 // -------------------------------------- Implemented Enumerators -------------------------------------- \\
 
 func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOptions *SyncEnumeratorOptions) (enumerator *syncEnumerator, err error) {
+	defer func() {
+		if enumerator != nil {
+			enumerator.ctx = ctx
+		}
+	}()
 
 	if enumeratorOptions == nil {
 		enumeratorOptions = NewSyncDefaultEnumeratorOptions()
+	}
+
+	if cca.lastModifiedTimeFilter != nil && enumeratorOptions.SyncOrchOptions != nil {
+		cloned := *enumeratorOptions
+		syncOptions := *enumeratorOptions.SyncOrchOptions
+		syncOptions.optimizeEnumerationByCTime = false
+		syncOptions.lastSuccessfulSyncJobStartTime = time.Time{}
+		cloned.SyncOrchOptions = &syncOptions
+		enumeratorOptions = &cloned
 	}
 
 	if enumeratorOptions.SyncOrchOptions.valid {
@@ -102,7 +117,9 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 	// GetProperties is enabled by default as sync supports both upload and download.
 	// This property only supports Files and S3 at the moment, but provided that Files sync is coming soon, enable to avoid stepping on Files sync work
 	dest := cca.fromTo.To()
+	cca.sourceSelection = NewSourceSelection(cca.lastModifiedTimeFilter, cca.source.ValueLocal())
 	sourceTraverserOptions := InitResourceTraverserOptions{
+		SourceSelection:  cca.sourceSelection,
 		DestResourceType: &dest,
 
 		Credential: &srcCredInfo,

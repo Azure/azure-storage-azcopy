@@ -404,6 +404,10 @@ func (cca *cookedSyncCmdArgs) SetCredentialInfo(ctx context.Context) error {
 	return cca.setCredentialInfo(ctx)
 }
 
+func (cca *cookedSyncCmdArgs) GetSourceSelectionStats() SourceSelectionStats {
+	return cca.sourceSelection.Stats()
+}
+
 // ToStringMap returns a map representation of cookedSyncCmdArgs
 // It masks sensitive information and only includes non-empty/valid values
 func (cooked *cookedSyncCmdArgs) ToStringMap() map[string]string {
