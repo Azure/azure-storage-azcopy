@@ -30,6 +30,8 @@ type IJobPartMgr interface {
 	ScheduleTransfers(jobCtx context.Context)
 	StartJobXfer(jptm IJobPartTransferMgr)
 	ReportTransferDone(status common.TransferStatus) uint32
+	// TransfersComplete reports whether scheduling and all runtime epilogs stopped using the plan.
+	TransfersComplete() bool
 	GetOverwriteOption() common.OverwriteOption
 	GetForceIfReadOnly() bool
 	AutoDecompress() bool
@@ -200,10 +202,12 @@ type jobPartMgr struct {
 	// numberOfTransfersDone_doNotUse represents the number of transfer of JobPartOrder
 	// which are either completed or failed
 	// numberOfTransfersDone_doNotUse determines the final cancellation of JobPartOrder
-	atomicTransfersDone      uint32
-	atomicTransfersCompleted uint32
-	atomicTransfersFailed    uint32
-	atomicTransfersSkipped   uint32
+	atomicTransfersDone       uint32
+	atomicTransfersCompleted  uint32
+	atomicTransfersFailed     uint32
+	atomicTransfersSkipped    uint32
+	atomicTransferEpilogsDone uint32
+	atomicSchedulingDone      uint32
 
 	cpkOptions common.CpkOptions
 
@@ -232,6 +236,9 @@ func (jpm *jobPartMgr) Plan() *JobPartPlanHeader {
 
 // ScheduleTransfers schedules this job part's transfers. It is called when a new job part is ordered & is also called to resume a paused Job
 func (jpm *jobPartMgr) ScheduleTransfers(jobCtx context.Context) {
+	atomic.StoreUint32(&jpm.atomicSchedulingDone, 0)
+	atomic.StoreUint32(&jpm.atomicTransferEpilogsDone, 0)
+	defer atomic.StoreUint32(&jpm.atomicSchedulingDone, 1)
 	jobCtx = context.WithValue(jobCtx, ServiceAPIVersionOverride, DefaultServiceApiVersion)
 	jpm.atomicTransfersDone = 0   // Reset the # of transfers done back to 0
 	jpm.atomicTransfersFailed = 0 // Resets the # transfers failed back to 0 during resume operation
@@ -626,7 +633,13 @@ func (jpm *jobPartMgr) ReportTransferDone(status common.TransferStatus) (transfe
 			jpm.planMMF.Plan().JobID, jpm.planMMF.Plan().PartNum, transfersDone,
 			jpm.planMMF.Plan().NumTransfers))
 	}
+	atomic.AddUint32(&jpm.atomicTransferEpilogsDone, 1)
 	return transfersDone
+}
+
+func (jpm *jobPartMgr) TransfersComplete() bool {
+	return atomic.LoadUint32(&jpm.atomicSchedulingDone) != 0 &&
+		atomic.LoadUint32(&jpm.atomicTransferEpilogsDone) == jpm.Plan().NumTransfers
 }
 
 // func (jpm *jobPartMgr) Cancel() { jpm.jobMgr.Cancel() }
