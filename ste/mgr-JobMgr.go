@@ -796,6 +796,15 @@ func (jm *jobMgr) reportJobPartDoneHandler() {
 			}
 			part0Plan := jobPart0Mgr.Plan()
 			jobStatus := part0Plan.JobStatus() // status of part 0 is status of job as a whole
+			if partProgressInfo.cancellationWakeup {
+				// Cancellation is not a completed part. Incomplete enumeration may
+				// still have admitted transfers that must report their epilogs.
+				if jobStatus == common.EJobStatus.Cancelling() &&
+					atomic.LoadInt32(&jm.atomicFinalPartOrderedIndicator) == 0 {
+					part0Plan.SetJobStatus(common.EJobStatus.Cancelled())
+				}
+				continue
+			}
 			partsDone := atomic.AddUint32(&jm.partsDone, 1)
 			jobProgressInfo.transfersCompleted += partProgressInfo.transfersCompleted
 			jobProgressInfo.transfersSkipped += partProgressInfo.transfersSkipped
@@ -805,13 +814,11 @@ func (jm *jobMgr) reportJobPartDoneHandler() {
 				close(partProgressInfo.completionChan)
 			}
 
-			// If the last part is still awaited or other parts all still not complete,
-			// JobPart 0 status is not changed (unless we are cancelling)
+			// Only complete enumeration permits closing transfer reports. A canceled
+			// producer can still have an admitted part racing with this handler.
 			haveFinalPart = atomic.LoadInt32(&jm.atomicFinalPartOrderedIndicator) == 1
 			allKnownPartsDone := partsDone == jm.jobPartMgrs.Count()
-			isCancelling := jobStatus == common.EJobStatus.Cancelling()
-			shouldComplete := (haveFinalPart && allKnownPartsDone) || // If we have all of the parts, they should all exit cleanly, so the job can be resumed properly.
-				(isCancelling && !haveFinalPart) // If we're cancelling, it's OK to try to exit early; the user already accepted this job cannot be resumed. Outgoing requests will fail anyway, so nothing can properly clean up.
+			shouldComplete := haveFinalPart && allKnownPartsDone
 			if shouldComplete {
 				// Inform StatusManager that all parts are done.
 				if jm.jstm.xferDone != nil {
@@ -823,13 +830,6 @@ func (jm *jobMgr) reportJobPartDoneHandler() {
 				// draining XferDone will make it report incorrect statistics.
 				jm.waitToDrainXferDone()
 				partDescription := "all parts of entire Job"
-				if !haveFinalPart {
-					if allKnownPartsDone {
-						partDescription = "known parts of incomplete Job"
-					} else {
-						partDescription = "incomplete Job"
-					}
-				}
 				if shouldLog {
 					jm.Log(common.LogInfo, fmt.Sprintf("%s %s successfully completed, cancelled or paused", partDescription, jm.jobID.String()))
 				}
@@ -874,7 +874,7 @@ func (jm *jobMgr) SetInMemoryTransitJobState(state InMemoryTransitJobState) {
 func (jm *jobMgr) Context() context.Context { return jm.ctx }
 func (jm *jobMgr) Cancel() {
 	jm.cancel()
-	jm.jobPartProgress <- jobPartProgressInfo{} // in case we're waiting on another job part; we can just shoot in a zeroed out version & achieve a cancel immediately
+	jm.jobPartProgress <- jobPartProgressInfo{cancellationWakeup: true}
 }
 func (jm *jobMgr) ShouldLog(level common.LogLevel) bool  { return jm.logger.ShouldLog(level) }
 func (jm *jobMgr) Log(level common.LogLevel, msg string) { jm.logger.Log(level, msg) }

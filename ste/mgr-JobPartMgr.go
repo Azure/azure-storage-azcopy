@@ -132,6 +132,7 @@ func NewClientOptions(retry policy.RetryOptions, telemetry policy.TelemetryOptio
 
 // Holds the status of transfers in this jptm
 type jobPartProgressInfo struct {
+	cancellationWakeup bool
 	transfersCompleted int
 	transfersSkipped   int
 	transfersFailed    int
