@@ -37,6 +37,7 @@ import (
 const customCreds string = "customS3Creds" //key for custom credentials in stored in context
 
 type s3Traverser struct {
+	manifest      *manifestTraversalState
 	rawURL        *url.URL // No pipeline needed for S3
 	ctx           context.Context
 	recursive     bool
@@ -102,6 +103,10 @@ func (e ErrorS3Info) Location() common.Location {
 // END - Implementing methods defined in TraverserErrorItemInfo
 
 func (t *s3Traverser) writeToS3ErrorChannel(err ErrorS3Info) {
+	if t.manifest != nil {
+		t.manifest.record(err.ErrorMessage())
+		return
+	}
 	if t.errorChannel != nil {
 		select {
 		case t.errorChannel <- err:
@@ -153,6 +158,9 @@ func (t *s3Traverser) Traverse(preprocessor objectMorpher, processor objectProce
 		objectName := objectPath[len(objectPath)-1]
 
 		oi, err := t.s3Client.StatObject(t.s3URLParts.BucketName, t.s3URLParts.ObjectKey, minio.StatObjectOptions{})
+		if err != nil && t.manifest != nil {
+			return fmt.Errorf("read selected S3 object properties: %w", err)
+		}
 		if invalidAzureBlobName(t.s3URLParts.ObjectKey) {
 
 			t.writeToS3ErrorChannel(ErrorS3Info{
@@ -215,6 +223,9 @@ func (t *s3Traverser) Traverse(preprocessor objectMorpher, processor objectProce
 
 	// It's a bucket or virtual directory.
 	for objectInfo := range t.s3Client.ListObjectsV2(t.s3URLParts.BucketName, searchPrefix, t.recursive, t.ctx.Done()) {
+		if t.manifest != nil && objectInfo.Err == nil {
+			t.manifest.markFound()
+		}
 		// re-join the unescaped path.
 		relativePath := strings.TrimPrefix(objectInfo.Key, searchPrefix)
 

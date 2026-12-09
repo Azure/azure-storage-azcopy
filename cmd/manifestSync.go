@@ -1,0 +1,206 @@
+package cmd
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"github.com/Azure/azure-storage-azcopy/v10/common"
+)
+
+type ManifestObjectPair struct {
+	Source      StoredObject
+	Destination *StoredObject
+}
+
+// ManifestSyncOptions delegates parsing, bounded fan-in and entry error reporting
+// to the host. Enumerate must join its producers, invoke consume serially, and
+// return every required-entry failure before a final plan part can be dispatched.
+type ManifestSyncOptions struct {
+	Enumerate func(ctx context.Context, source, destination *ManifestResolver, consume func(ManifestObjectPair) error) error
+}
+
+type ManifestComparisonOptions struct {
+	FromTo                  common.FromTo
+	ComparisonHashType      common.SyncHashType
+	PreferSMBTime           bool
+	DisableComparison       bool
+	DeleteDestination       common.DeleteDestination
+	IncrementNotTransferred func(common.EntityType)
+	SyncOrchOptions         *SyncOrchestratorOptions
+}
+
+// ResolveWithDestination does network work in the host's resolver pool; only
+// comparison and plan assembly belong on the single result consumer.
+func (r *ManifestResolver) ResolveWithDestination(ctx context.Context, entry ManifestEntry, destination *ManifestResolver, emit func(ManifestObjectPair) error) error {
+	if destination == nil || emit == nil {
+		return errors.New("manifest destination resolver and pair consumer are required")
+	}
+	return r.Resolve(ctx, entry, func(source StoredObject) error {
+		lookupPath := source.relativePath
+		if source.entityType == common.EEntityType.Folder() {
+			lookupPath = strings.TrimSuffix(lookupPath, "/")
+		}
+		target, err := destination.LookupDestination(ctx, lookupPath, common.FromToValue(r.location, destination.location))
+		if err != nil {
+			return err
+		}
+		if target != nil {
+			target.relativePath = source.relativePath
+		}
+		return emit(ManifestObjectPair{Source: source, Destination: target})
+	})
+}
+
+// CompareManifestObjects reuses the normal comparison helpers with a one-object
+// index. No job-wide ordering or deduplication is introduced.
+func CompareManifestObjects(pair ManifestObjectPair, options ManifestComparisonOptions, schedule func(StoredObject) error) error {
+	if schedule == nil {
+		return errors.New("manifest transfer scheduler is required")
+	}
+	if options.DeleteDestination != common.EDeleteDestination.False() {
+		return ErrManifestMirror
+	}
+	if options.ComparisonHashType != common.ESyncHashType.None() && options.ComparisonHashType != common.ESyncHashType.MD5() {
+		return errors.New("unsupported manifest comparison hash")
+	}
+	if pair.Source.relativePath == "" {
+		return errors.New("manifest source object must have a job-relative path")
+	}
+	if pair.Destination == nil {
+		return schedule(pair.Source)
+	}
+	destination := *pair.Destination
+	if destination.relativePath != pair.Source.relativePath {
+		if !IsDestinationCaseInsensitive(options.FromTo) || !strings.EqualFold(destination.relativePath, pair.Source.relativePath) {
+			return errors.New("manifest source and destination paths do not identify the same selected object")
+		}
+		destination.relativePath = pair.Source.relativePath
+	}
+	index := newObjectIndexer()
+	index.indexMap[pair.Source.relativePath] = pair.Source
+	orchestratorOptions := options.SyncOrchOptions
+	if orchestratorOptions != nil {
+		cloned := *orchestratorOptions
+		cloned.fromTo = options.FromTo
+		orchestratorOptions = &cloned
+	}
+	comparator := newSyncDestinationComparator(index, schedule,
+		func(StoredObject) error { return ErrManifestMirror },
+		options.ComparisonHashType, options.PreferSMBTime, options.DisableComparison,
+		common.EDeleteDestination.False(), options.IncrementNotTransferred, orchestratorOptions)
+	if comparator.useOrchestratorOptions {
+		processed, err := comparator.processIfNecessaryWithOrchestrator(pair.Source, destination)
+		if processed || err != nil {
+			return err
+		}
+		comparator.useOrchestratorOptions = false
+	}
+	return comparator.processIfNecessary(destination)
+}
+
+func (cca *cookedSyncCmdArgs) newManifestSyncEnumerator(ctx context.Context, options *SyncEnumeratorOptions,
+	sourceOptions, destinationOptions InitResourceTraverserOptions,
+	fpo common.FolderPropertyOption, template *common.CopyJobPartOrderRequest) (*syncEnumerator, error) {
+	if options.Manifest.Enumerate == nil {
+		return nil, errors.New("manifest enumeration callback is required")
+	}
+	if cca.deleteDestination != common.EDeleteDestination.False() || cca.mirrorMode {
+		return nil, ErrManifestMirror
+	}
+	sourceOptions.IncrementEnumerationFailure = nil // Host retains entry-level failures.
+	source, err := NewManifestResolver(ctx, cca.source, cca.fromTo.From(), sourceOptions)
+	if err != nil {
+		return nil, err
+	}
+	destination, err := NewManifestResolver(ctx, cca.destination, cca.fromTo.To(), destinationOptions)
+	if err != nil {
+		return nil, err
+	}
+	switch cca.fromTo.To() {
+	case common.ELocation.Blob(), common.ELocation.BlobFS(), common.ELocation.File(), common.ELocation.FileNFS():
+	default:
+		return nil, errors.New("unsupported manifest sync destination")
+	}
+	comparison := ManifestComparisonOptions{
+		FromTo: cca.fromTo, ComparisonHashType: cca.compareHash,
+		PreferSMBTime: cca.preserveInfo, DeleteDestination: cca.deleteDestination,
+		IncrementNotTransferred: sourceOptions.IncrementNotTransferred,
+		SyncOrchOptions:         options.SyncOrchOptions,
+	}
+	scheduler := newSyncTransferProcessor(cca, NumOfFilesPerDispatchJobPart, fpo, template)
+	return &syncEnumerator{
+		ctp: scheduler,
+		manifestEnumerate: func() error {
+			runCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			cca.orchestratorCancel = cancel
+			var consumeErr error
+			err := options.Manifest.Enumerate(runCtx, source, destination, func(pair ManifestObjectPair) error {
+				if consumeErr != nil {
+					return consumeErr
+				}
+				if err := runCtx.Err(); err != nil {
+					consumeErr = err
+					return err
+				}
+				consumeErr = CompareManifestObjects(pair, comparison, scheduler.scheduleCopyTransfer)
+				return consumeErr
+			})
+			return errors.Join(err, consumeErr, runCtx.Err())
+		},
+		finalize: func() error {
+			initiated, err := scheduler.dispatchFinalPart()
+			if err != nil && err != NothingScheduledError {
+				return err
+			}
+			quitIfInSync(initiated, false, cca)
+			cca.setScanningComplete()
+			return nil
+		},
+	}, nil
+}
+
+// NewManifestTraverser adapts the host's single-consumer pipeline to regular-copy
+// enumeration. The host must return entry failures, not log and discard them.
+func NewManifestTraverser(ctx context.Context, enumerate func(context.Context, func(StoredObject) error) error) (ResourceTraverser, error) {
+	if ctx == nil || enumerate == nil {
+		return nil, errors.New("manifest context and enumeration callback are required")
+	}
+	return &manifestTraverser{ctx: ctx, enumerate: enumerate}, nil
+}
+
+type manifestTraverser struct {
+	ctx       context.Context
+	enumerate func(context.Context, func(StoredObject) error) error
+}
+
+func (t *manifestTraverser) IsDirectory(bool) (bool, error) { return true, nil }
+
+func (t *manifestTraverser) Traverse(preprocessor objectMorpher, processor objectProcessor, filters []ObjectFilter) error {
+	if len(filters) != 0 {
+		return errors.New("manifest selection cannot be combined with other filters")
+	}
+	if processor == nil {
+		return errors.New("manifest object processor is required")
+	}
+	if err := t.ctx.Err(); err != nil {
+		return err
+	}
+	var processorErr error
+	enumerationErr := t.enumerate(t.ctx, func(object StoredObject) error {
+		if processorErr != nil {
+			return processorErr
+		}
+		if err := t.ctx.Err(); err != nil {
+			processorErr = err
+			return err
+		}
+		if preprocessor != nil {
+			preprocessor(&object)
+		}
+		processorErr = processor(object)
+		return processorErr
+	})
+	return errors.Join(enumerationErr, processorErr, t.ctx.Err())
+}

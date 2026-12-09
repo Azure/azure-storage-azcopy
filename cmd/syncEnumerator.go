@@ -27,6 +27,7 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
@@ -37,6 +38,11 @@ import (
 )
 
 type SyncEnumeratorOptions struct {
+	// Manifest is an explicit opt-in; it does not change native CLI list handling.
+	Manifest *ManifestSyncOptions
+	// Selection is an opt-in host policy for local-source jobs.
+	Selection        *SelectionFilter
+	selectionContext context.Context
 	// ErrorChannel is a channel for sending errors encountered during enumeration.
 	ErrorChannel chan TraverserErrorItemInfo
 
@@ -68,9 +74,62 @@ func NewSyncEnumeratorOptions(errorChannelSize int, options *SyncOrchestratorOpt
 // -------------------------------------- Implemented Enumerators -------------------------------------- \\
 
 func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOptions *SyncEnumeratorOptions) (enumerator *syncEnumerator, err error) {
+	if enumeratorOptions != nil && enumeratorOptions.Manifest != nil {
+		if enumeratorOptions.Selection != nil || cca.lastModifiedTimeFilter != nil {
+			return nil, errors.New("manifest selection cannot be combined with pattern/regex or time selection")
+		}
+		if enumeratorOptions.Manifest.Enumerate == nil {
+			return nil, errors.New("manifest enumeration callback is required")
+		}
+		if cca.deleteDestination != common.EDeleteDestination.False() || cca.mirrorMode {
+			return nil, ErrManifestMirror
+		}
+		if enumeratorOptions.SyncOrchOptions == nil {
+			return nil, errors.New("manifest sync requires explicit sync orchestrator options")
+		}
+		if len(cca.includePatterns) != 0 || len(cca.excludePatterns) != 0 ||
+			len(cca.excludePaths) != 0 || len(cca.includeRegex) != 0 || len(cca.excludeRegex) != 0 ||
+			len(cca.includeFileAttributes) != 0 || len(cca.excludeFileAttributes) != 0 {
+			return nil, errors.New("manifest selection cannot be combined with other filters")
+		}
+	}
+	defer func() {
+		if enumerator != nil {
+			enumerator.ctx = ctx
+		}
+	}()
 
 	if enumeratorOptions == nil {
 		enumeratorOptions = NewSyncDefaultEnumeratorOptions()
+	}
+	if enumeratorOptions.SyncOrchOptions == nil {
+		enumeratorOptions.SyncOrchOptions = NewSyncDefaultEnumeratorOptions().SyncOrchOptions
+	}
+	if cca.lastModifiedTimeFilter != nil && enumeratorOptions.Selection == nil {
+		cloned := *enumeratorOptions
+		cloned.Selection, err = NewSelectionFilter(func(string) bool { return true })
+		if err != nil {
+			return nil, err
+		}
+		enumeratorOptions = &cloned
+	}
+	if enumeratorOptions.Selection != nil {
+		enumeratorOptions.selectionContext = ctx
+		if enumeratorOptions.Selection.match == nil {
+			return nil, errors.New("selection requires a compiled path matcher")
+		}
+		if cca.fromTo.From() != common.ELocation.Local() {
+			return nil, errors.New("host selection currently requires a local mounted source")
+		}
+	}
+
+	if cca.lastModifiedTimeFilter != nil && enumeratorOptions.SyncOrchOptions != nil {
+		cloned := *enumeratorOptions
+		syncOptions := *enumeratorOptions.SyncOrchOptions
+		syncOptions.optimizeEnumerationByCTime = false
+		syncOptions.lastSuccessfulSyncJobStartTime = time.Time{}
+		cloned.SyncOrchOptions = &syncOptions
+		enumeratorOptions = &cloned
 	}
 
 	if enumeratorOptions.SyncOrchOptions.valid {
@@ -102,7 +161,9 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 	// GetProperties is enabled by default as sync supports both upload and download.
 	// This property only supports Files and S3 at the moment, but provided that Files sync is coming soon, enable to avoid stepping on Files sync work
 	dest := cca.fromTo.To()
+	cca.sourceSelection = NewSourceSelection(cca.lastModifiedTimeFilter, cca.source.ValueLocal())
 	sourceTraverserOptions := InitResourceTraverserOptions{
+		SourceSelection:  cca.sourceSelection,
 		DestResourceType: &dest,
 
 		Credential: &srcCredInfo,
@@ -126,6 +187,9 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 			}
 		},
 		IncrementEnumerationFailure: func(entityType common.EntityType) {
+			if enumeratorOptions.Selection != nil {
+				enumeratorOptions.Selection.RecordEnumerationFailure()
+			}
 			if entityType == common.EEntityType.Folder() {
 				cca.IncrementSourceFolderEnumerationFailed()
 				atomic.AddUint64(&cca.atomicSourceFoldersScanned, 1)
@@ -280,6 +344,9 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 	// includeRegex
 	filters = append(filters, buildRegexFilters(cca.includeRegex, true)...)
 	filters = append(filters, buildRegexFilters(cca.excludeRegex, false)...)
+	if enumeratorOptions.Selection != nil {
+		filters = append(filters, enumeratorOptions.Selection)
+	}
 
 	// after making all filters, log any search prefix computed from them
 	if prefixFilter := FilterSet(filters).GetEnumerationPreFilter(cca.recursive); prefixFilter != "" {
@@ -288,7 +355,13 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 
 	// decide our folder transfer strategy
 	// sync always acts like stripTopDir=true, but if we intend to persist the root, we must tell NewFolderPropertyOption stripTopDir=false.
-	fpo, folderMessage := NewFolderPropertyOption(cca.fromTo, cca.recursive, !cca.includeRoot, filters, cca.preserveInfo, cca.preservePermissions.IsTruthy(), false, strings.EqualFold(cca.destination.Value, common.Dev_Null), cca.includeDirectoryStubs)
+	folderFilters := filters
+	if enumeratorOptions.Selection != nil {
+		// SelectionSource schedules only required ancestors, so file-focused
+		// filters must not disable those property transfers.
+		folderFilters = nil
+	}
+	fpo, folderMessage := NewFolderPropertyOption(cca.fromTo, cca.recursive, !cca.includeRoot, folderFilters, cca.preserveInfo, cca.preservePermissions.IsTruthy(), false, strings.EqualFold(cca.destination.Value, common.Dev_Null), cca.includeDirectoryStubs)
 	if !cca.dryrunMode {
 		glcm.Info(folderMessage)
 	}
@@ -403,6 +476,10 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 	// Check protocol compatibility for File Shares
 	if err := validateProtocolCompatibility(ctx, cca.fromTo, cca.source, cca.destination, copyJobTemplate.SrcServiceClient, copyJobTemplate.DstServiceClient); err != nil {
 		return nil, err
+	}
+
+	if enumeratorOptions.Manifest != nil {
+		return cca.newManifestSyncEnumerator(ctx, enumeratorOptions, sourceTraverserOptions, destinationTraverserOptions, fpo, copyJobTemplate)
 	}
 
 	transferScheduler := newSyncTransferProcessor(cca, NumOfFilesPerDispatchJobPart, fpo, copyJobTemplate)
@@ -533,7 +610,29 @@ func GetSyncEnumeratorWithDestComparator(
 		cca.deleteDestination,
 		srcTraverserTemplate.options.IncrementNotTransferred,
 		enumeratorOptions.SyncOrchOptions).processIfNecessary
+	var selected *selectionSyncState
+	if enumeratorOptions.Selection != nil {
+		transferScheduler.selectionFilesOnly = true
+		destinationCleaner.strict = true
+		selected, err = newSelectionSyncState(enumeratorOptions.selectionContext, enumeratorOptions.Selection,
+			cca.source.ValueLocal(), transferScheduler.scheduleTransfer, destinationCleaner.removeImmediately,
+			cca.deleteDestination == common.EDeleteDestination.True())
+		if err != nil {
+			return nil, err
+		}
+		selectionComparator := newSyncDestinationComparator(indexer, transferScheduler.scheduleCopyTransfer,
+			selected.deferDeletion, cca.compareHash, cca.preserveInfo, cca.mirrorMode,
+			cca.deleteDestination, srcTraverserTemplate.options.IncrementNotTransferred,
+			enumeratorOptions.SyncOrchOptions)
+		selectionComparator.strictSelection = true
+		comparator = selected.wrapComparator(indexer, selectionComparator.processIfNecessary)
+	}
 	finalize := func() error {
+		if selected != nil {
+			if err := selected.flushDeletions(); err != nil {
+				return err
+			}
+		}
 		// schedule every local file that doesn't exist at the destination
 		err := indexer.traverse(transferScheduler.scheduleCopyTransfer, filters)
 		if err != nil {
@@ -546,12 +645,16 @@ func GetSyncEnumeratorWithDestComparator(
 			return err
 		}
 
-		quitIfInSync(jobInitiated, cca.getDeletionCount() > 0, cca)
+		if selected == nil {
+			quitIfInSync(jobInitiated, cca.getDeletionCount() > 0, cca)
+		}
 		cca.setScanningComplete()
 		return nil
 	}
 
-	return newSyncEnumerator(sourceTraverser, destinationTraverser, indexer, filters, comparator, finalize, srcTraverserTemplate, dstTraverserTemplate, transferScheduler, enumeratorOptions.SyncOrchOptions), nil
+	enumerator := newSyncEnumerator(sourceTraverser, destinationTraverser, indexer, filters, comparator, finalize, srcTraverserTemplate, dstTraverserTemplate, transferScheduler, enumeratorOptions.SyncOrchOptions)
+	enumerator.selection = selected
+	return enumerator, nil
 }
 
 func GetSyncEnumeratorWithSrcComparator(

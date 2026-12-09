@@ -96,8 +96,10 @@ func WithNetworkRetry[T any](ctx context.Context, logger ILoggerResetable, opera
 
 		// Check if this is a retryable network error
 		if !IsRetryableNetworkError(err) {
-			logger.Log(LogError,
-				fmt.Sprintf("Non-retryable error in %s: %v", operation, err))
+			if logger != nil {
+				logger.Log(LogError,
+					fmt.Sprintf("Non-retryable error in %s: %v", operation, err))
+			}
 			// Not a retryable error, fail immediately
 			return zeroValue, err
 		}
