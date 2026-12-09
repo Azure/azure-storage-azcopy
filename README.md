@@ -49,6 +49,26 @@ provides that lifecycle integration with an opt-in, run-scoped lab SAS provider.
 The production RP acquisition contract and real-appliance acceptance validation
 remain separate requirements. Native non-manifest routes remain unchanged.
 
+## Mover integration: source last-modified-time selection
+
+On the `mover/stage2` branch, `RawMoverSyncCmdArgs.IncludeAfter` and
+`IncludeBefore` select mounted local source files using inclusive LMT bounds.
+Use RFC3339 timestamps with explicit time zones; fractional seconds are retained.
+`ParseLastModifiedTimeFilter` and `LastModifiedTimeFilter.Matches` provide the
+same selection for custom copy enumerators. Directories bypass time selection.
+
+`SourceSelection` combines native pattern and time decisions during source
+enumeration, before comparison or selection counters. It is never attached to
+the destination. Incremental comparison still decides whether selected files
+need a data or metadata update. Missing candidate LMT produces a retained
+enumeration error; failed or canceled enumeration cannot finalize a plan.
+`GetSourceSelectionStats` separates selected, pattern-excluded, time-excluded,
+and missing-LMT files. Filtered sync requires `delete-destination=false` and a local source.
+Timestamp-based target-enumeration skipping is disabled for filtered runs so
+newly widened bounds cannot inherit a previous run's selection assumptions.
+Unfiltered calls are unchanged. This does not add native sync CLI flags,
+relative windows, exclusions, or filtered Mirror support.
+
 ## Download AzCopy
 
 The latest binary for AzCopy along with installation instructions may be found

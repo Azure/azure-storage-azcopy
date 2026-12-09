@@ -44,6 +44,7 @@ import (
 )
 
 type localTraverser struct {
+	sourceSelection *SourceSelection
 	manifest        *manifestTraversalState
 	fullPath        string
 	recursive       bool
@@ -995,10 +996,14 @@ func (t *localTraverser) prepareHashingThreads(preprocessor objectMorpher, proce
 }
 
 func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectProcessor, filters []ObjectFilter) (err error) {
-	if hasSelectionFilter(filters) {
+	if hasSelectionFilter(filters) || t.sourceSelection != nil {
 		local := *t
 		t = &local
-		recordFailure := func() {
+		recordFailure := func(failure error) {
+			if failure == nil {
+				failure = errors.New("source enumeration was incomplete; refusing time-selection finalization")
+			}
+			t.sourceSelection.recordFailure(failure)
 			for _, filter := range filters {
 				if selected, ok := filter.(*SelectionFilter); ok {
 					selected.RecordEnumerationFailure()
@@ -1007,7 +1012,7 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 		}
 		incrementFailure := t.incrementEnumerationFailureCounter
 		t.incrementEnumerationFailureCounter = func(entity common.EntityType) {
-			recordFailure()
+			recordFailure(nil)
 			if incrementFailure != nil {
 				incrementFailure(entity)
 			}
@@ -1016,13 +1021,13 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 		processor = func(object StoredObject) error {
 			err := next(object)
 			if err != nil {
-				recordFailure()
+				recordFailure(err)
 			}
 			return err
 		}
 		defer func() {
 			if err != nil {
-				recordFailure()
+				recordFailure(err)
 			}
 		}()
 	}
@@ -1102,7 +1107,7 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 			if fileError != nil {
 				t.manifest.record(fileError)
 				WarnStdoutAndScanningLog(fmt.Sprintf("Accessing %s failed with error: %s", filePath, fileError.Error()))
-				if hasSelectionFilter(filters) {
+				if hasSelectionFilter(filters) || t.sourceSelection != nil {
 					return fileError
 				}
 				return nil
@@ -1116,7 +1121,7 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 				if err != nil {
 					t.manifest.record(err)
 					WarnStdoutAndScanningLog(fmt.Sprintf("Failed to get last change of target at %s: %s", filePath, err.Error()))
-					if hasSelectionFilter(filters) {
+					if hasSelectionFilter(filters) || t.sourceSelection != nil {
 						return err
 					}
 				} else {
@@ -1367,7 +1372,7 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 								FilePath: path,
 								FileInfo: fileInfo,
 								ErrorMsg: fmt.Errorf("failed to get extended properties for %s: %s", path, err.Error())})
-						if hasSelectionFilter(filters) {
+						if hasSelectionFilter(filters) || t.sourceSelection != nil {
 							return fmt.Errorf("incomplete selected source properties for %s: %w", path, err)
 						}
 						continue
@@ -1410,6 +1415,7 @@ func newLocalTraverser(fullPath string, ctx context.Context, opts InitResourceTr
 		appCtx:                             ctx,
 		incrementEnumerationCounter:        opts.IncrementEnumeration,
 		incrementEnumerationFailureCounter: opts.IncrementEnumerationFailure,
+		sourceSelection:                    opts.SourceSelection,
 		errorChannel:                       opts.ErrorChannel,
 		targetHashType:                     opts.SyncHashType,
 		hashAdapter:                        hashAdapter,

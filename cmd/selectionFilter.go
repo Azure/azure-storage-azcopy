@@ -51,6 +51,11 @@ func (f *SelectionFilter) DoesPass(object StoredObject) bool {
 		name = f.prefix + "/" + name
 	}
 	selected := f.match(name)
+	f.recordSourceDecision(selected)
+	return selected
+}
+
+func (f *SelectionFilter) recordSourceDecision(selected bool) {
 	if f.countSource {
 		if selected {
 			f.counters.selected.Add(1)
@@ -58,7 +63,6 @@ func (f *SelectionFilter) DoesPass(object StoredObject) bool {
 			f.counters.notSelected.Add(1)
 		}
 	}
-	return selected
 }
 
 func (f *SelectionFilter) Counts() (selected, notSelected uint64) {

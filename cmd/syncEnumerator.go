@@ -27,6 +27,7 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
@@ -74,8 +75,8 @@ func NewSyncEnumeratorOptions(errorChannelSize int, options *SyncOrchestratorOpt
 
 func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOptions *SyncEnumeratorOptions) (enumerator *syncEnumerator, err error) {
 	if enumeratorOptions != nil && enumeratorOptions.Manifest != nil {
-		if enumeratorOptions.Selection != nil {
-			return nil, errors.New("manifest selection cannot be combined with pattern/regex selection")
+		if enumeratorOptions.Selection != nil || cca.lastModifiedTimeFilter != nil {
+			return nil, errors.New("manifest selection cannot be combined with pattern/regex or time selection")
 		}
 		if enumeratorOptions.Manifest.Enumerate == nil {
 			return nil, errors.New("manifest enumeration callback is required")
@@ -92,12 +93,25 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 			return nil, errors.New("manifest selection cannot be combined with other filters")
 		}
 	}
+	defer func() {
+		if enumerator != nil {
+			enumerator.ctx = ctx
+		}
+	}()
 
 	if enumeratorOptions == nil {
 		enumeratorOptions = NewSyncDefaultEnumeratorOptions()
 	}
 	if enumeratorOptions.SyncOrchOptions == nil {
 		enumeratorOptions.SyncOrchOptions = NewSyncDefaultEnumeratorOptions().SyncOrchOptions
+	}
+	if cca.lastModifiedTimeFilter != nil && enumeratorOptions.Selection == nil {
+		cloned := *enumeratorOptions
+		cloned.Selection, err = NewSelectionFilter(func(string) bool { return true })
+		if err != nil {
+			return nil, err
+		}
+		enumeratorOptions = &cloned
 	}
 	if enumeratorOptions.Selection != nil {
 		enumeratorOptions.selectionContext = ctx
@@ -107,6 +121,15 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 		if cca.fromTo.From() != common.ELocation.Local() {
 			return nil, errors.New("host selection currently requires a local mounted source")
 		}
+	}
+
+	if cca.lastModifiedTimeFilter != nil && enumeratorOptions.SyncOrchOptions != nil {
+		cloned := *enumeratorOptions
+		syncOptions := *enumeratorOptions.SyncOrchOptions
+		syncOptions.optimizeEnumerationByCTime = false
+		syncOptions.lastSuccessfulSyncJobStartTime = time.Time{}
+		cloned.SyncOrchOptions = &syncOptions
+		enumeratorOptions = &cloned
 	}
 
 	if enumeratorOptions.SyncOrchOptions.valid {
@@ -138,7 +161,9 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 	// GetProperties is enabled by default as sync supports both upload and download.
 	// This property only supports Files and S3 at the moment, but provided that Files sync is coming soon, enable to avoid stepping on Files sync work
 	dest := cca.fromTo.To()
+	cca.sourceSelection = NewSourceSelection(cca.lastModifiedTimeFilter, cca.source.ValueLocal())
 	sourceTraverserOptions := InitResourceTraverserOptions{
+		SourceSelection:  cca.sourceSelection,
 		DestResourceType: &dest,
 
 		Credential: &srcCredInfo,
@@ -330,7 +355,13 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 
 	// decide our folder transfer strategy
 	// sync always acts like stripTopDir=true, but if we intend to persist the root, we must tell NewFolderPropertyOption stripTopDir=false.
-	fpo, folderMessage := NewFolderPropertyOption(cca.fromTo, cca.recursive, !cca.includeRoot, filters, cca.preserveInfo, cca.preservePermissions.IsTruthy(), false, strings.EqualFold(cca.destination.Value, common.Dev_Null), cca.includeDirectoryStubs)
+	folderFilters := filters
+	if enumeratorOptions.Selection != nil {
+		// SelectionSource schedules only required ancestors, so file-focused
+		// filters must not disable those property transfers.
+		folderFilters = nil
+	}
+	fpo, folderMessage := NewFolderPropertyOption(cca.fromTo, cca.recursive, !cca.includeRoot, folderFilters, cca.preserveInfo, cca.preservePermissions.IsTruthy(), false, strings.EqualFold(cca.destination.Value, common.Dev_Null), cca.includeDirectoryStubs)
 	if !cca.dryrunMode {
 		glcm.Info(folderMessage)
 	}

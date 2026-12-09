@@ -27,6 +27,13 @@ sources and uses the existing comparator and serialized plan dispatcher.
 Directory-scoped tasks rebase only the host filter; native filters retain their
 existing context. Directories remain traversable independently of selection.
 
+With source LMT selection enabled, pattern/regex and time predicates are ANDed
+on source objects before comparison, ancestor scheduling and source counters.
+Rule-only counters are suppressed during intermediate pattern evaluation.
+LMT-only sync also uses the ancestor selection path; metadata/stat failures
+before the selection callback are retained as incomplete enumeration.
+Time filtering cannot be combined with manifests or destination deletion.
+
 Selected source files cause their real ancestors' supported properties to be
 scheduled even when comparison finds the files already current. Existing
 preservation options and destination capabilities continue to govern the actual

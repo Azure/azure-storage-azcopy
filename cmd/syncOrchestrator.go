@@ -34,7 +34,6 @@ import (
 	"os"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Azure/azure-storage-azcopy/v10/common"
@@ -502,7 +501,8 @@ func (st *SyncTraverser) shouldTrySkippingTargetTraversal(parentDirCTime time.Ti
 	// If the parent directory ctime is after the last successful sync job start time,
 	// we need to enumerate the destination objects to ensure that we do not miss any objects that need to be deleted.
 
-	return orchestratorOptions != nil &&
+	return st.enumerator.primaryTraverserTemplate.options.SourceSelection == nil &&
+		orchestratorOptions != nil &&
 		orchestratorOptions.valid &&
 		orchestratorOptions.optimizeEnumerationByCTime &&
 		deleteDestination == common.EDeleteDestination.False() &&
@@ -617,8 +617,6 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 			cca.destination.Value,
 			orchestratorOptions.ToStringMap()))
 
-	var crawlWg sync.WaitGroup // WaitGroup for all directory processing tasks
-
 	// syncOneDir processes a single directory by creating source and destination traversers,
 	// enumerating files, comparing them, and scheduling transfers. It also discovers
 	// subdirectories and enqueues them for further processing.
@@ -626,8 +624,6 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 		dir parallel.Directory,
 		enqueueDir func(parallel.Directory),
 		enqueueOutput func(parallel.DirectoryEntry, error)) error {
-		defer crawlWg.Done() // Signal this task is done when it finishes
-
 		// Track that this directory entered the processing queue
 		defer totalDirectoriesProcessed.Add(1)
 
@@ -849,13 +845,13 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 							ErrorMsg:          errors.New(errMsg),
 							TraverserLocation: cca.fromTo.From(),
 						})
-						if enumerator.selection != nil {
+						if enumerator.selection != nil || ptt.options.SourceSelection != nil {
 							return errors.Join(traversalErr, err)
 						}
 						return err
 					}
 
-					if enumerator.selection != nil {
+					if enumerator.selection != nil || ptt.options.SourceSelection != nil {
 						return traversalErr
 					}
 					return err
@@ -885,7 +881,6 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 
 		// Enqueue discovered subdirectories for processing
 		for _, sub_dir := range stra.sub_dirs {
-			crawlWg.Add(1) // IMPORTANT: Add to WaitGroup *before* enqueuing
 			enqueueDir(minimalStoredObject{
 				relativePath:           sub_dir.relativePath,
 				changeTime:             sub_dir.changeTime,
@@ -946,43 +941,30 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 	}
 	defer cleanupFunc()
 
-	crawlWg.Add(1) // Add the root directory to the WaitGroup
-
 	// Start parallel crawling with specified concurrency
-	results := parallel.Crawl(mainCtx, root, syncOneDir, int(crawlParallelism))
+	// Draining joins crawler workers, including canceled workers, before callers
+	// close the error channel. Never finalize a partially enumerated selection.
+	filtered := enumerator.selection != nil || enumerator.primaryTraverserTemplate.options.SourceSelection != nil
+	for result := range parallel.Crawl(mainCtx, root, syncOneDir, int(crawlParallelism)) {
+		if _, crawlErr := result.Item(); crawlErr != nil && err == nil && filtered {
+			err = crawlErr
+			cancel()
+		}
+	}
+	if err != nil || mainCtx.Err() != nil {
+		if !filtered && mainCtx.Err() != nil {
+			return nil // Preserve the host's existing unfiltered cancellation handling.
+		}
+		return errors.Join(err, mainCtx.Err())
+	}
 	if enumerator.selection != nil {
-		for result := range results {
-			_, crawlErr := result.Item()
-			if crawlErr != nil && resultErr == nil {
-				resultErr = crawlErr
-				cancel()
-			}
-		}
-		if resultErr != nil {
-			return resultErr
-		}
 		if err := enumerator.selection.filter.CheckEnumeration(mainCtx); err != nil {
 			return err
 		}
+		if err := enumerator.primaryTraverserTemplate.options.SourceSelection.CheckEnumeration(mainCtx); err != nil {
+			return err
+		}
 		return enumerator.finalize()
-	}
-
-	// Cancellation-aware wait
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		crawlWg.Wait() // Wait for all goroutines in background
-	}()
-
-	select {
-	case <-done:
-		// All goroutines completed normally
-		syncOrchestratorLog(common.LogInfo, "All sync traversers exited.")
-
-	case <-mainCtx.Done():
-		// Cancellation occurred
-		syncOrchestratorLog(common.LogInfo, "Orchestrator cancellation detected.")
-		return nil
 	}
 
 	// Always try to finalize the enumerator. This will set cancellation complete and dispatch final part
