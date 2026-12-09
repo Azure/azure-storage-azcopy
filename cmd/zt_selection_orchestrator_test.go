@@ -16,6 +16,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestManifestOrchestratorFailureDoesNotFinalize(t *testing.T) {
+	sourceErr := errors.New("required manifest entry failed")
+	finalized := false
+	enumerator := &syncEnumerator{
+		manifestEnumerate: func() error { return sourceErr },
+		finalize:          func() error { finalized = true; return nil },
+	}
+	require.ErrorIs(t, syncOrchestratorHandler(&cookedSyncCmdArgs{}, enumerator, context.Background()), sourceErr)
+	require.False(t, finalized)
+}
+
 func TestSelectionDiscoversDestinationOnlyDirectoriesWithoutDeletingThem(t *testing.T) {
 	filter, err := NewSelectionFilter(func(string) bool { return true })
 	require.NoError(t, err)

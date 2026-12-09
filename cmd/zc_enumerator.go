@@ -786,7 +786,7 @@ type preFilterProvider interface {
 
 type syncEnumerator struct {
 	manifestEnumerate func() error
-	selection *selectionSyncState
+	selection         *selectionSyncState
 	// these allow us to go through the source and destination
 	// there is flexibility in which side we scan first, it could be either the source or the destination
 	primaryTraverser   ResourceTraverser

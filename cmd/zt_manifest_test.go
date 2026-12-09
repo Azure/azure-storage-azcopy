@@ -286,9 +286,6 @@ func TestManifestErrorsPreventFinalization(t *testing.T) {
 
 	require.ErrorIs(t, e.Enumerate(), sourceErr)
 	require.False(t, finalized)
-	// The orchestrator entry point must not enter a root-wide sync crawl.
-	require.ErrorIs(t, syncOrchestratorHandler(&cookedSyncCmdArgs{}, e, context.Background()), sourceErr)
-	require.False(t, finalized)
 	traverser, err := NewManifestTraverser(context.Background(), func(ctx context.Context, emit func(StoredObject) error) error {
 		_ = emit(StoredObject{relativePath: "one"})
 		return nil
@@ -424,6 +421,11 @@ func TestManifestSyncAdmissionPrecedesResourceAccess(t *testing.T) {
 	require.ErrorIs(t, err, ErrManifestMirror)
 	cca.deleteDestination = common.EDeleteDestination.False()
 	cca.excludePatterns = []string{"*.tmp"}
+	_, err = cca.InitEnumerator(context.Background(), options)
+	require.ErrorContains(t, err, "cannot be combined")
+	cca.excludePatterns = nil
+	options.Selection, err = NewSelectionFilter(func(string) bool { return true })
+	require.NoError(t, err)
 	_, err = cca.InitEnumerator(context.Background(), options)
 	require.ErrorContains(t, err, "cannot be combined")
 }

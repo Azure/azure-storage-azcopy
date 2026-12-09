@@ -74,6 +74,9 @@ func NewSyncEnumeratorOptions(errorChannelSize int, options *SyncOrchestratorOpt
 
 func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOptions *SyncEnumeratorOptions) (enumerator *syncEnumerator, err error) {
 	if enumeratorOptions != nil && enumeratorOptions.Manifest != nil {
+		if enumeratorOptions.Selection != nil {
+			return nil, errors.New("manifest selection cannot be combined with pattern/regex selection")
+		}
 		if enumeratorOptions.Manifest.Enumerate == nil {
 			return nil, errors.New("manifest enumeration callback is required")
 		}
