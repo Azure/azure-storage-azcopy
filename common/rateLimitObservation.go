@@ -897,7 +897,13 @@ func ParseRateLimitHTTPResponse(response *http.Response) (RateLimitHTTPResponse,
 		parsed.CopySourceStatusCode, _ = strconv.Atoi(status)
 	}
 
-	if response.StatusCode < http.StatusBadRequest || response.Body == nil || response.Body == http.NoBody {
+	if response.StatusCode < http.StatusBadRequest {
+		return parsed, nil
+	}
+	if response.Body == nil || response.Body == http.NoBody {
+		// Bodyless errors, such as HEAD responses, carry Azure's message only
+		// in the status reason phrase.
+		parsed.ErrorMessage = rateLimitReasonPhrase(response)
 		return parsed, nil
 	}
 
@@ -913,10 +919,23 @@ func ParseRateLimitHTTPResponse(response *http.Response) (RateLimitHTTPResponse,
 	}
 	parsed.RawErrorBody = string(raw)
 	extractRateLimitHTTPError(&parsed, raw)
+	if parsed.ErrorMessage == "" {
+		parsed.ErrorMessage = rateLimitReasonPhrase(response)
+	}
 	if readErr != nil {
 		return parsed, fmt.Errorf("%w: %w", errRateLimitErrorBodyRead, readErr)
 	}
 	return parsed, nil
+}
+
+// rateLimitReasonPhrase returns a service-specific status reason, ignoring the
+// standard text for the code, which carries no throttle dimension.
+func rateLimitReasonPhrase(response *http.Response) string {
+	reason := strings.TrimSpace(strings.TrimPrefix(response.Status, strconv.Itoa(response.StatusCode)))
+	if strings.EqualFold(reason, http.StatusText(response.StatusCode)) {
+		return ""
+	}
+	return reason
 }
 
 // extractRateLimitHTTPError fills provider error details from an XML or JSON body.

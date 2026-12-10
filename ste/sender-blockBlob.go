@@ -505,7 +505,10 @@ func (s *blockBlobSenderBase) ChunkAlreadyTransferred(index int32) bool {
 
 // GetDestinationLength gets the destination length.
 func (s *blockBlobSenderBase) GetDestinationLength() (int64, error) {
-	prop, err := s.destBlockBlobClient.GetProperties(s.jptm.Context(), &blob.GetPropertiesOptions{CPKInfo: s.jptm.CpkInfo()})
+	// The length-check readback spends a destination transaction, so it is
+	// admitted and observed like the copy writes it follows.
+	ctx := withBlobCopyRateLimitAttempt(s.jptm, "GetProperties", common.RateLimitClientSideCopy, 0)
+	prop, err := s.destBlockBlobClient.GetProperties(ctx, &blob.GetPropertiesOptions{CPKInfo: s.jptm.CpkInfo()})
 
 	if err != nil {
 		return -1, err

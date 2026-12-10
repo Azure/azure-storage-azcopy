@@ -629,6 +629,7 @@ Rate limiting doesn't track enumeration state in job-state; listing shares the o
   - **Deferral:** a trip or cut is deferred, not guessed, when work history does not cover the pool's interval.
   - **Quiet:** only seconds covered by closed quiet pools and no non-quiet pool count. Open pools stop counting at their start. Idle, insufficient, and pending seconds do not count.
   - **Admission:** each controller has a debt-based bucket with a 0.2-second burst cap. An attempt is admitted when the balance is non-negative and may go into debt; later attempts wait until the debt is repaid. Rate changes never mint tokens. Waits honor context cancellation and count against the SDK per-try timeout.
+  - **Local validation:** the [Blob copy throttle matrix](./internal/ratelimitsim/integration_test.go) runs AzCopy against `ratelimitsim` when `AZCOPY_RATELIMITSIM=1`. In its source/target TPS and fine-grained bandwidth cases, it checks settled, rolling 5-second offered work, including rejected retries. The test budget is the simulated limit plus 25% recovery headroom, 0.2 seconds of burst at that rate, and one request of debt. This checks effective pacing, not an exact bucket rate or a hard account ceiling.
   - **Lifetime:** accounting is registered per job ID, reused by resume in the same process, and released when the job manager is cleaned up.
 - **End:** drain in-flight requests and deregister. Store `learnedFloor` per account and side: the highest goodput sustained without throttling, measured in-band. It only ever goes up and expires after a configurable time. It's used only for registration-time warnings (§8.6).
 
@@ -1314,7 +1315,9 @@ The target side, Mode A / Mode B, AdaptiveCap, sample pooling, joins and leaves,
 
 ## 19. AzureFiles→AzureFiles: Source and Destination Share Stats
 
-AzureFiles→AzureFiles keeps the proactive/reactive dual-bucket control of V4 §5.9 (Appendix A.2), but the controller now uses `GetShareStats` results from **both** the source and the destination file share, not from the source share alone. A copy reads from the source share and writes to the destination share, and either share can be the binding limit. Where this section and Appendix A.2, A.4, or A.8 differ, this section applies.
+> **Implementation status: deferred.** File-to-File copies still poll only the source share when Azure Files stats polling is enabled. Two-share polling and destination-only pacing for OnPrem→AzureFiles are not active.
+
+The proposed design keeps the proactive/reactive dual-bucket control of V4 §5.9 (Appendix A.2), but uses `GetShareStats` results from **both** the source and destination shares. A copy reads from the source share and writes to the destination share, and either share can be the binding limit. Where this section and Appendix A.2, A.4, or A.8 differ, this section governs the proposed design.
 
 ### 19.1 Polling both shares
 - Poll `GetShareStats` on the source share and on the destination share every `GetShareStatsPollInterval` (30 s). Stagger the two polls by half an interval, plus jitter, so they don't land on the same tick.

@@ -816,6 +816,27 @@ func TestParseRateLimitHTTPResponseDoesNotReadSuccessBody(t *testing.T) {
 	}
 }
 
+func TestParseRateLimitHTTPResponseUsesReasonPhraseForBodylessError(t *testing.T) {
+	head := func(status string) RateLimitResponseClassification {
+		header := make(http.Header)
+		header.Set("x-ms-error-code", "ServerBusy")
+		parsed, err := ParseRateLimitHTTPResponse(&http.Response{
+			StatusCode: http.StatusServiceUnavailable, Status: status, Header: header, Body: http.NoBody,
+		})
+		if err != nil {
+			t.Fatalf("ParseRateLimitHTTPResponse(%q): %v", status, err)
+		}
+		return ClassifyBlobRateLimitResponse(parsed, RateLimitTarget)
+	}
+
+	if got := head("503 Operations per second is over the account limit."); got.Outcome != RateLimitOutcomeThrottle || got.Dimension != RateLimitOps {
+		t.Fatalf("Azure reason phrase classification=%+v, want ops throttle", got)
+	}
+	if got := head("503 Service Unavailable"); got.Outcome != RateLimitOutcomeThrottle || got.Dimension != RateLimitPartition {
+		t.Fatalf("standard reason phrase classification=%+v, want partition throttle", got)
+	}
+}
+
 type rateLimitReadCounter struct {
 	io.Reader
 	reads int
