@@ -1360,6 +1360,10 @@ func (m Metadata) ExcludeInvalidKey() (retainedMetadata Metadata, excludedMetada
 type BlobTags map[string]string
 
 func (bt BlobTags) ToString() string {
+	if bt == nil {
+		return ""
+	}
+
 	lst := make([]string, 0)
 	for k, v := range bt {
 		lst = append(lst, k+"="+v)
