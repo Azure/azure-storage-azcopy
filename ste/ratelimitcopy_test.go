@@ -23,15 +23,21 @@ package ste
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/streaming"
 	"github.com/Azure/azure-storage-azcopy/v10/common"
+	minio "github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
 func TestDualPacer_IopsBurstCapacity(t *testing.T) {
@@ -274,6 +280,107 @@ type rateLimitAttemptInfoStub struct {
 	info *TransferInfo
 }
 
+func TestBlobRateLimitPolicyInfersObjectAttempts(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	accounting := common.NewRateLimitAccounting()
+	ctx = common.WithRateLimitAccounting(ctx, accounting)
+	ctx = withRateLimitTransfer(ctx, common.EFromTo.BlobBlob(), &TransferInfo{
+		Source: server.URL + "/source/blob", Destination: server.URL + "/target/a%20blob?sig=secret", SourceSize: 1000,
+	})
+	pipeline := runtime.NewPipeline("", "", runtime.PipelineOptions{
+		PerRetry: []policy.Policy{newRateLimitObservationPolicy()},
+	}, &policy.ClientOptions{Transport: server.Client()})
+	explicit, err := common.WithRateLimitAttempt(ctx, common.RateLimitAttemptMetadata{
+		Endpoint: common.RateLimitEndpointIdentity(server.URL), Side: common.RateLimitTarget,
+		TrafficClass: common.RateLimitCopy, Path: common.RateLimitClientSideCopy, Operation: "Upload", Bytes: 19, Ops: 1,
+	}, common.RateLimitClassificationContext{Side: common.RateLimitTarget, Provider: common.RateLimitProviderAzureBlob})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	aborted, abort := context.WithCancel(ctx)
+	abort()
+	for _, call := range []struct {
+		ctx          context.Context
+		method, path string
+		body         string
+		sourceRange  string // "" = no copy source, "*" = whole-object copy source
+	}{
+		{ctx, http.MethodHead, "/target/a%20blob", "", ""},
+		{ctx, http.MethodPut, "/target/a%20blob?comp=tags", "<Tags/>", ""},
+		{withSourceRequestContext(ctx), http.MethodHead, "/source/blob", "", ""},
+		{withSourceRequestContext(ctx), http.MethodHead, "/target/a%20blob", "", ""},
+		{ctx, http.MethodHead, "/source/blob", "", ""},
+		{ctx, http.MethodHead, "/target", "", ""},
+		{explicit, http.MethodPut, "/target/a%20blob", "", ""},
+		{withRateLimitCleanupContext(aborted), http.MethodDelete, "/target/a%20blob", "", ""},
+		// StageBlock, Upload and CommitBlockList from local.
+		{ctx, http.MethodPut, "/target/a%20blob?comp=block&blockid=AA", "0123456", ""},
+		{ctx, http.MethodPut, "/target/a%20blob", "abc", ""},
+		{ctx, http.MethodPut, "/target/a%20blob?comp=blocklist", "<BlockList/>", ""},
+		// StageBlockFromURL, UploadBlobFromURL and AppendBlockFromURL.
+		{ctx, http.MethodPut, "/target/a%20blob?comp=block&blockid=AB", "", "bytes=0-63"},
+		{ctx, http.MethodPut, "/target/a%20blob", "", "*"},
+		{ctx, http.MethodPut, "/target/a%20blob?comp=appendblock", "", "bytes=128-255"},
+	} {
+		req, err := runtime.NewRequest(call.ctx, call.method, server.URL+call.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if call.body != "" {
+			if err := req.SetBody(streaming.NopCloser(strings.NewReader(call.body)), "application/octet-stream"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if call.sourceRange != "" {
+			// Set as Azure SDK generated code does: raw, non-canonical keys.
+			req.Raw().Header["x-ms-copy-source"] = []string{server.URL + "/source/blob"}
+			if call.sourceRange != "*" {
+				req.Raw().Header["x-ms-source-range"] = []string{call.sourceRange}
+			}
+		}
+		resp, err := pipeline.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+
+	key := common.RateLimitWorkKey{
+		Endpoint: common.RateLimitEndpointIdentity(server.URL), Side: common.RateLimitTarget,
+		TrafficClass: common.RateLimitCopy, Path: common.RateLimitClientSideCopy, Dimension: common.RateLimitWorkOps,
+	}
+	work := accounting.WorkSnapshot()
+	if got := work[key]; got.OfferedUnits != 7 || got.GoodputUnits != 7 {
+		t.Fatalf("HEAD, tags, explicit upload, cleanup, block, upload and block list should each cost one op: %+v", got)
+	}
+	key.Dimension = common.RateLimitWorkBandwidth
+	if got := work[key]; got.OfferedUnits != 19+7+3 || got.GoodputUnits != 19+7+3 {
+		t.Fatalf("only data bodies should cost bandwidth, explicit annotations once: %+v", got)
+	}
+	key.Path = common.RateLimitServerSideCopy
+	if got := work[key]; got.OfferedUnits != 64+1000+128 || got.GoodputUnits != 64+1000+128 {
+		t.Fatalf("server-side writes should charge source ranges or source size, not request bodies: %+v", got)
+	}
+	key.Dimension = common.RateLimitWorkOps
+	if got := work[key]; got.OfferedUnits != 3 || got.GoodputUnits != 3 {
+		t.Fatalf("each server-side write should cost one op: %+v", got)
+	}
+	source := common.RateLimitStreamKey{
+		Endpoint: key.Endpoint, Side: common.RateLimitSource,
+		TrafficClass: common.RateLimitCopy, Path: common.RateLimitClientSideCopy, Dimension: common.RateLimitOps,
+	}
+	if got := accounting.ResponseSnapshot()[source]; got.Responses != 1 || got.Successes != 1 {
+		t.Fatalf("same-account source HEAD should be observed separately: %+v", got)
+	}
+}
+
 func (s rateLimitAttemptInfoStub) Info() *TransferInfo { return s.info }
 
 func TestAzureFilesRateLimitAttemptUsesShareScopedIdentities(t *testing.T) {
@@ -300,5 +407,94 @@ func TestAzureFilesRateLimitAttemptUsesShareScopedIdentities(t *testing.T) {
 	if classification.Provider != common.RateLimitProviderAzureFiles ||
 		classification.SourceProvider != common.RateLimitProviderAzureFiles {
 		t.Fatalf("unexpected provider classification context: %+v", classification)
+	}
+}
+
+func TestS3SourceRequestsInferJobAccounting(t *testing.T) {
+	modified := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	var ranges []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Last-Modified", modified.Format(http.TimeFormat))
+		w.Header().Set("ETag", `"abc"`)
+		switch {
+		case r.URL.Path == "/bucket/" || r.URL.Path == "/bucket":
+			w.WriteHeader(http.StatusOK)
+		case r.URL.Path != "/bucket/object":
+			http.NotFound(w, r)
+		case r.Method == http.MethodHead:
+			w.Header().Set("Content-Length", "42")
+		default:
+			ranges = append(ranges, r.Header.Get("Range"))
+			w.Header().Set("Content-Range", "bytes 10-19/42")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(make([]byte, 10))
+		}
+	}))
+	defer server.Close()
+	host := strings.TrimPrefix(server.URL, "http://")
+	client, err := minio.New(host, &minio.Options{
+		Creds: credentials.NewStaticV4("", "", ""), Region: "us-east-1",
+		BucketLookup: minio.BucketLookupPath, Transport: common.NewRateLimitRoundTripper(nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	accounting := common.NewRateLimitAccounting()
+	// The minio client is pointed at the test server, as after a regional redirect.
+	source := "https://bucket.s3.amazonaws.com/object"
+	jptm := &jobPartTransferMgr{ctx: withRateLimitTransfer(common.WithRateLimitAccounting(ctx, accounting),
+		common.EFromTo.S3Blob(), &TransferInfo{
+			Source: source, Destination: "https://account.blob.core.windows.net/container/object", SourceSize: 42,
+		})}
+	sourceURL, _ := url.Parse(source)
+	parts, err := common.NewS3URLParts(*sourceURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &s3SourceInfoProvider{jptm: jptm, s3Client: client, s3URLPart: parts}
+
+	got, err := provider.GetFreshFileLastModifiedTime()
+	if err != nil || !got.Equal(modified) {
+		t.Fatalf("GetFreshFileLastModifiedTime = %v, %v; want %v", got, err, modified)
+	}
+	body, err := provider.GetObjectRange(10, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(io.Discard, body); err != nil {
+		t.Fatal(err)
+	}
+	body.Close()
+	if exists, err := client.BucketExists(jptm.Context(), "bucket"); err != nil || !exists {
+		t.Fatalf("BucketExists = %v, %v", exists, err)
+	}
+	if len(ranges) != 1 || ranges[0] != "bytes=10-19" {
+		t.Fatalf("unexpected GetObject ranges: %q", ranges)
+	}
+
+	key := common.RateLimitWorkKey{
+		Endpoint: common.RateLimitS3EndpointIdentity(parts.Endpoint, "bucket"), Side: common.RateLimitSource,
+		TrafficClass: common.RateLimitCopy, Path: common.RateLimitClientSideCopy, Dimension: common.RateLimitWorkRequests,
+		Prefix: common.RateLimitS3Prefix(parts.ProviderKind(), "object"),
+	}
+	if got := accounting.WorkSnapshot()[key]; got.OfferedUnits != 2 || got.GoodputUnits != 2 {
+		t.Fatalf("StatObject and GetObject should each cost one S3 source request, bucket calls none: %+v (all %+v)",
+			got, accounting.WorkSnapshot())
+	}
+	cancel()
+	if _, err := provider.GetFreshFileLastModifiedTime(); err == nil {
+		t.Fatal("StatObject ignored job cancellation")
+	}
+}
+
+func TestHTTPRangeSize(t *testing.T) {
+	for value, want := range map[string]int64{
+		"bytes=0-63": 64, "bytes=10-": 32, "bytes=50-": 0, "bytes=5-4": 0, "items=0-1": 0, "bytes=a-1": 0,
+	} {
+		if got := httpRangeSize(value, 42); got != want {
+			t.Errorf("httpRangeSize(%q, 42) = %d, want %d", value, got, want)
+		}
 	}
 }

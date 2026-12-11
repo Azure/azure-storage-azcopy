@@ -232,7 +232,6 @@ func init() {
 // handleListContainerCommand handles the list container command
 func (cooked cookedListCmdArgs) handleListContainerCommand() (err error) {
 	ctx := context.WithValue(context.TODO(), ste.ServiceAPIVersionOverride, ste.DefaultServiceApiVersion)
-	ctx = ensureRateLimitAccounting(ctx)
 
 	var credentialInfo cred.CredentialInfo
 
@@ -240,6 +239,8 @@ func (cooked cookedListCmdArgs) handleListContainerCommand() (err error) {
 	if err != nil {
 		return err
 	}
+	// list has no job, so its accounting is local to this command.
+	ctx = withEnumerationRateLimiting(ctx, common.JobID{}, rateLimitEnumerationTarget{source, cooked.location, common.RateLimitSource})
 
 	if err := common.VerifyIsURLResolvable(raw.src); cooked.location.IsRemote() && err != nil {
 		return fmt.Errorf("failed to resolve target: %w", err)

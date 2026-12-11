@@ -400,8 +400,18 @@ type rateLimitRoundTripper struct {
 	next http.RoundTripper
 }
 
-// NewRateLimitRoundTripper wraps an HTTP transport and records only requests
-// explicitly annotated with WithRateLimitAttempt.
+type rateLimitRequestInferenceKey struct{}
+
+// WithRateLimitRequestInference registers a fallback that NewRateLimitRoundTripper
+// calls for requests without a WithRateLimitAttempt annotation. infer returns
+// the request context, annotated only when the request should be accounted.
+func WithRateLimitRequestInference(ctx context.Context, infer func(*http.Request) context.Context) context.Context {
+	return context.WithValue(ctx, rateLimitRequestInferenceKey{}, infer)
+}
+
+// NewRateLimitRoundTripper wraps an HTTP transport and records requests
+// annotated with WithRateLimitAttempt or by a WithRateLimitRequestInference
+// fallback.
 func NewRateLimitRoundTripper(next http.RoundTripper) http.RoundTripper {
 	if next == nil {
 		next = http.DefaultTransport
@@ -415,17 +425,24 @@ func NewRateLimitRoundTripper(next http.RoundTripper) http.RoundTripper {
 // RoundTrip admits, forwards, and records an annotated request. Admission
 // waits only in adaptive enforce mode, before the attempt is marked in flight.
 func (t rateLimitRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
-	_, metadata, _, annotated := RateLimitAttemptFromContext(request.Context())
+	ctx := request.Context()
+	_, metadata, _, annotated := RateLimitAttemptFromContext(ctx)
+	if !annotated {
+		if infer, ok := ctx.Value(rateLimitRequestInferenceKey{}).(func(*http.Request) context.Context); ok {
+			ctx = infer(request)
+			_, metadata, _, annotated = RateLimitAttemptFromContext(ctx)
+		}
+	}
 	attemptStarted := false
 	if annotated {
-		if err := AdmitRateLimitAttempt(request.Context()); err != nil {
+		if err := AdmitRateLimitAttempt(ctx); err != nil {
 			// RoundTripper must close the request body even on errors.
 			if request.Body != nil {
 				_ = request.Body.Close()
 			}
 			return nil, err
 		}
-		if err := RecordRateLimitAttemptStarted(request.Context(), time.Now()); err != nil {
+		if err := RecordRateLimitAttemptStarted(ctx, time.Now()); err != nil {
 			LogRateLimitObservationError(nil, "S3 transport attempt start", metadata.Operation, err)
 		} else {
 			attemptStarted = true
@@ -440,16 +457,16 @@ func (t rateLimitRoundTripper) RoundTrip(request *http.Request) (*http.Response,
 	var observationErr error
 	if response == nil {
 		if requestErr != nil {
-			observationErr = ObserveRateLimitTransportFailureFromContext(request.Context())
+			observationErr = ObserveRateLimitTransportFailureFromContext(ctx)
 		}
 	} else {
-		observationErr = ObserveRateLimitHTTPResponseFromContext(request.Context(), response)
+		observationErr = ObserveRateLimitHTTPResponseFromContext(ctx, response)
 	}
 	if observationErr != nil {
 		LogRateLimitObservationError(nil, "S3 transport observation", metadata.Operation, observationErr)
 	}
 	if attemptStarted {
-		if err := RecordRateLimitAttemptFinished(request.Context(), time.Now()); err != nil {
+		if err := RecordRateLimitAttemptFinished(ctx, time.Now()); err != nil {
 			LogRateLimitObservationError(nil, "S3 transport attempt finish", metadata.Operation, err)
 		}
 	}

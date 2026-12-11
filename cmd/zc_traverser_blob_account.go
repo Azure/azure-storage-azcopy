@@ -25,8 +25,6 @@ import (
 	"fmt"
 	blobservice "github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
 	"strings"
-
-	"github.com/Azure/azure-storage-azcopy/v10/common"
 )
 
 // Enumerates an entire blob account, looking into each matching container as it goes
@@ -59,19 +57,7 @@ func (t *blobAccountTraverser) getListContainers() ([]string, []string, error) {
 		cList := make([]string, 0)
 		pager := t.serviceClient.NewListContainersPager(nil)
 		for pager.More() {
-			side := common.RateLimitSource
-			if t.opts.IsSyncDestination {
-				side = common.RateLimitTarget
-			}
-			listCtx := withEnumerationRateLimitAttempt(
-				t.ctx,
-				common.RateLimitEndpointIdentity(t.serviceClient.URL()),
-				side,
-				common.RateLimitProviderAzureBlob,
-				"ListContainers",
-				"",
-			)
-			resp, err := pager.NextPage(listCtx)
+			resp, err := pager.NextPage(t.ctx)
 			if err != nil {
 				return nil, nil, err
 			}

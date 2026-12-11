@@ -21,6 +21,7 @@
 package ste
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -30,7 +31,18 @@ import (
 
 type rateLimitObservationPolicy struct{}
 
-// newRateLimitObservationPolicy builds a passive Azure SDK per-retry policy.
+type rateLimitAzureRequestInferenceKey struct{}
+
+// WithAzureRateLimitRequestInference registers a fallback that the Azure SDK
+// per-retry policy calls for requests not annotated explicitly or by transfer
+// inference. infer returns the request context, annotated only when the
+// request should be accounted. It is separate from the common S3 transport
+// hook so an S3 inference never classifies Azure requests.
+func WithAzureRateLimitRequestInference(ctx context.Context, infer func(*http.Request) context.Context) context.Context {
+	return context.WithValue(ctx, rateLimitAzureRequestInferenceKey{}, infer)
+}
+
+// newRateLimitObservationPolicy builds the Azure SDK per-retry accounting policy.
 func newRateLimitObservationPolicy() policy.Policy {
 	return rateLimitObservationPolicy{}
 }
@@ -41,10 +53,22 @@ func newRateLimitObservationPolicy() policy.Policy {
 func (rateLimitObservationPolicy) Do(req *policy.Request) (*http.Response, error) {
 	requestContext := req.Raw().Context()
 	_, metadata, _, annotated := common.RateLimitAttemptFromContext(requestContext)
+	if !annotated {
+		requestContext = withInferredBlobRateLimitAttempt(req.Raw())
+		_, metadata, _, annotated = common.RateLimitAttemptFromContext(requestContext)
+	}
+	if !annotated {
+		if infer, ok := requestContext.Value(rateLimitAzureRequestInferenceKey{}).(func(*http.Request) context.Context); ok {
+			requestContext = infer(req.Raw())
+			_, metadata, _, annotated = common.RateLimitAttemptFromContext(requestContext)
+		}
+	}
 	attemptStarted := false
 	if annotated {
-		if err := common.AdmitRateLimitAttempt(requestContext); err != nil {
-			return nil, err
+		if requestContext.Value(rateLimitCleanupRequestKey{}) != true {
+			if err := common.AdmitRateLimitAttempt(requestContext); err != nil {
+				return nil, err
+			}
 		}
 		if err := common.RecordRateLimitAttemptStarted(requestContext, time.Now()); err != nil {
 			common.LogRateLimitObservationError(nil, "Azure SDK attempt start", metadata.Operation, err)

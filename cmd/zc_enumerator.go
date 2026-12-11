@@ -474,6 +474,9 @@ func InitResourceTraverser(resource common.ResourceString, resourceLocation comm
 	if err != nil {
 		return nil, err
 	}
+	if opts.IsSyncDestination {
+		ctx = withEnumerationRateLimitSide(ctx, common.RateLimitTarget)
+	}
 
 	// ScanPacer (enumeration IOPS metering) is only supported for Azure Files locations
 	file2FilesEnum := enum.EEnvironmentVariable.EnableAzFilesProactiveStats().Get()
