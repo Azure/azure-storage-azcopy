@@ -152,6 +152,33 @@ func TestJobEnumerationScopeAccountsAzureBlobRequests(t *testing.T) {
 	}
 }
 
+func TestSingleResourceEnumerationUsesTargetSide(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer server.Close()
+
+	accounting := common.NewRateLimitAccounting()
+	ctx := common.WithRateLimitAccounting(context.Background(), accounting)
+	ctx = withEnumerationRateLimiting(ctx, common.JobID{}, rateLimitEnumerationTarget{
+		rateLimitTestResource(t, server.URL+"/acct/container", common.ELocation.Blob()),
+		common.ELocation.Blob(),
+		common.RateLimitTarget,
+	})
+	options := &container.ClientOptions{ClientOptions: ste.NewClientOptions(policy.RetryOptions{MaxRetries: -1},
+		policy.TelemetryOptions{}, nil, ste.LogOptions{}, nil, nil)}
+	client, err := container.NewClientWithNoCredential(server.URL+"/acct/container", options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.GetProperties(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	key := enumerationOpsKey(common.RateLimitEndpointIdentity(server.URL), common.RateLimitTarget, common.RateLimitWorkOps, "")
+	if got := accounting.WorkSnapshot()[key]; got.OfferedUnits != 1 || got.GoodputUnits != 1 {
+		t.Errorf("single-resource enumeration ops: got %+v, want 1 offered and goodput", got)
+	}
+}
+
 func TestBlobEnumerationOperationLabels(t *testing.T) {
 	scope := rateLimitEnumerationScope{endpoints: []rateLimitEnumerationEndpoint{{
 		side: common.RateLimitSource, provider: common.RateLimitProviderAzureBlob, host: "acct.blob.core.windows.net",
