@@ -23,6 +23,7 @@ package azcopy
 import (
 	"context"
 	"encoding/xml"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -34,10 +35,97 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
 	"github.com/Azure/azure-storage-azcopy/v10/common"
+	"github.com/Azure/azure-storage-azcopy/v10/common/enum"
 	"github.com/Azure/azure-storage-azcopy/v10/traverser"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSyncHNSContainerRootACL(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Last-Modified", "Sun, 13 Sep 2020 12:26:40 GMT")
+			w.Header().Set("ETag", `"0x1"`)
+			w.Header().Set("x-ms-blob-type", "BlockBlob")
+			if !strings.HasSuffix(r.URL.Path, "/file.txt") {
+				w.Header().Set("x-ms-meta-hdi_isfolder", "true")
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>%sunchanged.txt</Name><Properties><Last-Modified>Sun, 13 Sep 2020 12:26:40 GMT</Last-Modified><Etag>"0x1"</Etag><Content-Length>1</Content-Length><BlobType>BlockBlob</BlobType></Properties></Blob></Blobs><NextMarker/></EnumerationResults>`,
+			r.URL.Query().Get("prefix"))
+	}))
+	defer server.Close()
+	endpoint := strings.Replace(server.URL, "127.0.0.1", "localhost", 1)
+	client, err := service.NewClientWithNoCredential(endpoint, nil)
+	require.NoError(t, err)
+	serviceClient := common.NewServiceClient(client, nil, nil)
+
+	for _, tc := range []struct {
+		name        string
+		path        string
+		includeRoot bool
+		fromTo      common.FromTo
+		permissions common.PreservePermissionsOption
+		want        int
+		dispatchErr bool
+	}{
+		{"container", "", true, common.EFromTo.BlobFSBlobFS(), common.EPreservePermissionsOption.ACLsOnly(), 1, false},
+		{"excluded-root", "", false, common.EFromTo.BlobFSBlobFS(), common.EPreservePermissionsOption.ACLsOnly(), 0, false},
+		{"subdirectory", "sub/", true, common.EFromTo.BlobFSBlobFS(), common.EPreservePermissionsOption.ACLsOnly(), 0, false},
+		{"encoded-subdirectory", "%23%25/", true, common.EFromTo.BlobFSBlobFS(), common.EPreservePermissionsOption.ACLsOnly(), 0, false},
+		{"single-file", "file.txt", true, common.EFromTo.BlobFSBlobFS(), common.EPreservePermissionsOption.ACLsOnly(), 0, false},
+		{"fns", "", true, common.EFromTo.BlobBlob(), common.EPreservePermissionsOption.None(), 0, false},
+		{"dispatch-failure", "", true, common.EFromTo.BlobFSBlobFS(), common.EPreservePermissionsOption.ACLsOnly(), 1, true},
+	} {
+		for _, sourceFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/sourceFirst=%t", tc.name, sourceFirst), func(t *testing.T) {
+				var transfers []common.CopyTransfer
+				executor := &syncExecutor{
+					opts: &cookedSyncOptions{
+						source:              common.ResourceString{Value: endpoint + "/source/" + tc.path},
+						destination:         common.ResourceString{Value: endpoint + "/target/" + tc.path},
+						fromTo:              tc.fromTo,
+						recursive:           true,
+						includeRoot:         tc.includeRoot,
+						preservePermissions: tc.permissions,
+						useSyncOrchestrator: sourceFirst,
+						dryrun:              true,
+						dryrunJobPartOrderHandler: func(request common.CopyJobPartOrderRequest) common.CopyJobPartOrderResponse {
+							transfers = append(transfers, request.Transfers.List...)
+							if tc.dispatchErr {
+								return common.CopyJobPartOrderResponse{ErrorMsg: "dispatch failed"}
+							}
+							return common.CopyJobPartOrderResponse{JobStarted: true}
+						},
+					},
+					srp: &remoteProvider{
+						srcServiceClient: serviceClient,
+						dstServiceClient: serviceClient,
+						srcCredType:      enum.ECredentialType.Anonymous(),
+						dstCredType:      enum.ECredentialType.Anonymous(),
+					},
+					spt: newSyncProgressTracker(common.NewJobID(), nil, tc.fromTo),
+				}
+				enumerator, err := executor.initSyncEnumerator(context.Background(), common.LogInfo, nil)
+				require.NoError(t, err)
+				err = enumerator.Enumerate()
+				if tc.dispatchErr {
+					require.ErrorContains(t, err, "dispatch failed")
+				} else {
+					require.NoError(t, err)
+				}
+				require.Len(t, transfers, tc.want)
+				if tc.want != 0 {
+					require.Equal(t, common.EEntityType.Folder(), transfers[0].EntityType)
+					require.Empty(t, transfers[0].Source)
+					require.Empty(t, transfers[0].Destination)
+				}
+			})
+		}
+	}
+}
 
 func TestBlobDeleterLiteralPaths(t *testing.T) {
 	for _, tc := range []struct {
