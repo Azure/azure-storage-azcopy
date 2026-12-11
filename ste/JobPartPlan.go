@@ -14,7 +14,7 @@ import (
 // dataSchemaVersion defines the data schema version of JobPart order files supported by
 // current version of azcopy
 // To be Incremented every time when we release azcopy with changed dataSchema
-const DataSchemaVersion common.Version = 19
+const DataSchemaVersion common.Version = 21
 
 const (
 	CustomHeaderMaxBytes  = 256
@@ -82,6 +82,8 @@ type JobPartPlanHeader struct {
 	PreservePermissions     common.PreservePermissionsOption
 	PreserveInfo            bool
 	PreservePOSIXProperties bool
+	// PosixPropertiesStyle represents whether to use 'standard' or 'amlfs' style posix properties
+	PosixPropertiesStyle common.PosixPropertiesStyle
 	// S2SGetPropertiesInBackend represents whether to enable get S3 objects' or Azure files' properties during s2s copy in backend.
 	S2SGetPropertiesInBackend bool
 	// S2SSourceChangeValidation represents whether user wants to check if source has changed after enumerating.
@@ -109,6 +111,8 @@ type JobPartPlanHeader struct {
 	PermanentDeleteOption common.PermanentDeleteOption
 
 	RehydratePriority common.RehydratePriorityType
+
+	SymlinkHandling common.SymlinkHandlingType
 }
 
 // Status returns the job status stored in JobPartPlanHeader in thread-safe manner
@@ -146,10 +150,10 @@ func (jpph *JobPartPlanHeader) Transfer(transferIndex uint32) *JobPartPlanTransf
 // CommandString returns the command string given by user when job was created
 func (jpph *JobPartPlanHeader) CommandString() string {
 	// Calculate the start address of the command string
-	start := uintptr(unsafe.Pointer(jpph)) + unsafe.Sizeof(*jpph)
+	start := unsafe.Add(unsafe.Pointer(jpph), int(unsafe.Sizeof(*jpph)))
 
 	// Create a slice from the calculated start address
-	commandSlice := unsafe.Slice((*byte)(unsafe.Pointer(start)), int(jpph.CommandStringLength))
+	commandSlice := unsafe.Slice((*byte)(start), int(jpph.CommandStringLength))
 	return string(commandSlice)
 }
 
