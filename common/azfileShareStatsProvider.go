@@ -3,6 +3,7 @@ package common
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +20,28 @@ import (
 
 // Refresh the poll token once it has less than this left, matching ste.sourceAuthPolicy.
 const shareStatsMinTokenValidDuration = 5 * time.Minute
+
+var ErrShareStatsUnsupported = errors.New("Azure Files GetShareStats is not supported for this share")
+
+type ShareStatsHTTPError struct {
+	StatusCode int
+	ErrorCode  string
+	Body       string
+}
+
+func (e *ShareStatsHTTPError) Error() string {
+	return fmt.Sprintf("GetShareStats returned status %d (code %q): %s", e.StatusCode, e.ErrorCode, e.Body)
+}
+
+func (e *ShareStatsHTTPError) Is(target error) bool {
+	if target != ErrShareStatsUnsupported {
+		return false
+	}
+	codeAndBody := strings.ToLower(e.ErrorCode + " " + e.Body)
+	return strings.Contains(codeAndBody, "not supported") ||
+		strings.Contains(codeAndBody, "notsupported") ||
+		strings.Contains(codeAndBody, "unsupported")
+}
 
 // ShareStatsProvider fetches throttling statistics from the Azure Files GetShareStats API.
 // It issues a raw HTTP GET with x-ms-file-return-throttling-stats: true,
@@ -71,7 +94,7 @@ func (p *ShareStatsProvider) FetchStats(ctx context.Context) (*ShareStatsRespons
 	}
 
 	// Required headers
-	req.Header.Set("x-ms-file-return-throttling-stats", "true")	
+	req.Header.Set("x-ms-file-return-throttling-stats", "true")
 	req.Header.Set("x-ms-version", enum.EEnvironmentVariable.DefaultServiceApiVersion().Get())
 	req.Header.Set("x-ms-date", time.Now().UTC().Format(http.TimeFormat))
 
@@ -95,8 +118,17 @@ func (p *ShareStatsProvider) FetchStats(ctx context.Context) (*ShareStatsRespons
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		LogToJobLogWithPrefix(fmt.Sprintf("[sharestats] GetShareStats returned status %d: %s", resp.StatusCode, string(body)), LogError)
-		return nil, fmt.Errorf("GetShareStats returned status %d: %s", resp.StatusCode, string(body))
+		httpErr := &ShareStatsHTTPError{
+			StatusCode: resp.StatusCode,
+			ErrorCode:  resp.Header.Get("x-ms-error-code"),
+			Body:       string(body),
+		}
+		level := LogError
+		if errors.Is(httpErr, ErrShareStatsUnsupported) {
+			level = LogInfo
+		}
+		LogToJobLogWithPrefix(fmt.Sprintf("[sharestats] %v", httpErr), level)
+		return nil, httpErr
 	}
 
 	bodyBytes, err := io.ReadAll(resp.Body)

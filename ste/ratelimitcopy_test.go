@@ -22,6 +22,7 @@ package ste
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -39,6 +40,25 @@ import (
 	minio "github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
+
+type errorIOPacer struct{ err error }
+
+func (p errorIOPacer) AcquireIO(context.Context, int64, int64) error { return p.err }
+
+func TestRateLimitTokenBucketPacerObservedRates(t *testing.T) {
+	pacer := NewRateLimitTokenBucketPacer(0, 0)
+	defer pacer.Close()
+
+	if err := pacer.AcquireIO(context.Background(), 20*1024*1024, 400); err != nil {
+		t.Fatal(err)
+	}
+	if got := pacer.ObservedBandwidthRate(); got <= 0 {
+		t.Fatalf("expected positive observed bandwidth rate, got %d", got)
+	}
+	if got := pacer.ObservedIOPSRate(); got <= 0 {
+		t.Fatalf("expected positive observed IOPS rate, got %d", got)
+	}
+}
 
 func TestDualPacer_IopsBurstCapacity(t *testing.T) {
 	const target int64 = 5000
@@ -190,6 +210,82 @@ func TestShareScopedPacer_NilShareReturnsGlobal(t *testing.T) {
 	defer func() { _ = global.Close() }()
 	if p := newShareScopedPacer(global, nil); p != pacer(global) {
 		t.Fatal("expected the global pacer to be returned unchanged when share is nil")
+	}
+}
+
+func TestPacerAcquireFileCopyRangeChargesBothSharesAndGlobalOnce(t *testing.T) {
+	const bytes = 100
+	global := NewTokenBucketPacer(1024*1024, 0)
+	defer func() { _ = global.Close() }()
+	sourceShare := NewRateLimitTokenBucketPacer(1024*1024, 1000)
+	defer func() { _ = sourceShare.Close() }()
+	destinationShare := NewRateLimitTokenBucketPacer(1024*1024, 1000)
+	defer func() { _ = destinationShare.Close() }()
+	destination := newShareScopedPacer(global, destinationShare)
+
+	if err := pacerAcquireFileCopyRange(context.Background(), sourceShare, destination, bytes); err != nil {
+		t.Fatal(err)
+	}
+	if got := sourceShare.GetTotalTraffic(); got != bytes {
+		t.Errorf("source bandwidth: want %d bytes, got %d", bytes, got)
+	}
+	if got := sourceShare.iopsBucket.GetTotalTraffic(); got != 1 {
+		t.Errorf("source IOPS: want 1 op, got %d", got)
+	}
+	if got := destinationShare.GetTotalTraffic(); got != bytes {
+		t.Errorf("destination bandwidth: want %d bytes, got %d", bytes, got)
+	}
+	if got := destinationShare.iopsBucket.GetTotalTraffic(); got != 1 {
+		t.Errorf("destination IOPS: want 1 op, got %d", got)
+	}
+	if got := global.GetTotalTraffic(); got != bytes {
+		t.Errorf("global bandwidth: want one %d-byte reservation, got %d", bytes, got)
+	}
+}
+
+func TestPacerAcquireFileCopyRangeChargesSameShareTwiceButGlobalOnce(t *testing.T) {
+	const bytes = 100
+	global := NewTokenBucketPacer(1024*1024, 0)
+	defer func() { _ = global.Close() }()
+	share := NewRateLimitTokenBucketPacer(1024*1024, 1000)
+	defer func() { _ = share.Close() }()
+	destination := newShareScopedPacer(global, share)
+
+	if err := pacerAcquireFileCopyRange(context.Background(), share, destination, bytes); err != nil {
+		t.Fatal(err)
+	}
+	if got := share.GetTotalTraffic(); got != 2*bytes {
+		t.Errorf("same-share bandwidth: want %d bytes for read and write, got %d", 2*bytes, got)
+	}
+	if got := share.iopsBucket.GetTotalTraffic(); got != 2 {
+		t.Errorf("same-share IOPS: want 2 ops for read and write, got %d", got)
+	}
+	if got := global.GetTotalTraffic(); got != bytes {
+		t.Errorf("global bandwidth: want one %d-byte reservation, got %d", bytes, got)
+	}
+}
+
+func TestPacerAcquireFileCopyRangeStopsAfterSourcePacingError(t *testing.T) {
+	global := NewTokenBucketPacer(1024*1024, 0)
+	defer func() { _ = global.Close() }()
+	destinationShare := NewRateLimitTokenBucketPacer(1024*1024, 1000)
+	defer func() { _ = destinationShare.Close() }()
+	expectedErr := errors.New("source share pacing failed")
+
+	err := pacerAcquireFileCopyRange(
+		context.Background(),
+		errorIOPacer{err: expectedErr},
+		newShareScopedPacer(global, destinationShare),
+		100,
+	)
+	if !errors.Is(err, expectedErr) {
+		t.Fatalf("want source pacing error %v, got %v", expectedErr, err)
+	}
+	if got := global.GetTotalTraffic(); got != 0 {
+		t.Fatalf("global pacer must not be reserved after source pacing fails, got %d bytes", got)
+	}
+	if got := destinationShare.iopsBucket.GetTotalTraffic(); got != 0 {
+		t.Fatalf("destination share must not be charged after source pacing fails, got %d IOPS", got)
 	}
 }
 

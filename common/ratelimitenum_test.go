@@ -84,6 +84,15 @@ type recordingSink struct {
 	iops int64
 }
 
+type observedRecordingSink struct {
+	recordingSink
+	observedBw   int64
+	observedIops int64
+}
+
+func (s *observedRecordingSink) ObservedBandwidthRate() int64 { return s.observedBw }
+func (s *observedRecordingSink) ObservedIOPSRate() int64      { return s.observedIops }
+
 func (r *recordingSink) UpdateTargetBytesPerSecond(v int64) {
 	r.mu.Lock()
 	r.bw = v
@@ -214,6 +223,7 @@ func TestDualResource_ResponseSignalTriggersReactive(t *testing.T) {
 	if _, err := d.Refresh(); err != nil {
 		t.Fatalf("prime: %v", err)
 	}
+
 	if d.Mode() != ModeProactive {
 		t.Fatalf("want proactive after prime, got %s", d.Mode())
 	}
@@ -239,6 +249,169 @@ func TestDualResource_ResponseSignalTriggersReactive(t *testing.T) {
 	// Bandwidth was never throttled and the fast path must not ramp it.
 	if got := d.BandwidthRate(); got != bwLimit {
 		t.Fatalf("bandwidth should stay at proactive share, got %d", got)
+	}
+}
+
+func TestUncappedControllerStartsUnlimitedAndSeedsReactiveRates(t *testing.T) {
+	cfg := DefaultRateLimitConfig()
+	sink := &observedRecordingSink{observedBw: 100 * 1024 * 1024, observedIops: 2000}
+	controller := NewUncappedAzureFilesController(sink, &fakeStatsSource{}, 1, cfg).(*RateLimitController)
+	if controller.Mode() != ModeUncapped {
+		t.Fatalf("want uncapped at startup, got %s", controller.Mode())
+	}
+	if controller.IopsRate() != 0 || controller.BandwidthRate() != 0 {
+		t.Fatalf("uncapped controller must start without pacing, got iops=%d bw=%d",
+			controller.IopsRate(), controller.BandwidthRate())
+	}
+
+	for i := 0; i < cfg.ResponseMinEvents; i++ {
+		controller.HandleResponse(ThrottleUnknown, 0)
+	}
+	if controller.Mode() != ModeReactive {
+		t.Fatalf("want reactive after sustained throttling, got %s", controller.Mode())
+	}
+	if got, want := controller.IopsRate(), sink.observedIops/2; got != want {
+		t.Fatalf("iops target after first decrease: want %d from observed rate, got %d", want, got)
+	}
+	if got, want := controller.BandwidthRate(), sink.observedBw/2; got != want {
+		t.Fatalf("bandwidth target after first decrease: want %d from observed rate, got %d", want, got)
+	}
+}
+
+func TestAzureFilesBandwidthFloorFitsLargestRange(t *testing.T) {
+	cfg := DefaultRateLimitConfig()
+	cfg.MinBandwidth = 1 * 1024 * 1024
+	source := &fakeStatsSource{stats: ResourceStats{
+		BandwidthLimitBytesPerSec: 2 * 1024 * 1024,
+	}}
+	controller := NewAzureFilesController(&recordingSink{}, source, 2, cfg).(*RateLimitController)
+
+	if _, err := controller.Refresh(); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+	if got, want := controller.BandwidthRate(), int64(DefaultAzureFileChunkSize); got < want {
+		t.Fatalf("proactive bandwidth target must fit the largest range: want at least %d, got %d", want, got)
+	}
+
+	for i := 0; i < cfg.ResponseMinEvents; i++ {
+		controller.HandleResponse(ThrottleBandwidth, 0)
+	}
+	if controller.Mode() != ModeReactive {
+		t.Fatalf("want reactive after sustained bandwidth throttling, got %s", controller.Mode())
+	}
+	if got, want := controller.BandwidthRate(), int64(DefaultAzureFileChunkSize); got < want {
+		t.Fatalf("reactive bandwidth target must fit the largest range: want at least %d, got %d", want, got)
+	}
+}
+
+type countingShareStatsSource struct {
+	calls int
+}
+
+func (s *countingShareStatsSource) PollStats() (ResourceStats, error) {
+	s.calls++
+	return ResourceStats{}, nil
+}
+
+func TestUncappedControllerRefreshDoesNotPoll(t *testing.T) {
+	source := &countingShareStatsSource{}
+	controller := NewRateLimitController(&recordingSink{}, source, 1, DefaultRateLimitConfig())
+	controller.UseUncappedMode()
+	for i := 0; i < 3; i++ {
+		if _, err := controller.Refresh(); !errors.Is(err, ErrShareStatsUnsupported) {
+			t.Fatalf("want unsupported stats result, got %v", err)
+		}
+	}
+	controller.SetActiveWorkerCount(2)
+	if source.calls != 0 {
+		t.Fatalf("uncapped controller polled stats %d times", source.calls)
+	}
+	if controller.Mode() != ModeUncapped {
+		t.Fatalf("refresh changed uncapped mode to %s", controller.Mode())
+	}
+}
+
+// An unsupported share has no stats poller, so RecoverWithoutStats must undo a
+// reactive decrease: additive steps while not quiet, then back to uncapped
+// once quiet, all without calling the stats source.
+func TestUncappedControllerRecoversWithoutStats(t *testing.T) {
+	cfg := DefaultRateLimitConfig()
+	clk := newManualTestClock(time.Unix(0, 0))
+	source := &countingShareStatsSource{}
+	sink := &observedRecordingSink{observedBw: 100 * 1024 * 1024, observedIops: 2000}
+	d := newRateLimitControllerWithClock(sink, source, clk, 1, cfg, true)
+	d.UseUncappedMode()
+
+	for i := 0; i < cfg.ResponseMinEvents; i++ {
+		d.HandleResponse(ThrottleUnknown, 0)
+	}
+	if d.Mode() != ModeReactive {
+		t.Fatalf("want reactive after sustained throttling, got %s", d.Mode())
+	}
+	iops, bw := d.IopsRate(), d.BandwidthRate()
+
+	// Still throttling inside the response window: no increase.
+	d.RecoverWithoutStats()
+	if d.IopsRate() != iops || d.BandwidthRate() != bw {
+		t.Fatalf("must not increase while throttling is sustained, got iops=%d bw=%d", d.IopsRate(), d.BandwidthRate())
+	}
+
+	// Window expired but not yet quiet: one additive step per dimension.
+	clk.Advance(cfg.ResponseWindow + time.Second)
+	d.RecoverWithoutStats()
+	if got, want := d.IopsRate(), iops+cfg.IopsStep; got != want {
+		t.Fatalf("iops after recovery step: want %d, got %d", want, got)
+	}
+	if got, want := d.BandwidthRate(), bw+cfg.BandwidthStep; got != want {
+		t.Fatalf("bandwidth after recovery step: want %d, got %d", want, got)
+	}
+	if d.Mode() != ModeReactive {
+		t.Fatalf("want reactive before quiet window, got %s", d.Mode())
+	}
+
+	// Quiet window elapsed: pacing removed, back to uncapped.
+	clk.Advance(cfg.QuietForProactiveReturn)
+	d.RecoverWithoutStats()
+	if d.Mode() != ModeUncapped {
+		t.Fatalf("want uncapped after quiet window, got %s", d.Mode())
+	}
+	if d.IopsRate() != 0 || d.BandwidthRate() != 0 {
+		t.Fatalf("uncapped must not pace, got iops=%d bw=%d", d.IopsRate(), d.BandwidthRate())
+	}
+
+	// Renewed throttling re-seeds from observed rates, not stale targets.
+	for i := 0; i < cfg.ResponseMinEvents; i++ {
+		d.HandleResponse(ThrottleUnknown, 0)
+	}
+	if d.Mode() != ModeReactive || d.IopsRate() != sink.observedIops/2 {
+		t.Fatalf("want reactive re-seeded at %d iops, got mode=%s iops=%d", sink.observedIops/2, d.Mode(), d.IopsRate())
+	}
+
+	// Refresh stays stats-free after leaving uncapped mode.
+	if _, err := d.Refresh(); !errors.Is(err, ErrShareStatsUnsupported) {
+		t.Fatalf("want unsupported from Refresh in reactive mode, got %v", err)
+	}
+	if source.calls != 0 {
+		t.Fatalf("unsupported share polled stats %d times", source.calls)
+	}
+}
+
+func TestRecoverWithoutStatsIgnoresSupportedShares(t *testing.T) {
+	cfg := DefaultRateLimitConfig()
+	clk := newManualTestClock(time.Unix(0, 0))
+	src := &fakeStatsSource{stats: ResourceStats{IopsLimit: 1000, BandwidthLimitBytesPerSec: 100 * 1024 * 1024}}
+	d := newRateLimitControllerWithClock(&recordingSink{}, src, clk, 1, cfg, true)
+	if _, err := d.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < cfg.ResponseMinEvents; i++ {
+		d.HandleResponse(ThrottleIops, 0)
+	}
+	iops := d.IopsRate()
+	clk.Advance(cfg.ResponseWindow + time.Second)
+	d.RecoverWithoutStats()
+	if d.Mode() != ModeReactive || d.IopsRate() != iops {
+		t.Fatalf("supported share must recover only via Refresh, got mode=%s iops=%d", d.Mode(), d.IopsRate())
 	}
 }
 

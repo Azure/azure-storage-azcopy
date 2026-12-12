@@ -62,13 +62,25 @@ func pacerAcquire(ctx context.Context, p pacer, bytes, ops int64) error {
 	return nil
 }
 
+// pacerAcquireFileCopyRange charges a server-side Azure Files range read to the
+// source share, then charges the destination share and global pacer once.
+func pacerAcquireFileCopyRange(ctx context.Context, source common.IOPSPacer, destination pacer, bytes int64) error {
+	if source != nil {
+		if err := source.AcquireIO(ctx, bytes, 1); err != nil {
+			return err
+		}
+	}
+	return pacerAcquire(ctx, destination, bytes, 1)
+}
+
 // sourceSharePacer returns the per-share IOPS pacer for an Azure Files source
 // URL, so reads from the source draw on the same budget the enumeration scan
-// pacer uses. It returns nil when share-scoped pacing is off or the URL is not
-// Azure Files, which callers treat as unlimited.
+// pacer uses. It also meters bytes for server-side range reads. It returns nil
+// when share-scoped pacing is off or the URL is not Azure Files, which callers
+// treat as unlimited.
 func sourceSharePacer(sourceURL string) common.IOPSPacer {
 	if enum.EEnvironmentVariable.EnableAzFilesProactiveStats().Get() != "true" {
 		return nil
-	}	
+	}
 	return common.GetShareScanPacer(sourceURL)
 }

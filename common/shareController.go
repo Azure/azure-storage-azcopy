@@ -22,6 +22,7 @@ package common
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -252,7 +253,7 @@ func getOrCreateShareControl(rawURL string, workers int64) *shareControl {
 	shareControlsMu.Lock()
 
 	if sc, ok := shareControls[shareKey]; ok {
-		shareControlsMu.Unlock()		
+		shareControlsMu.Unlock()
 		return sc
 	}
 
@@ -270,15 +271,26 @@ func getOrCreateShareControl(rawURL string, workers int64) *shareControl {
 	shareControls[shareKey] = sc
 	shareControlsMu.Unlock()
 
-	// Primed before the poller starts, otherwise the pacer sits at its unlimited
-	// (0,0) target until the first tick and the job's opening window is unpaced.
-	if _, err := ctrl.Refresh(); err != nil {
-		traceShare(LogError, "priming poll failed for %s: %v", shareKey, err)
+	// The initial poll is also the capability probe. Unsupported shares start
+	// uncapped and rely on the real-time response path instead of polling forever.
+	_, primeErr := ctrl.Refresh()
+	unsupported := errors.Is(primeErr, ErrShareStatsUnsupported)
+	if unsupported {
+		if fallback, ok := ctrl.(interface{ UseUncappedMode() }); ok {
+			fallback.UseUncappedMode()
+		}
+		traceShare(LogInfo, "GetShareStats unsupported for %s; starting uncapped with reactive throttle control", shareKey)
+	} else if primeErr != nil {
+		traceShare(LogError, "priming poll failed for %s: %v", shareKey, primeErr)
 	}
 	traceShare(LogInfo, "ShareController initialized for %s: mode=%s workers=%d primedRates(%s)",
 		shareKey, ctrl.Mode(), workers, describeRates(ctrl))
 
-	go startShareStatsPoller(ctx, shareKey, ctrl)
+	if unsupported {
+		startShareRecoveryLoop(ctx, shareKey, ctrl)
+	} else {
+		go startShareStatsPoller(ctx, shareKey, ctrl)
+	}
 	return sc
 }
 
@@ -318,6 +330,47 @@ func startShareStatsPoller(ctx context.Context, shareKey string, ctrl ResourceCo
 	}()
 }
 
+// statsFreeRecoverer is implemented by controllers that can recover from
+// reactive mode without polling stats.
+type statsFreeRecoverer interface {
+	RecoverWithoutStats()
+}
+
+// startShareRecoveryLoop drives additive recovery for a share without
+// GetShareStats support. Without it, a reactive decrease triggered by
+// throttling responses would never be undone for the rest of the job.
+func startShareRecoveryLoop(ctx context.Context, shareKey string, ctrl ResourceController) {
+	recoverer, ok := ctrl.(statsFreeRecoverer)
+	if !ok {
+		return
+	}
+	shareControlsWg.Add(1)
+	go func() {
+		defer shareControlsWg.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				traceShare(LogError, "recovery loop for %s stopped after panic: %v", shareKey, r)
+			}
+		}()
+		runShareRecoveryLoop(ctx, shareKey, ctrl, recoverer, GetShareStatsPollInterval)
+	}()
+}
+
+func runShareRecoveryLoop(ctx context.Context, shareKey string, ctrl ResourceController, recoverer statsFreeRecoverer, interval time.Duration) {
+	traceShare(LogDebug, "stats-free recovery loop started for %s (interval=%s)", shareKey, interval)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			recoverer.RecoverWithoutStats()
+			traceShare(LogDebug, "recovery tick for %s: mode=%s rates(%s)", shareKey, ctrl.Mode(), describeRates(ctrl))
+		}
+	}
+}
+
 // StopShareControls cancels every share's poll loop, releases its pacer, and
 // waits for the goroutines to exit. Idempotent.
 func StopShareControls() {
@@ -332,7 +385,7 @@ func StopShareControls() {
 
 	shareControlsWg.Wait()
 	if stopped > 0 {
-		traceShare(LogInfo , "stopped %d share control(s)", stopped)
+		traceShare(LogInfo, "stopped %d share control(s)", stopped)
 	}
 	logTraceOnceSummary()
 }
@@ -379,6 +432,8 @@ func pollShareStats(ctx context.Context, shareKey string, ctrl ResourceControlle
 			tick++
 			backoff, err := ctrl.Refresh()
 			if err != nil {
+				// Support is fixed by the share's SKU and decided by the initial
+				// probe, so any error here is treated as a transient poll failure.
 				consecutiveFailures++
 				// Escalate on the first failure and on every 10th after that: a poll
 				// that always fails leaves the pacer frozen at its primed targets.

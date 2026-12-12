@@ -618,18 +618,14 @@ func newFileTraverser(rawURL string, serviceClient *service.Client, ctx context.
 		scanPacer:                   opts.ScanPacer,
 	}
 
-	// Meter enumeration (metadata) IOPS against the source share's per-share
+	// Meter enumeration (metadata) IOPS against the share's per-share
 	// rate-limit budget, unless a caller supplied an explicit ScanPacer.
 	// GetShareScanPacer returns nil for non-Files URLs, leaving scanning unmetered.
-	// Stats polling only for the source fileshare.
 	statsPoll := enum.EEnvironmentVariable.EnableAzFilesProactiveStats().Get()
 	switch {
 	case statsPoll != "true":
 		common.TraceShareOnce("scan:envoff", common.LogInfo,
 			"enumeration not metered: AZCOPY_AZFILES_STATS_POLL=%q (exact string \"true\" required)", statsPoll)
-	case opts.IsSyncDestination:
-		common.TraceShareOnce("scan:syncdest", common.LogInfo,
-			"enumeration not metered: resource is the sync destination (polling is source-only by design)")
 	case t.scanPacer != nil:
 		common.TraceShareOnce("scan:explicit", common.LogInfo,
 			"enumeration not metered: caller supplied an explicit ScanPacer")
