@@ -11,7 +11,9 @@ input validation, reserved-path exclusions and persisted job configuration.
    the job-relative directory prefix and `source=true`.
 3. Use `NewSelectionSource` and `WrapCopyProcessor` around the existing plan sink.
    The wrapper emits real required ancestor directories before selected files.
-   It does not emit the job root or unrelated empty directories.
+   It includes the directory root once a file is selected; the plan's folder
+   policy still excludes it for explicit contents-only (`/*`) copies. It does
+   not emit unrelated empty directories or the parent of a single-file source.
 4. Check `CheckEnumeration(ctx)` before final-part publication. Read `Counts()`
    for selected/rejected source entries; target traversal and index replay must
    use `source=false`.
@@ -38,7 +40,11 @@ Selected source files cause their real ancestors' supported properties to be
 scheduled even when comparison finds the files already current. Existing
 preservation options and destination capabilities continue to govern the actual
 ACL/metadata transfer. Existing required ancestors may be updated; this can affect
-access to unselected descendants. The source root is excluded. The ancestor set
+access to unselected descendants. Filtered local-source sync also preserves the
+source root unless the source explicitly requests contents-only (`/*`) copying.
+Zero-match selections do not schedule root properties. Local manifest jobs use
+the same lazy root-property scheduling, including when selected files are already
+current at the destination. The ancestor set
 uses memory proportional to unique required ancestors, not all source files.
 
 Filtered Mirror journals selected destination-only **files** to a temporary file.

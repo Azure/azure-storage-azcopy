@@ -147,13 +147,12 @@ func TestSelectionFullOrchestratorLifecycle(t *testing.T) {
 			require.Contains(t, deleted, "target-only/old.csv")
 			require.NotContains(t, deleted, "target-only/keep.txt")
 			require.NotContains(t, deleted, "parent/excluded.txt")
-			require.NotContains(t, ancestors, "")
 			require.NotContains(t, ancestors, "unrelated-empty")
 			if scenario == "zero-selected" {
 				require.Contains(t, deleted, "parent/keep.csv")
 				require.Empty(t, ancestors)
 			} else {
-				require.Equal(t, []string{"parent"}, ancestors)
+				require.Equal(t, []string{"", "parent"}, ancestors)
 				require.NotContains(t, deleted, "parent/keep.csv")
 			}
 			selected, rejected := filter.Counts()

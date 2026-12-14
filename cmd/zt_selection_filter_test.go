@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,7 +41,7 @@ func TestSelectionScopedTraversalAndAncestors(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Equal(t, []string{"keep.csv", "keep.csv"}, files)
-	require.Equal(t, []string{"parent", "parent/nested"}, ancestors)
+	require.Equal(t, []string{"", "parent", "parent/nested"}, ancestors)
 	require.Empty(t, selected.prefix)
 	selectedCount, rejected := selected.Counts()
 	require.Equal(t, uint64(2), selectedCount)
@@ -116,6 +117,69 @@ func TestSelectionAncestorFailureAndNativeFilterIsolation(t *testing.T) {
 	require.Zero(t, rejected)
 }
 
+func TestSelectionRootProperties(t *testing.T) {
+	for _, scenario := range []string{"directory", "single-file", "canceled", "root-error"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			file := filepath.Join(root, "keep.csv")
+			require.NoError(t, os.WriteFile(file, []byte("data"), 0600))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			sourcePath := root
+			if scenario == "single-file" {
+				sourcePath = file
+			}
+			var roots []StoredObject
+			sinkErr := errors.New("root property plan failed")
+			source, err := NewSelectionSource(sourcePath, func(object StoredObject) error {
+				if scenario == "root-error" {
+					return sinkErr
+				}
+				roots = append(roots, object)
+				return nil
+			})
+			require.NoError(t, err)
+			require.Empty(t, roots, "an empty selection must not change the destination root")
+			if scenario == "canceled" {
+				cancel()
+				require.ErrorIs(t, source.PrepareRoot(ctx), context.Canceled)
+				require.Empty(t, roots)
+				return
+			}
+			if scenario == "root-error" {
+				require.ErrorIs(t, source.PrepareAncestors(ctx, "keep.csv"), sinkErr)
+				return
+			}
+			var workers sync.WaitGroup
+			failures := make(chan error, 8)
+			for range 8 {
+				workers.Add(1)
+				go func() {
+					defer workers.Done()
+					failures <- source.PrepareAncestors(ctx, "keep.csv")
+				}()
+			}
+			workers.Wait()
+			close(failures)
+			for err := range failures {
+				require.NoError(t, err)
+			}
+			if scenario == "single-file" {
+				require.Empty(t, roots, "a single-file job must not copy its containing directory ACL")
+				return
+			}
+			require.Len(t, roots, 1, "concurrent direct-child matches must schedule the root once")
+			require.True(t, roots[0].isSourceRootFolder())
+			_, included := roots[0].ToNewCopyTransfer(false, "", "", false,
+				common.EFolderPropertiesOption.AllFolders(), common.ESymlinkHandlingType.Skip(), common.EHardlinkHandlingType.Follow())
+			require.True(t, included)
+			_, included = roots[0].ToNewCopyTransfer(false, "", "", false,
+				common.EFolderPropertiesOption.AllFoldersExceptRoot(), common.ESymlinkHandlingType.Skip(), common.EHardlinkHandlingType.Follow())
+			require.False(t, included, "explicit contents-only jobs must still exclude the root")
+		})
+	}
+}
+
 func TestSelectionSyncUsesSameDomainAndPreservesCurrentFileAncestors(t *testing.T) {
 	ctx := context.Background()
 	src, dst := t.TempDir(), t.TempDir()
@@ -163,7 +227,7 @@ func TestSelectionSyncUsesSameDomainAndPreservesCurrentFileAncestors(t *testing.
 		finalize:         state.flushDeletions,
 	}
 	require.NoError(t, enumerator.Enumerate())
-	require.Equal(t, []string{"parent"}, ancestors, "preserve required ancestor even though file is current")
+	require.Equal(t, []string{"", "parent"}, ancestors, "preserve root and required ancestor even though file is current")
 	require.Equal(t, []string{"target-only/extra.csv"}, deletes)
 	require.Empty(t, copies)
 	selected, rejected := filter.Counts()

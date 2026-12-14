@@ -129,6 +129,13 @@ func (cca *cookedSyncCmdArgs) newManifestSyncEnumerator(ctx context.Context, opt
 		SyncOrchOptions:         options.SyncOrchOptions,
 	}
 	scheduler := newSyncTransferProcessor(cca, NumOfFilesPerDispatchJobPart, fpo, template)
+	var rootProperties *SelectionSource
+	if cca.fromTo.From() == common.ELocation.Local() && fpo == common.EFolderPropertiesOption.AllFolders() {
+		rootProperties, err = NewSelectionSource(cca.source.ValueLocal(), scheduler.scheduleTransfer)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &syncEnumerator{
 		ctp: scheduler,
 		manifestEnumerate: func() error {
@@ -143,6 +150,12 @@ func (cca *cookedSyncCmdArgs) newManifestSyncEnumerator(ctx context.Context, opt
 				if err := runCtx.Err(); err != nil {
 					consumeErr = err
 					return err
+				}
+				if rootProperties != nil {
+					consumeErr = rootProperties.PrepareRoot(runCtx)
+					if consumeErr != nil {
+						return consumeErr
+					}
 				}
 				consumeErr = CompareManifestObjects(pair, comparison, scheduler.scheduleCopyTransfer)
 				return consumeErr

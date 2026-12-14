@@ -105,9 +105,10 @@ func hasSelectionFilter(filters []ObjectFilter) bool {
 }
 
 // SelectionSource emits properties only for real ancestors of selected source files.
-// The destination root and unrelated empty directories are deliberately excluded.
+// The plan's folder-property policy controls whether the source root is transferred.
 type SelectionSource struct {
 	root       string
+	rootIsDir  bool
 	mu         sync.Mutex
 	emitted    map[string]bool
 	parentSink objectProcessor
@@ -126,7 +127,37 @@ func NewSelectionSource(root string, parentSink func(StoredObject) error) (*Sele
 	if !info.IsDir() {
 		root = filepath.Dir(root)
 	}
-	return &SelectionSource{root: root, emitted: make(map[string]bool), parentSink: parentSink}, nil
+	return &SelectionSource{root: root, rootIsDir: info.IsDir(), emitted: make(map[string]bool), parentSink: parentSink}, nil
+}
+
+// PrepareRoot preserves the directory root once something in its scope is selected.
+func (s *SelectionSource) PrepareRoot(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.prepareRoot(ctx)
+}
+
+func (s *SelectionSource) prepareRoot(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !s.rootIsDir || s.emitted[""] {
+		return nil
+	}
+	info, err := os.Stat(s.root)
+	if err != nil {
+		return fmt.Errorf("read selected source root: %w", err)
+	}
+	if !info.IsDir() {
+		return errors.New("selected source root is no longer a directory")
+	}
+	object := newStoredObject(nil, "", "", common.EEntityType.Folder(),
+		info.ModTime(), 0, noContentProps, noBlobProps, noMetadata, "")
+	if err := s.parentSink(object); err != nil {
+		return fmt.Errorf("schedule selected source root: %w", err)
+	}
+	s.emitted[""] = true
+	return nil
 }
 
 func (s *SelectionSource) PrepareAncestors(ctx context.Context, relativePath string) error {
@@ -139,6 +170,9 @@ func (s *SelectionSource) PrepareAncestors(ctx context.Context, relativePath str
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.prepareRoot(ctx); err != nil {
+		return err
+	}
 	parent := path.Dir(relativePath)
 	var pending []string
 	for parent != "." && parent != "" {

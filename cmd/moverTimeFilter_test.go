@@ -62,7 +62,7 @@ func TestMoverTimeFilterCombinedMembershipPrecedesAncestors(t *testing.T) {
 				}, ScopeSelectionFilters([]ObjectFilter{rules}, directory, true)))
 			}
 			require.Equal(t, []string{"parent/keep.csv"}, files)
-			require.Equal(t, []string{"parent"}, parents)
+			require.Equal(t, []string{"", "parent"}, parents)
 			require.Equal(t, SourceSelectionStats{SelectedFiles: 1, ExcludedByPattern: 1, ExcludedByTime: 1}, timeSelection.Stats())
 			selected, excluded := rules.Counts()
 			require.Equal(t, uint64(1), selected)

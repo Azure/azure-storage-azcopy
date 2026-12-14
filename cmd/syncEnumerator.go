@@ -356,12 +356,17 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 	// decide our folder transfer strategy
 	// sync always acts like stripTopDir=true, but if we intend to persist the root, we must tell NewFolderPropertyOption stripTopDir=false.
 	folderFilters := filters
+	includeRoot := cca.includeRoot
 	if enumeratorOptions.Selection != nil {
 		// SelectionSource schedules only required ancestors, so file-focused
 		// filters must not disable those property transfers.
 		folderFilters = nil
 	}
-	fpo, folderMessage := NewFolderPropertyOption(cca.fromTo, cca.recursive, !cca.includeRoot, folderFilters, cca.preserveInfo, cca.preservePermissions.IsTruthy(), false, strings.EqualFold(cca.destination.Value, common.Dev_Null), cca.includeDirectoryStubs)
+	if cca.fromTo.From() == common.ELocation.Local() && !cca.stripTopDir &&
+		(enumeratorOptions.Selection != nil || enumeratorOptions.Manifest != nil) {
+		includeRoot = true
+	}
+	fpo, folderMessage := NewFolderPropertyOption(cca.fromTo, cca.recursive, !includeRoot, folderFilters, cca.preserveInfo, cca.preservePermissions.IsTruthy(), false, strings.EqualFold(cca.destination.Value, common.Dev_Null), cca.includeDirectoryStubs)
 	if !cca.dryrunMode {
 		glcm.Info(folderMessage)
 	}
