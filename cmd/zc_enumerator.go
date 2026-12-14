@@ -424,8 +424,8 @@ type InitResourceTraverserOptions struct {
 	IncrementNotTransferred enumerationCounterFunc
 
 	// IsSyncDestination indicates this traverser targets the destination side of a job.
-	// Used to return specific not-found errors that the sync orchestrator handles gracefully,
-	// and to keep per-share throttling stats polling on the source share only.
+	// Used to return specific not-found errors that the sync orchestrator handles gracefully
+	// and to attribute enumeration rate limiting to the destination.
 	IsSyncDestination bool
 
 	// SuppressCrawlStats avoids per-directory diagnostics when an outer sync crawler reports them.

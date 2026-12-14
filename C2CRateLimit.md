@@ -1317,7 +1317,7 @@ The target side, Mode A / Mode B, AdaptiveCap, sample pooling, joins and leaves,
 
 ## 19. AzureFiles→AzureFiles: Source and Destination Share Stats
 
-> **Implementation status: Stages 1–2 implemented behind `AZCOPY_AZFILES_STATS_POLL=true`.** File-to-File jobs initialize source and destination share controls before enumeration. A successful `GetShareStats` response with a throttling-stats block enables proactive polling; an explicit unsupported response or a successful response without that block starts the share uncapped and relies on reactive throttle feedback, with stats-free recovery after throttling. Each server-side range charges source and destination share bandwidth/IOPS; the global `--cap-mbps` reservation is charged once. If source and destination are the same share, that share is charged for both operations. Destination-only pacing for OnPrem→AzureFiles is not active. Poll staggering and end-to-end simulator coverage remain deferred.
+> **Implementation status: File-to-File share pacing is enabled by `AZCOPY_AZFILES_STATS_POLL=true`.** Each share with supported `GetShareStats` polls proactively; unsupported shares start uncapped and recover from reactive throttling without polling. Each server-side range charges both shares and the global `--cap-mbps` cap once. Destination create and metadata attempts use the destination IOPS bucket. Source-side response feedback requires explicit copy-source status. Destination-only upload pacing for OnPrem→AzureFiles and end-to-end simulator coverage remain deferred.
 
 The proposed design keeps the proactive/reactive dual-bucket control of V4 §5.9 (Appendix A.2), but uses `GetShareStats` results from **both** the source and destination shares. A copy reads from the source share and writes to the destination share, and either share can be the binding limit. Where this section and Appendix A.2, A.4, or A.8 differ, this section governs the proposed design.
 
@@ -1325,7 +1325,7 @@ The proposed design keeps the proactive/reactive dual-bucket control of V4 §5.9
 - Cache an unsupported `GetShareStats` result for the lifetime of the share stats source. Support is fixed by the share's SKU, so the initial probe decides it for the whole job; a supported share is never downgraded by a later poll error, which is treated as transient. Unsupported shares never poll again: controller refreshes skip polling in both uncapped and reactive mode. Transient failures are not cached as unsupported.
 - **Recovery without stats:** an unsupported share runs a stats-free recovery tick every `GetShareStatsPollInterval` instead of a poller. While reactive and not currently throttled, each tick raises the IOPS and bandwidth targets by the fixed fallback steps (`IopsStep`, `BandwidthStep`). After `QuietForProactiveReturn` with no throttle on either resource, pacing is removed and the share returns to uncapped. Renewed sustained throttling halves from the observed pacer rate again.
 - **Range-sized bandwidth floor:** Azure Files controllers enforce a 4 MiB/s minimum bandwidth target, matching the largest range chunk. This applies to positive proactive allocations as well as reactive AIMD, so a full-size range can acquire tokens. When a reported per-worker allocation is below 4 MiB/s, this floor intentionally permits a higher target; a zero (unlimited) reported bandwidth remains uncapped.
-- Poll `GetShareStats` on the source share and on the destination share every `GetShareStatsPollInterval` (30 s). Stagger the two polls by half an interval, plus jitter, so they don't land on the same tick.
+- Probe both shares immediately. Subsequent `GetShareStats` polls run every `GetShareStatsPollInterval` (30 s) on a shared schedule. A destination-only share's slot is offset by half an interval plus up to two seconds of jitter. A share used on both sides keeps one poller.
 - Each worker keeps separate previous-counter values per share and computes per-poll deltas per share, as in V4 §5.9.3.
 - **Credentials:** each poll uses that share's own credential (source credential for the source share, destination credential for the destination share). Both must allow `GetShareStats`.
 - **Snapshots:** if the source is a share snapshot, poll the live source share. `GetShareStats` doesn't accept a snapshot, and the limits belong to the live share.
@@ -1341,44 +1341,25 @@ A copy uses source-share egress and IOPS, and destination-share ingress and IOPS
 | Destination | `IopsThrottledRequestCount` delta | IOPS controller |
 | Destination | `IngressThrottledBytes` delta | Bandwidth controller |
 
-Source `IngressThrottledBytes` and destination `EgressThrottledBytes` aren't used by this copy; record them for reporting only. Every throttle event carries its side (`src` or `dst`) for reporting and alerts.
+Only the counter for the share's role drives its bandwidth controller. A share used on both sides uses both deltas; adding a role does not count historical throttling. Both counters are logged for diagnostics.
 
 ### 19.3 Proactive mode: limits from both shares
-The proactive equal share uses the stricter of the two shares for each dimension:
+Each share has its own bandwidth and IOPS buckets. Its proactive targets come from its latest limits divided by the active worker count (one in the current wiring), subject to the range-sized bandwidth floor. A zero limit leaves that dimension unlimited. A copy range must pass both budgets, so the tighter share bounds it without imposing its rate on metadata requests to the other share. `BurstIopsAvailable` is transient headroom, not a steady-state baseline (V4 §5.9.3).
 
-$$
-effectiveIopsLimit = \min(srcIopsLimit, dstIopsLimit)
-$$
-
-$$
-effectiveBandwidthLimit = \min(srcBandwidthLimitMiBps, dstBandwidthLimitMiBps) \times 1024 \times 1024 \text{ (bytes/s)}
-$$
-
-$$
-workerIopsShare = \frac{effectiveIopsLimit}{activeWorkerCount}, \quad workerBandwidthShare = \frac{effectiveBandwidthLimit}{activeWorkerCount}
-$$
-
-- A limit of 0 (unlimited) on one share means that share doesn't constrain the dimension; use the other share's limit. If both are 0, the dimension is unlimited.
-- `BurstIopsAvailable` on either share is transient headroom, not a steady-state baseline (V4 §5.9.3).
-- Recompute the effective limits after every poll of either share.
-
-**Operation accounting.** The two local buckets stay the same (one IOPS, one bandwidth), with their rates taken from the effective limits above:
+**Operation accounting:**
 
 | Operation | Share(s) charged by the service | Bandwidth bucket | IOPS bucket |
 |---|---|---|---|
-| `PutRangeFromURL` (data) | Source read and destination write | `size` bytes | 1 op |
+| `PutRangeFromURL` (data) | Source read and destination write | `size` bytes per side | 1 op per side |
 | `GetProperties` (source metadata) | Source | 0 | 1 op |
-| Destination metadata and create calls (for example create file, set properties, set metadata) | Destination | 0 | 1 op |
+| Destination metadata and create calls (for example create file, set properties, set metadata) | Destination | 0 | 1 op per attempt, including SDK retries |
 
-One IOPS token per range is enough, because each share sees one transaction per range and the bucket rate is already the stricter share's limit.
+Each range takes one global bandwidth reservation. Range reservations are made before the SDK call, not repeated on its internal retries. If the source and destination are the same share, its buckets are charged twice. Failure cleanup can still run without waiting for destination metadata admission.
 
 ### 19.4 Reactive mode and return to proactive
-- **Enter reactive:** when either share reports a new throttle delta for a dimension (§19.2), that dimension's controller enters reactive mode. IOPS and bandwidth stay independent, as in V4 §5.9.4.
-- **Decrease:** apply V4 §5.9.4's multiplicative decrease once per poll interval per dimension, even if both shares report a delta in the same interval. Don't decrease twice for one interval.
-- **First-detection seed:** seed from half of the effective limit (§19.3), not the source share's limit.
-- **Additive increase:** cap the increase at the effective limit (the stricter share), not the source share's limit.
-- **Return to proactive:** only when **both** shares report no new deltas on **both** dimensions for `QuietForProactiveReturn` (60 s). Then adopt the proactive equal-share rates from the effective limits.
-- **Real-time responses:** 429/503 responses on the per-request path are attributed to the share that returned them. A destination error comes directly on the `PutRangeFromURL` response; a source error may come wrapped in a copy-source failure. Both feed the same IOPS or bandwidth controller.
+- **Enter reactive:** a new throttle delta (§19.2) or sustained HTTP throttling lowers the affected share's target for that dimension. IOPS and bandwidth decrease independently; a burst of feedback inside one congestion window is debounced.
+- **Seed and recover:** seed at half of that share's reported limit (or its observed reservation rate when there is no limit), subject to the floor. Recovery is additive toward that share's limit. A supported share returns to its proactive targets after both dimensions are quiet for `QuietForProactiveReturn` (60 s). An unsupported share returns to uncapped.
+- **Real-time responses:** direct 429/503 responses feed the request share's controller. For `PutRangeFromURL`, an explicit 429/503 `CopySourceStatusCode` from the error body or response header feeds the source share, even if the outer status is not a throttle. An identified copy-source failure without a throttle status is not charged to the destination's throttle detector. A successful range provides a response sample for both shares (one sample for a same-share range).
 
 ### 19.5 Edge cases
 | Case | Handling |
@@ -1395,8 +1376,8 @@ OnPrem→AzureFiles uses the same mechanism with only the destination share: `Io
 ### 19.7 Configuration and metrics
 | Parameter | Default | Description |
 |---|---|---|
-| `GetShareStatsPollInterval` | 30 s | Poll interval for each share; source and destination polls are staggered by half an interval plus jitter |
-| `AzureFilesShareStatsSides` | `Both` | `Both` (default) or `Source` (previous behavior, for rollout and fallback) |
+| `GetShareStatsPollInterval` | 30 s | Poll interval for each share; the recurring destination-only poller has a half-interval offset plus jitter |
+| `AzureFilesShareStatsSides` | Not implemented | Proposed `Both` or `Source` rollout control |
 
 Other AzureFiles settings are unchanged (Appendix A.8).
 

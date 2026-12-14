@@ -82,5 +82,5 @@ func sourceSharePacer(sourceURL string) common.IOPSPacer {
 	if enum.EEnvironmentVariable.EnableAzFilesProactiveStats().Get() != "true" {
 		return nil
 	}
-	return common.GetShareScanPacer(sourceURL)
+	return common.GetShareScanPacer(sourceURL, common.RateLimitSource)
 }

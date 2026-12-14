@@ -632,7 +632,8 @@ func newFileTraverser(rawURL string, serviceClient *service.Client, ctx context.
 	default:
 		// Not logged here: a traverser is built per directory, and the share controller
 		// already traces whether the control was created or reused.
-		t.scanPacer = common.GetShareScanPacer(rawURL)
+		side, _ := ctx.Value(rateLimitEnumerationSideKey{}).(common.RateLimitSide)
+		t.scanPacer = common.GetShareScanPacer(rawURL, side)
 	}
 
 	t.skipRootProperties = UseSyncOrchestrator && !t.recursive

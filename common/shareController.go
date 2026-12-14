@@ -24,6 +24,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +36,15 @@ import (
 // GetShareStatsPollInterval is how often each per-share controller polls the
 // authoritative GetShareStats signal.
 const GetShareStatsPollInterval = 30 * time.Second
+
+var shareStatsPollEpoch = time.Now()
+
+type shareStatsTraffic uint32
+
+const (
+	shareStatsReads shareStatsTraffic = 1 << iota
+	shareStatsWrites
+)
 
 // SharePacer is everything a per-share limiter must be: the RateLimitSink the
 // controller drives, the IOPSPacer callers acquire from, and a Closer. The ste
@@ -161,6 +171,13 @@ type shareControl struct {
 	pacer SharePacer
 	ctrl  ResourceController
 	stop  context.CancelFunc
+	stats ResourceStatsSource
+}
+
+func (s *shareControl) addTraffic(traffic shareStatsTraffic) {
+	if stats, ok := s.stats.(interface{ addTraffic(shareStatsTraffic) }); ok {
+		stats.addTraffic(traffic)
+	}
 }
 
 // ControllerFactory builds the per-resource ResourceController for a resource
@@ -242,7 +259,7 @@ func GetShareCredential(shareKey string) azcore.TokenCredential {
 // share key and the SAS-bearing share URL are derived from rawURL. workers is
 // the equal-share denominator used in proactive mode. Returns nil for non-Files
 // URLs so callers can fall back to their default pacer unchanged.
-func getOrCreateShareControl(rawURL string, workers int64) *shareControl {
+func getOrCreateShareControl(rawURL string, workers int64, traffic shareStatsTraffic) *shareControl {
 	shareKey, reason := classifyShareKey(rawURL)
 	if shareKey == "" {
 		// The job logger redacts SAS, so rawURL is safe to include here.
@@ -253,6 +270,7 @@ func getOrCreateShareControl(rawURL string, workers int64) *shareControl {
 	shareControlsMu.Lock()
 
 	if sc, ok := shareControls[shareKey]; ok {
+		sc.addTraffic(traffic)
 		shareControlsMu.Unlock()
 		return sc
 	}
@@ -267,7 +285,8 @@ func getOrCreateShareControl(rawURL string, workers int64) *shareControl {
 	traceWiringOnce(pacer, statsSource, shareKey)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	sc := &shareControl{pacer: pacer, ctrl: ctrl, stop: cancel}
+	sc := &shareControl{pacer: pacer, ctrl: ctrl, stop: cancel, stats: statsSource}
+	sc.addTraffic(traffic)
 	shareControls[shareKey] = sc
 	shareControlsMu.Unlock()
 
@@ -289,7 +308,7 @@ func getOrCreateShareControl(rawURL string, workers int64) *shareControl {
 	if unsupported {
 		startShareRecoveryLoop(ctx, shareKey, ctrl)
 	} else {
-		go startShareStatsPoller(ctx, shareKey, ctrl)
+		startShareStatsPoller(ctx, shareKey, ctrl, traffic)
 	}
 	return sc
 }
@@ -317,7 +336,7 @@ func ternaryStr(cond bool, yes, no string) string {
 
 // startShareStatsPoller runs the share's poll loop on a tracked goroutine. A
 // panic is contained to this share rather than taking down the process.
-func startShareStatsPoller(ctx context.Context, shareKey string, ctrl ResourceController) {
+func startShareStatsPoller(ctx context.Context, shareKey string, ctrl ResourceController, traffic shareStatsTraffic) {
 	shareControlsWg.Add(1)
 	go func() {
 		defer shareControlsWg.Done()
@@ -326,7 +345,11 @@ func startShareStatsPoller(ctx context.Context, shareKey string, ctrl ResourceCo
 				traceShare(LogError, "poll loop for %s stopped after panic, this share will never update again: %v", shareKey, r)
 			}
 		}()
-		pollShareStats(ctx, shareKey, ctrl)
+		var offset time.Duration
+		if traffic == shareStatsWrites {
+			offset = GetShareStatsPollInterval/2 + time.Duration(rand.Int63n(int64(2*time.Second)))
+		}
+		pollShareStats(ctx, shareKey, ctrl, offset)
 	}()
 }
 
@@ -417,10 +440,10 @@ func describeRates(ctrl ResourceController) string {
 
 // pollShareStats drives the authoritative stats refresh on a ticker,
 // sleeping any backoff the controller requests.
-func pollShareStats(ctx context.Context, shareKey string, ctrl ResourceController) {
-	traceShare(LogDebug, "poll loop started for %s (interval=%s)", shareKey, GetShareStatsPollInterval)
-	ticker := time.NewTicker(GetShareStatsPollInterval)
-	defer ticker.Stop()
+func pollShareStats(ctx context.Context, shareKey string, ctrl ResourceController, offset time.Duration) {
+	traceShare(LogDebug, "poll loop started for %s (interval=%s offset=%s)", shareKey, GetShareStatsPollInterval, offset)
+	timer := time.NewTimer(shareStatsPollDelay(time.Since(shareStatsPollEpoch), offset))
+	defer timer.Stop()
 	tick := 0
 	consecutiveFailures := 0
 	for {
@@ -428,7 +451,8 @@ func pollShareStats(ctx context.Context, shareKey string, ctrl ResourceControlle
 		case <-ctx.Done():
 			traceShare(LogDebug, "poll loop stopped for %s after %d tick(s)", shareKey, tick)
 			return
-		case <-ticker.C:
+		case <-timer.C:
+			timer.Reset(shareStatsPollDelay(time.Since(shareStatsPollEpoch), offset))
 			tick++
 			backoff, err := ctrl.Refresh()
 			if err != nil {
@@ -460,11 +484,21 @@ func pollShareStats(ctx context.Context, shareKey string, ctrl ResourceControlle
 	}
 }
 
-// GetOrCreateSharePacer returns the per-share pacer for shareURL (creating the
-// share's dual-resource controller if needed), or nil for non-Files URLs so
-// callers can fall back to their default pacer unchanged.
+// Align recurring polls to process-wide slots even when the shares are created
+// at different times. Skip an imminent slot after the initial capability probe.
+func shareStatsPollDelay(elapsed, offset time.Duration) time.Duration {
+	interval := GetShareStatsPollInterval
+	delay := (offset - elapsed%interval + interval) % interval
+	if delay < interval/2 {
+		delay += interval
+	}
+	return delay
+}
+
+// GetOrCreateSharePacer returns the destination share's pacer, enabling ingress
+// throttle stats for it. Non-Files URLs return nil.
 func GetOrCreateSharePacer(shareURL string, workers int64) SharePacer {
-	sc := getOrCreateShareControl(shareURL, workers)
+	sc := getOrCreateShareControl(shareURL, workers, shareStatsWrites)
 	if sc == nil {
 		return nil
 	}
@@ -476,8 +510,12 @@ func GetOrCreateSharePacer(shareURL string, workers int64) SharePacer {
 // needed. Enumeration (metadata) IOPS is then charged against the same
 // per-share budget as the data plane. Returns nil for non-Files URLs so
 // enumeration there stays unmetered.
-func GetShareScanPacer(shareURL string) IOPSPacer {
-	sc := getOrCreateShareControl(shareURL, 1)
+func GetShareScanPacer(shareURL string, side RateLimitSide) IOPSPacer {
+	traffic := shareStatsReads
+	if side == RateLimitTarget {
+		traffic = shareStatsWrites
+	}
+	sc := getOrCreateShareControl(shareURL, 1, traffic)
 	if sc == nil {
 		return nil
 	}

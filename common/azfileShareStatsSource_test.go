@@ -191,6 +191,12 @@ func TestPollStats_CounterReset_ZerosThrottleCounts(t *testing.T) {
 	// After reset, throttle counts should be zero.
 	assert.Equal(t, int64(0), stats.IopsThrottleCount)
 	assert.Equal(t, int64(0), stats.BandwidthThrottleCount)
+
+	// Counters from the reset poll are the new baseline, not a new throttle.
+	stats, err = src.PollStats()
+	require.NoError(t, err)
+	assert.Zero(t, stats.IopsThrottleCount)
+	assert.Zero(t, stats.BandwidthThrottleCount)
 }
 
 // ============================================================================

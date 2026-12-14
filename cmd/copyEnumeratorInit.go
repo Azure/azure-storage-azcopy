@@ -403,6 +403,9 @@ func (cca *CookedCopyCmdArgs) isDestDirectory(dst common.ResourceString, ctx con
 		return false
 	}
 
+	if cca.FromTo == common.EFromTo.FileFile() {
+		ctx = withEnumerationRateLimitSide(ctx, common.RateLimitTarget)
+	}
 	rt, err := InitResourceTraverser(dst, cca.FromTo.To(), ctx, InitResourceTraverserOptions{
 		Credential: &dstCredInfo,
 

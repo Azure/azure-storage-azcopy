@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -22,10 +23,13 @@ import (
 // source does NOT run its own ticker.
 type azfileShareStatsSource struct {
 	provider *ShareStatsProvider
+	traffic  atomic.Uint32
 
-	mu          sync.Mutex
-	unsupported bool
-	prevSample  *shareStatsSample // previous raw counters for delta/reset detection
+	mu                sync.Mutex
+	unsupported       bool
+	prevSample        *shareStatsSample
+	iopsThrottle      int64
+	bandwidthThrottle int64
 }
 
 // NewAzfileShareStatsSource creates a ResourceStatsSource for the given share.
@@ -37,27 +41,19 @@ func NewAzfileShareStatsSource(shareURL string, httpClient *http.Client, logger 
 
 // newAzfileShareStatsSource additionally takes the credential to use when shareURL
 // carries no SAS.
-func newAzfileShareStatsSource(shareURL string, httpClient *http.Client, logger ILogger, tokenCred azcore.TokenCredential) ResourceStatsSource {
+func newAzfileShareStatsSource(shareURL string, httpClient *http.Client, logger ILogger, tokenCred azcore.TokenCredential) *azfileShareStatsSource {
 	LogToJobLogWithPrefix(fmt.Sprintf("Initializing azfileShareStatsSource for %s", shareURL), LogInfo)
 	return &azfileShareStatsSource{
 		provider: NewShareStatsProvider(shareURL, httpClient, logger, tokenCred),
 	}
 }
 
-// PollStats calls GetShareStats, maps the response to ResourceStats, and tracks
-// cumulative counters across calls for delta detection by the controller.
-//
-// On the first call, it stores the baseline sample and returns the share limits
-// with zero throttle counters (so the controller starts in proactive mode).
-//
-// On subsequent calls it returns:
-//   - IopsLimit and BandwidthLimitBytesPerSec from the latest response
-//   - IopsThrottleCount = raw cumulative IopsThrottledRequestCount
-//   - BandwidthThrottleCount = raw cumulative EgressThrottledBytes
-//
-// The controller does its own delta computation, so we pass through the raw
-// cumulative counters. Counter resets (detected via StartTime change) reset
-// our baseline so the controller sees a zero delta for that interval.
+func (s *azfileShareStatsSource) addTraffic(traffic shareStatsTraffic) {
+	s.traffic.Or(uint32(traffic))
+}
+
+// PollStats reports cumulative throttling for the enabled directions. Keep both
+// raw counters as baselines, so adding a direction never counts its history.
 func (s *azfileShareStatsSource) PollStats() (ResourceStats, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -88,6 +84,7 @@ func (s *azfileShareStatsSource) PollStats() (ResourceStats, error) {
 		endTime:                   ts.EndTime,
 		totalEgressBytes:          ts.TotalEgressBytes,
 		egressThrottledBytes:      ts.EgressThrottledBytes,
+		ingressThrottledBytes:     ts.IngressThrottledBytes,
 		iopsThrottledRequestCount: ts.IopsThrottledRequestCount,
 		iopsLimit:                 ts.IopsLimit,
 		bandwidthLimitMiBps:       ts.BandwidthLimitMiBps,
@@ -96,46 +93,44 @@ func (s *azfileShareStatsSource) PollStats() (ResourceStats, error) {
 		throttlingAvailable:       true,
 	}
 
-	if s.prevSample == nil {
-		// First poll only establishes the baseline; the controller's own `primed`
-		// flag discards this interval's delta.
-		s.prevSample = sample
-
-		return ResourceStats{
-			IopsLimit:                 ts.IopsLimit,
-			BandwidthLimitBytesPerSec: ts.BandwidthLimitMiBps * 1024 * 1024,
-			IopsThrottleCount:         ts.IopsThrottledRequestCount,
-			BandwidthThrottleCount:    ts.EgressThrottledBytes,
-		}, nil
+	traffic := shareStatsTraffic(s.traffic.Load())
+	if traffic == 0 {
+		traffic = shareStatsReads
 	}
+	prev := s.prevSample
+	switch {
+	case prev == nil:
+		s.iopsThrottle = sample.iopsThrottledRequestCount
+		if traffic&shareStatsReads != 0 {
+			s.bandwidthThrottle += sample.egressThrottledBytes
+		}
+		if traffic&shareStatsWrites != 0 {
+			s.bandwidthThrottle += sample.ingressThrottledBytes
+		}
+	case !prev.startTime.Equal(sample.startTime):
+		s.iopsThrottle, s.bandwidthThrottle = 0, 0
+	default:
+		s.iopsThrottle += max(sample.iopsThrottledRequestCount-prev.iopsThrottledRequestCount, 0)
+		if traffic&shareStatsReads != 0 {
+			s.bandwidthThrottle += max(sample.egressThrottledBytes-prev.egressThrottledBytes, 0)
+		}
+		if traffic&shareStatsWrites != 0 {
+			s.bandwidthThrottle += max(sample.ingressThrottledBytes-prev.ingressThrottledBytes, 0)
+		}
 
-	// A changed StartTime means the service-side aggregator restarted and zeroed
-	// its counters, so rebaseline rather than reporting a huge negative delta.
-	if !s.prevSample.startTime.Equal(sample.startTime) {
-		s.prevSample = sample
-		return ResourceStats{
-			IopsLimit:                 ts.IopsLimit,
-			BandwidthLimitBytesPerSec: ts.BandwidthLimitMiBps * 1024 * 1024,
-			IopsThrottleCount:         0,
-			BandwidthThrottleCount:    0,
-		}, nil
+		if seconds := sample.endTime.Sub(prev.endTime).Seconds(); seconds >= 150 {
+			LogToJobLogWithPrefix(fmt.Sprintf("[sharestats] unexpected poll interval: %.1f seconds", seconds), LogError)
+		}
+		LogToJobLogWithPrefix(fmt.Sprintf("[sharestats] current  %s", sample), LogDebug)
+		LogToJobLogWithPrefix(fmt.Sprintf("[sharestats] previous %s", prev), LogDebug)
 	}
-	samplingPeriodInSecs := sample.endTime.Sub(s.prevSample.endTime).Seconds()
-
-	if samplingPeriodInSecs >= 150 {
-		LogToJobLogWithPrefix(fmt.Sprintf("[sharestats] unexpected poll interval: %.1f seconds", samplingPeriodInSecs), LogError)
-	}
-	LogToJobLogWithPrefix(fmt.Sprintf("[sharestats] current  %s", sample), LogDebug)
-	LogToJobLogWithPrefix(fmt.Sprintf("[sharestats] previous %s", s.prevSample), LogDebug)
-
 	s.prevSample = sample
 
-	// Counters stay cumulative here; RateLimitController.Refresh computes the deltas.
 	return ResourceStats{
 		IopsLimit:                 ts.IopsLimit,
 		BandwidthLimitBytesPerSec: ts.BandwidthLimitMiBps * 1024 * 1024,
-		IopsThrottleCount:         ts.IopsThrottledRequestCount,
-		BandwidthThrottleCount:    ts.EgressThrottledBytes,
+		IopsThrottleCount:         s.iopsThrottle,
+		BandwidthThrottleCount:    s.bandwidthThrottle,
 	}, nil
 }
 

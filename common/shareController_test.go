@@ -22,9 +22,14 @@ package common
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 )
@@ -136,8 +141,8 @@ func TestShareControlSupportIsIndependentPerShare(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			source := getOrCreateShareControl(tc.sourceURL, 1)
-			target := getOrCreateShareControl(tc.targetURL, 1)
+			source := getOrCreateShareControl(tc.sourceURL, 1, shareStatsReads)
+			target := getOrCreateShareControl(tc.targetURL, 1, shareStatsWrites)
 			if source.ctrl.Mode() != tc.sourceMode {
 				t.Errorf("source mode: want %s, got %s", tc.sourceMode, source.ctrl.Mode())
 			}
@@ -165,7 +170,7 @@ func TestShareControlTransientInitialProbeRetries(t *testing.T) {
 		shareStatsSourceFactory = oldFactory
 	})
 
-	sc := getOrCreateShareControl("https://stage3.file.core.windows.net/transient-probe", 1)
+	sc := getOrCreateShareControl("https://stage3.file.core.windows.net/transient-probe", 1, shareStatsReads)
 	if got := sc.ctrl.Mode(); got != ModeProactive {
 		t.Fatalf("transient probe failure must not mark the share unsupported; mode=%s", got)
 	}
@@ -174,6 +179,91 @@ func TestShareControlTransientInitialProbeRetries(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatalf("want initial probe and one retry, got %d calls", calls)
+	}
+}
+
+func TestShareControlSelectsBandwidthThrottleDirection(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		firstSide   RateLimitSide
+		throttledOn RateLimitSide
+	}{
+		{"destination ignores egress", RateLimitTarget, RateLimitTarget},
+		{"same share adds ingress without counting its history", RateLimitSource, RateLimitTarget},
+		{"same share retains egress", RateLimitSource, RateLimitSource},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ingress, egress atomic.Int64
+			ingress.Store(1000)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				stats := ShareStatsResponse{ThrottlingStats: &ShareThrottlingStats{
+					StartTime:             time.Unix(1, 0).UTC(),
+					BandwidthLimitMiBps:   100,
+					IopsLimit:             1000,
+					IngressThrottledBytes: ingress.Load(),
+					EgressThrottledBytes:  egress.Load(),
+				}}
+				if err := xml.NewEncoder(w).Encode(stats); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+
+			oldFactory := shareStatsSourceFactory
+			factory := ShareStatsSourceFactory(server.Client(), sourceTestLogger{})
+			shareStatsSourceFactory = func(key, _ string, cred azcore.TokenCredential) ResourceStatsSource {
+				return factory(key, server.URL+"/share", cred)
+			}
+			defer func() {
+				StopShareControls()
+				shareStatsSourceFactory = oldFactory
+			}()
+
+			const shareURL = "https://direction.file.core.windows.net/share"
+			pacer := GetShareScanPacer(shareURL, tc.firstSide)
+			ctrl := shareControls[ShareKeyFromRawURL(shareURL)].ctrl.(*RateLimitController)
+			assertBandwidth := func(want int64) {
+				t.Helper()
+				if _, err := ctrl.Refresh(); err != nil {
+					t.Fatal(err)
+				}
+				if got := ctrl.BandwidthRate(); got != want {
+					t.Fatalf("bandwidth rate = %d, want %d", got, want)
+				}
+			}
+
+			if tc.firstSide == RateLimitSource {
+				ingress.Add(100)
+			} else {
+				egress.Add(100)
+			}
+			assertBandwidth(100 << 20)
+			if got := GetOrCreateSharePacer(shareURL, 1); pacer != got {
+				t.Fatal("the destination must reuse the existing controller and pacer")
+			}
+			assertBandwidth(100 << 20)
+			if tc.throttledOn == RateLimitSource {
+				egress.Add(100)
+			} else {
+				ingress.Add(100)
+			}
+			assertBandwidth(50 << 20)
+			if got := ctrl.IopsRate(); got != 1000 {
+				t.Errorf("bandwidth-only throttle changed IOPS to %d", got)
+			}
+		})
+	}
+}
+
+func TestShareStatsPollsStayStaggeredAcrossProbeTimes(t *testing.T) {
+	const interval = GetShareStatsPollInterval
+	for _, elapsed := range []time.Duration{time.Second, interval/2 + time.Second, 4*interval - time.Second} {
+		for _, offset := range []time.Duration{0, interval/2 + time.Second} {
+			delay := shareStatsPollDelay(elapsed, offset)
+			if delay < interval/2 || delay >= interval+interval/2 || (elapsed+delay)%interval != offset {
+				t.Errorf("probe at %s, slot offset %s: unexpected first poll delay %s", elapsed, offset, delay)
+			}
+		}
 	}
 }
 
@@ -193,7 +283,7 @@ func TestEnumerationOnlyThrottleReducesShareIOPS(t *testing.T) {
 		shareStatsSourceFactory = oldStatsFactory
 	})
 
-	sc := getOrCreateShareControl("https://stage3.file.core.windows.net/enumeration-only", 1)
+	sc := getOrCreateShareControl("https://stage3.file.core.windows.net/enumeration-only", 1, shareStatsReads)
 	if err := ScanPacerAcquire(context.Background(), sc.pacer, 1); err != nil {
 		t.Fatal(err)
 	}

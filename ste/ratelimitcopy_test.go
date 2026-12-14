@@ -45,6 +45,108 @@ type errorIOPacer struct{ err error }
 
 func (p errorIOPacer) AcquireIO(context.Context, int64, int64) error { return p.err }
 
+func TestAzureFilesDestinationMetadataChargesEachAttempt(t *testing.T) {
+	var sent atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sent.Add(1) == 1 && r.Method == http.MethodPut {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	proxyURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	defer transport.CloseIdleConnections()
+	pipeline := runtime.NewPipeline("", "", runtime.PipelineOptions{
+		PerRetry: []policy.Policy{newAzureFilesThrottlePolicy()},
+	}, &policy.ClientOptions{
+		Transport: &http.Client{Transport: transport},
+		Retry:     policy.RetryOptions{MaxRetries: 1, RetryDelay: time.Nanosecond},
+	})
+
+	pacer := NewRateLimitTokenBucketPacer(0, 0)
+	defer pacer.Close()
+	const target = "pacing-test.file.core.windows.net/share"
+	ctx := withAzureFilesDestinationPacing(context.Background(), target, pacer)
+	for _, call := range []struct {
+		method, path string
+	}{
+		{http.MethodPut, "share/file"},
+		{http.MethodPut, "share/file?comp=metadata"},
+		{http.MethodPut, "share/file?comp=range"},
+		{http.MethodHead, "other-share/file"},
+	} {
+		req, err := runtime.NewRequest(ctx, call.method, "http://pacing-test.file.core.windows.net/"+call.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := pipeline.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: unexpected status %d", call.path, resp.StatusCode)
+		}
+	}
+	if got := pacer.iopsBucket.GetTotalTraffic(); got != 3 {
+		t.Errorf("create + retry + metadata should charge 3 ops, got %d", got)
+	}
+	if got := pacer.GetTotalTraffic(); got != 0 {
+		t.Errorf("metadata must not charge bandwidth, got %d bytes", got)
+	}
+	if got := sent.Load(); got != 5 {
+		t.Fatalf("expected 5 HTTP attempts, got %d", got)
+	}
+
+	pacingErr := errors.New("metadata pacing failed")
+	blocked := withAzureFilesDestinationPacing(context.Background(), target, errorIOPacer{err: pacingErr})
+	req, err := runtime.NewRequest(blocked, http.MethodHead, "http://"+target+"/file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pipeline.Do(req); !errors.Is(err, pacingErr) || sent.Load() != 5 {
+		t.Fatalf("pacing failure must prevent the HTTP request, got err=%v and %d attempts", err, sent.Load())
+	}
+}
+
+func TestAzureFilesCopyThrottleFeedback(t *testing.T) {
+	const source, target = "account.file.core.windows.net/source", "account.file.core.windows.net/target"
+	for _, tc := range []struct {
+		name         string
+		status       int
+		sourceStatus string
+		body         string
+		wantShare    string
+		wantKind     common.ThrottleKind
+	}{
+		{"source response header", 500, "503", "", source, common.ThrottleUnknown},
+		{"wrapped source bandwidth", 500, "", `<Error><Code>CannotVerifyCopySource</Code><CopySourceStatusCode>503</CopySourceStatusCode><CopySourceErrorMessage>Egress is over the account limit</CopySourceErrorMessage></Error>`, source, common.ThrottleBandwidth},
+		{"direct destination IOPS", 503, "", `<Error><Message>Operations per second is over the account limit</Message></Error>`, target, common.ThrottleIops},
+		{"source not found", 503, "404", "", "", common.ThrottleNone},
+		{"source failure with no status", 503, "", `<Error><Code>CannotVerifyCopySource</Code></Error>`, "", common.ThrottleNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := &http.Response{StatusCode: tc.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))}
+			if tc.sourceStatus != "" {
+				response.Header.Set("x-ms-copy-source-status-code", tc.sourceStatus)
+			}
+			gotShare, gotKind := azureFilesThrottleFeedback(response, http.MethodPut, target, source)
+			if gotShare != tc.wantShare || gotKind != tc.wantKind {
+				t.Errorf("feedback = (%q, %v), want (%q, %v)", gotShare, gotKind, tc.wantShare, tc.wantKind)
+			}
+			if body, err := io.ReadAll(response.Body); err != nil || string(body) != tc.body {
+				t.Fatalf("SDK must still be able to read the response body, got %q (%v)", body, err)
+			}
+			response.Body.Close()
+		})
+	}
+}
+
 func TestRateLimitTokenBucketPacerObservedRates(t *testing.T) {
 	pacer := NewRateLimitTokenBucketPacer(0, 0)
 	defer pacer.Close()

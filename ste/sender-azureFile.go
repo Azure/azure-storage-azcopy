@@ -146,11 +146,13 @@ func newAzureFileSenderBase(jptm IJobPartTransferMgr, destination string, pacer 
 	// controller meters its writes alongside the global --cap-mbps pacer.
 	// Non-Files/unresolvable shares fall back to the global pacer unchanged.
 	scopedPacer := pacer
+	ctx := jptm.Context()
 	file2FileCopy := enum.EEnvironmentVariable.EnableAzFilesProactiveStats().Get()
 	fromTo := jptm.FromTo()
 	if file2FileCopy == "true" && fromTo.From() == common.ELocation.File() && fromTo.To() == common.ELocation.File() {
 		if sp := common.GetOrCreateSharePacer(info.Destination, 1); sp != nil {
 			scopedPacer = newShareScopedPacer(pacer, sp)
+			ctx = withAzureFilesDestinationPacing(ctx, common.ShareKeyFromRawURL(info.Destination), sp)
 		} else {
 			common.TraceShareOnce("send:nopacer", common.LogInfo,
 				"transfer falling back to the global pacer: no share control for the destination URL")
@@ -169,7 +171,7 @@ func newAzureFileSenderBase(jptm IJobPartTransferMgr, destination string, pacer 
 		chunkSize:            chunkSize,
 		numChunks:            numChunks,
 		pacer:                scopedPacer,
-		ctx:                  jptm.Context(),
+		ctx:                  ctx,
 		headersToApply:       props.SrcHTTPHeaders.ToFileHTTPHeaders(),
 		smbPropertiesToApply: file.SMBProperties{},
 		permissionsToApply:   file.Permissions{},
@@ -417,7 +419,7 @@ func (u *azureFileSenderBase) addPermissionsToHeaders(info *TransferInfo, destUR
 
 	if u.permissionsToApply.Permission != nil && len(*u.permissionsToApply.Permission) > FilesServiceMaxSDDLSize {
 		sipm := u.jptm.SecurityInfoPersistenceManager()
-		pkey, err := sipm.PutSDDL(*u.permissionsToApply.Permission, u.shareClient)
+		pkey, err := sipm.PutSDDL(u.ctx, *u.permissionsToApply.Permission, u.shareClient)
 		u.permissionsToApply.PermissionKey = &pkey
 		if err != nil {
 			return "Putting permissions", err
