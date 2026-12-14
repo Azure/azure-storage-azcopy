@@ -361,13 +361,13 @@ func (f *SyncDestinationComparator) CompareSourceAndDestinationObject(
 		return false, false
 	}
 
-	// Cloud-to-cloud (e.g. Azure Files -> Azure Files): ChangeTime is not
+	// Azure Files SMB -> Azure Files SMB: ChangeTime is not
 	// reliably settable/preserved on the destination, so we cannot use it as the
 	// metadata-change signal. Instead we use LastModifiedTime (LMT), which the
 	// service bumps on any metadata/property change. At this point, size and
 	// LastWriteTime are already known to be equal, so if only the LMT differs we
 	// treat it as a metadata-only change.
-	if !common.IsNFSCopy() && f.orchestratorOptions.fromTo.From() == common.ELocation.File() {
+	if !f.orchestratorOptions.fromTo.IsNFS() && f.orchestratorOptions.fromTo.From() == common.ELocation.File() {
 		if !f.orchestratorOptions.lastSuccessfulSyncJobStartTime.IsZero() {
 
 			if sourceObject.LastModifiedTime.IsZero() {

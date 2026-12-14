@@ -259,9 +259,9 @@ func (r *syncRun) validateAndGetRootObject(path string, fromTo common.FromTo) (m
 	case common.ELocation.Blob():
 		err = r.validateBlobRoot(path)
 	case common.ELocation.BlobFS():
-		err = validateBlobFSRoot(path)
+		err = r.validateBlobFSRoot(path)
 	case common.ELocation.File(), common.ELocation.FileNFS():
-		err = validateFileShareRoot(path)
+		err = r.validateFileShareRoot(path)
 	default:
 		err = fmt.Errorf("sync orchestrator is not supported for %s source", fromTo.From().String())
 	}
