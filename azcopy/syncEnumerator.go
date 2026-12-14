@@ -167,11 +167,11 @@ func (s *syncExecutor) initSyncEnumerator(ctx context.Context, logLevel common.L
 	common.LogToJobLogWithPrefix(folderMessage, common.LogInfo)
 
 	sourceChangeValidation := true
-	if buildmode.IsMover && cca.fromTo.IsS2S() && cca.fromTo.From().IsFile() {
+	if buildmode.IsMover && s.opts.fromTo.IsS2S() && s.opts.fromTo.From().IsFile() {
 		// Storage Mover for Azure Files -> Azure Files does snapshot-based transfers
 		// and files in snapshots are immutable. So we turn off source change validation for these cases.
 
-		source, err := cca.source.String()
+		source, err := s.opts.source.String()
 		if err != nil {
 			return nil, err
 		}
