@@ -1572,24 +1572,6 @@ func TestRateLimitEndpointIdentityDoesNotRetainPathOrQuery(t *testing.T) {
 	}
 }
 
-func TestRateLimitS3PrefixIsAWSOnly(t *testing.T) {
-	tests := []struct {
-		provider S3ProviderKind
-		object   string
-		want     string
-	}{
-		{S3ProviderAWS, "logs/2026/part-1", "logs/"},
-		{S3ProviderAWS, "root-object", ""},
-		{S3ProviderGoogle, "logs/2026/part-1", ""},
-		{S3ProviderOnPrem, "logs/2026/part-1", ""},
-	}
-	for _, test := range tests {
-		if got := RateLimitS3Prefix(test.provider, test.object); got != test.want {
-			t.Errorf("provider %s, object %q: got prefix %q, want %q", test.provider, test.object, got, test.want)
-		}
-	}
-}
-
 func TestClassifyAzureFilesThrottle(t *testing.T) {
 	tests := []struct {
 		name       string

@@ -40,11 +40,6 @@ func setBlobCopySource(metadata *common.RateLimitAttemptMetadata, source string,
 		metadata.SourcePartitionPrefix = common.RateLimitBlobPartitionPrefix(source)
 		return common.RateLimitProviderAzureBlob
 	}
-	if sourceURL, err := url.Parse(source); err == nil {
-		if parts, err := common.NewS3URLParts(*sourceURL); err == nil {
-			metadata.SourcePrefix = common.RateLimitS3Prefix(parts.ProviderKind(), parts.ObjectKey)
-		}
-	}
 	return common.RateLimitProviderS3
 }
 
@@ -147,7 +142,6 @@ func withInferredBlobRateLimitAttempt(req *http.Request) context.Context {
 		if rawHeader(req.Header, "x-ms-copy-source") != "" {
 			metadata.Path = common.RateLimitServerSideCopy
 			metadata.SourceEndpoint = t.proxy.SourceEndpoint
-			metadata.SourcePrefix = t.proxy.SourcePrefix
 			metadata.SourcePartitionPrefix = t.proxy.SourcePartitionPrefix
 			classification.SourceProvider = t.sourceProvider
 			if sourceRange := rawHeader(req.Header, "x-ms-source-range"); sourceRange != "" {
@@ -195,10 +189,12 @@ func httpRangeSize(value string, total int64) int64 {
 	return int64(end-start) + 1
 }
 
-// s3RateLimitObject identifies the S3 source object of one transfer.
+// s3RateLimitObject identifies the S3 source object of one transfer. Requests
+// are grouped per bucket; per-prefix keys would grow without bound on wide
+// buckets and dilute throttle evidence.
 type s3RateLimitObject struct {
-	endpoint, bucket, key, prefix string
-	size                          int64
+	endpoint, bucket, key string
+	size                  int64
 }
 
 func s3RateLimitObjectFromURL(rawURL string, size int64) (s3RateLimitObject, bool) {
@@ -214,7 +210,6 @@ func s3RateLimitObjectFromURL(rawURL string, size int64) (s3RateLimitObject, boo
 		endpoint: common.RateLimitS3EndpointIdentity(parts.Endpoint, parts.BucketName),
 		bucket:   parts.BucketName,
 		key:      parts.ObjectKey,
-		prefix:   common.RateLimitS3Prefix(parts.ProviderKind(), parts.ObjectKey),
 		size:     size,
 	}, true
 }
@@ -233,7 +228,7 @@ func (o s3RateLimitObject) inferAttempt(req *http.Request) context.Context {
 	}
 	metadata := common.RateLimitAttemptMetadata{
 		Endpoint: o.endpoint, Side: common.RateLimitSource, TrafficClass: common.RateLimitCopy,
-		Path: common.RateLimitClientSideCopy, Operation: "StatObject", Prefix: o.prefix, Ops: 1,
+		Path: common.RateLimitClientSideCopy, Operation: "StatObject", Ops: 1,
 	}
 	if req.Method == http.MethodGet {
 		metadata.Operation = "GetObject"

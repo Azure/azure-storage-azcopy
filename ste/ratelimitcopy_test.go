@@ -675,7 +675,6 @@ func TestS3SourceRequestsInferJobAccounting(t *testing.T) {
 	key := common.RateLimitWorkKey{
 		Endpoint: common.RateLimitS3EndpointIdentity(parts.Endpoint, "bucket"), Side: common.RateLimitSource,
 		TrafficClass: common.RateLimitCopy, Path: common.RateLimitClientSideCopy, Dimension: common.RateLimitWorkRequests,
-		Prefix: common.RateLimitS3Prefix(parts.ProviderKind(), "object"),
 	}
 	if got := accounting.WorkSnapshot()[key]; got.OfferedUnits != 2 || got.GoodputUnits != 2 {
 		t.Fatalf("StatObject and GetObject should each cost one S3 source request, bucket calls none: %+v (all %+v)",

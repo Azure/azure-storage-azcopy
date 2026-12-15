@@ -262,11 +262,13 @@ func TestJobEnumerationScopeAccountsS3Requests(t *testing.T) {
 
 	endpoint := common.RateLimitS3EndpointIdentity("s3.amazonaws.com", "bucket")
 	work := accounting.WorkSnapshot()
-	for prefix, want := range map[string]uint64{"photos/": 3, "": 1} {
-		key := enumerationOpsKey(endpoint, common.RateLimitSource, common.RateLimitWorkRequests, prefix)
-		if got := work[key]; got.OfferedUnits != want || got.GoodputUnits != want {
-			t.Errorf("prefix %q S3 enumeration requests: got %+v, want %d; all work: %+v", prefix, got, want, work)
-		}
+	// All S3 requests are grouped per bucket, regardless of the object prefix.
+	key := enumerationOpsKey(endpoint, common.RateLimitSource, common.RateLimitWorkRequests, "")
+	if got := work[key]; got.OfferedUnits != 4 || got.GoodputUnits != 4 {
+		t.Errorf("S3 enumeration requests: got %+v, want 4; all work: %+v", got, work)
+	}
+	if len(work) != 1 {
+		t.Errorf("want a single per-bucket work key, got %+v", work)
 	}
 }
 

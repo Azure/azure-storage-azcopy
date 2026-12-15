@@ -45,9 +45,8 @@ type rateLimitEnumerationEndpoint struct {
 	provider common.RateLimitProvider
 	// Azure Blob: lowercase blob host and optional container.
 	host, container string
-	// S3: service endpoint, optional bucket, and provider kind for prefixes.
+	// S3: service endpoint and optional bucket.
 	s3Endpoint, bucket string
-	s3Kind             common.S3ProviderKind
 }
 
 type rateLimitEnumerationScope struct {
@@ -118,7 +117,7 @@ func newRateLimitEnumerationEndpoint(target rateLimitEnumerationTarget) (rateLim
 		}
 		endpoint := rateLimitEnumerationEndpoint{
 			side: target.side, provider: common.RateLimitProviderS3,
-			s3Endpoint: parts.Endpoint, s3Kind: parts.ProviderKind(),
+			s3Endpoint: parts.Endpoint,
 		}
 		if !strings.Contains(parts.BucketName, "*") {
 			endpoint.bucket = parts.BucketName
@@ -209,7 +208,9 @@ func (s rateLimitEnumerationScope) inferS3(req *http.Request) context.Context {
 	}
 	bucket, key := rateLimitS3RequestBucketAndKey(req.URL, endpoint.bucket)
 	query := req.URL.Query()
-	operation, prefix := req.Method, ""
+	// S3 requests are grouped per bucket only; per-prefix keys would grow
+	// without bound on wide buckets and dilute throttle evidence.
+	operation := req.Method
 	switch {
 	case bucket == "":
 		operation = "ListBuckets"
@@ -217,22 +218,18 @@ func (s rateLimitEnumerationScope) inferS3(req *http.Request) context.Context {
 		operation = "GetBucketLocation"
 	case key == "" && req.Method == http.MethodGet:
 		operation = "ListObjects"
-		prefix = common.RateLimitS3Prefix(endpoint.s3Kind, query.Get("prefix"))
 	case key == "" && req.Method == http.MethodHead:
 		operation = "BucketExists"
 	case req.Method == http.MethodHead:
 		operation = "StatObject"
-		prefix = common.RateLimitS3Prefix(endpoint.s3Kind, key)
 	case req.Method == http.MethodGet:
 		operation = "GetObject"
-		prefix = common.RateLimitS3Prefix(endpoint.s3Kind, key)
 	}
 	return annotateEnumerationRequest(ctx, rateLimitEnumerationMetadata{
 		endpoint:   common.RateLimitS3EndpointIdentity(endpoint.s3Endpoint, bucket),
 		side:       endpoint.side,
 		provider:   common.RateLimitProviderS3,
 		operation:  operation,
-		prefix:     prefix,
 		dimensions: []common.RateLimitDimension{common.RateLimitOps, common.RateLimitTimeout},
 	})
 }
@@ -284,10 +281,10 @@ func rateLimitBlobEnumerationOperation(req *http.Request) string {
 }
 
 type rateLimitEnumerationMetadata struct {
-	endpoint, operation, prefix string
-	side                        common.RateLimitSide
-	provider                    common.RateLimitProvider
-	dimensions                  []common.RateLimitDimension
+	endpoint, operation string
+	side                common.RateLimitSide
+	provider            common.RateLimitProvider
+	dimensions          []common.RateLimitDimension
 }
 
 // annotateEnumerationRequest tags one attempt as one enumeration operation,
@@ -299,7 +296,6 @@ func annotateEnumerationRequest(ctx context.Context, m rateLimitEnumerationMetad
 		TrafficClass: common.RateLimitEnumeration,
 		Path:         common.RateLimitDirectListing,
 		Operation:    m.operation,
-		Prefix:       m.prefix,
 		Dimensions:   m.dimensions,
 		Ops:          1,
 	}

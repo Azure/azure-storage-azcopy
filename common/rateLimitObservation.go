@@ -290,19 +290,6 @@ func RateLimitS3EndpointIdentity(endpoint, bucket string) string {
 	return endpoint + "/" + bucket
 }
 
-// RateLimitS3Prefix returns an observation grouping prefix only for AWS, whose
-// documented request scaling scope is prefix-based. Other providers remain
-// grouped at their bucket/endpoint scope.
-func RateLimitS3Prefix(provider S3ProviderKind, objectKey string) string {
-	if provider != S3ProviderAWS {
-		return ""
-	}
-	if slash := strings.IndexByte(objectKey, '/'); slash >= 0 {
-		return objectKey[:slash+1]
-	}
-	return ""
-}
-
 // RateLimitBlobPartitionPrefix returns the Azure Blob partition prefix for a
 // blob URL: the container and first virtual directory ("container/dir/"), or
 // "container/" for a blob at the container root. The account, query, and
