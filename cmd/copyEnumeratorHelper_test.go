@@ -740,6 +740,90 @@ func TestListBlobsRetries503PreservePage(t *testing.T) {
 	}
 }
 
+type arrowReadFailure struct{ err error }
+
+func (r arrowReadFailure) Read([]byte) (int, error) { return 0, r.err }
+
+func TestListBlobsArrowBodyReadRecovery(t *testing.T) {
+	for _, readErr := range []error{errors.New("read tcp: connection reset by peer"), io.ErrUnexpectedEOF} {
+		t.Run(readErr.Error(), func(t *testing.T) {
+			captureCrawlLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				calls := map[string]int{}
+				client := newFlatPrefetchTestClient(t, flatListTestTransport(func(req *http.Request) (*http.Response, error) {
+					q := req.URL.Query()
+					assert.Equal(t, "root/", q.Get("prefix"))
+					assert.Equal(t, "root/c", q.Get("startFrom"))
+					assert.Equal(t, "root/d", q.Get("endBefore"))
+					marker := q.Get("marker")
+					calls[marker]++
+					names, next := []string{"ca"}, "page/2+="
+					if marker != "" {
+						assert.Equal(t, "page/2+=", marker)
+						names, next = []string{"cb", "cc"}, ""
+					}
+					page := flatTestArrowPage(t, names, "root/", next)
+					var body io.Reader = bytes.NewReader(page)
+					if marker != "" && calls[marker] <= 2 {
+						body = io.MultiReader(bytes.NewReader(page[:len(page)-32]), arrowReadFailure{readErr})
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/vnd.apache.arrow.stream"}},
+						Body: io.NopCloser(body), Request: req,
+					}, nil
+				}))
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				traverser := &blobTraverser{ctx: ctx, recursive: true, flatListingEnabled: true}
+				var paths []string
+				err := traverser.serialListRange(client, "c", "root/", "", noPreProccessor, func(obj StoredObject) error {
+					paths = append(paths, obj.relativePath)
+					return nil
+				}, nil, &flatListRange{start: "c", end: "d"})
+				require.NoError(t, err)
+				require.Equal(t, []string{"ca", "cb", "cc"}, paths)
+				require.Equal(t, map[string]int{"": 1, "page/2+=": 3}, calls)
+			})
+		})
+	}
+}
+
+func TestListBlobsArrowReadRetryPolicy(t *testing.T) {
+	prefix := "failed to parse Arrow IPC response: error reading Arrow record batches: "
+	for _, message := range []string{
+		"connection reset by peer",
+		"failed to parse Arrow IPC response: invalid schema",
+		prefix + "invalid record",
+		prefix + "context canceled",
+	} {
+		t.Run(message, func(t *testing.T) {
+			calls := 0
+			expected := errors.New(message)
+			_, err := listBlobsWithRetry(context.Background(), func() (int, error) {
+				calls++
+				return 0, expected
+			})
+			require.ErrorIs(t, err, expected)
+			require.Equal(t, 1, calls)
+		})
+	}
+	t.Run("persistent read failure canceled during backoff", func(t *testing.T) {
+		captureCrawlLogs(t)
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			calls := 0
+			_, err := listBlobsWithRetry(ctx, func() (int, error) {
+				calls++
+				return 0, errors.New(prefix + "read tcp: connection reset by peer")
+			})
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Greater(t, calls, 1)
+			require.Less(t, calls, 10)
+		})
+	})
+}
+
 func TestListBlobsRetryStopsOnOtherErrors(t *testing.T) {
 	for _, status := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests, http.StatusInternalServerError} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
@@ -1121,7 +1205,9 @@ func TestFlatListingFailures(t *testing.T) {
 					}
 					if tc.decodeFail {
 						w.Header().Set("Content-Type", "application/vnd.apache.arrow.stream")
-						fmt.Fprint(w, "invalid Arrow stream")
+						// A complete end-of-stream marker without a schema is
+						// invalid, unlike a truncated body that should now retry.
+						_, _ = w.Write([]byte{0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0})
 						return false
 					}
 					w.Header().Set("x-ms-error-code", "AuthorizationPermissionMismatch")

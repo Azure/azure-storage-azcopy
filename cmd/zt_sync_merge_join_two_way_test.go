@@ -780,7 +780,8 @@ func TestFlatSyncSourceFailureDoesNotDeleteTarget(t *testing.T) {
 					}
 					if failure == "Arrow" {
 						w.Header().Set("Content-Type", "application/vnd.apache.arrow.stream")
-						fmt.Fprint(w, "invalid Arrow stream")
+						// Missing schema, not a retryable truncated body.
+						_, _ = w.Write([]byte{0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0})
 					} else {
 						w.Header().Set("x-ms-error-code", failure)
 						w.WriteHeader(http.StatusForbidden)

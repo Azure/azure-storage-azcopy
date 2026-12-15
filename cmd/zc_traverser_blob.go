@@ -805,6 +805,24 @@ type flatListPage struct {
 	err      error
 }
 
+func isRetryableArrowReadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	// azblob v1.8.1 stringifies the I/O cause instead of wrapping it. Keep this
+	// compatibility check limited to Arrow reads, not schema/record validation.
+	message := err.Error()
+	if !strings.HasPrefix(message, "failed to parse Arrow IPC response: ") ||
+		(!strings.Contains(message, "error reading Arrow record batches: ") &&
+			!strings.Contains(message, "failed to create Arrow IPC reader: ")) {
+		return false
+	}
+	return strings.HasSuffix(message, "connection reset by peer") ||
+		strings.HasSuffix(message, "unexpected EOF") ||
+		strings.HasSuffix(message, "i/o timeout") ||
+		strings.HasSuffix(message, "An existing connection was forcibly closed by the remote host.")
+}
+
 // fetch must create a fresh pager at the same marker: SDK pagers cache failed fetches permanently.
 func listBlobsWithRetry[T any](ctx context.Context, fetch func() (T, error)) (T, error) {
 	var zero T
@@ -814,12 +832,18 @@ func listBlobsWithRetry[T any](ctx context.Context, fetch func() (T, error)) (T,
 			return zero, err
 		}
 		response, err := fetch()
+		if ctx.Err() != nil {
+			return zero, ctx.Err()
+		}
 		var responseErr *azcore.ResponseError
-		if !buildmode.HighPerf() || !errors.As(err, &responseErr) || responseErr.StatusCode != http.StatusServiceUnavailable {
+		reason := "status=503"
+		if isRetryableArrowReadError(err) {
+			reason = "reason=arrow-body-read"
+		} else if !buildmode.HighPerf() || !errors.As(err, &responseErr) || responseErr.StatusCode != http.StatusServiceUnavailable {
 			return response, err
 		}
 		delay := backoff/2 + time.Duration(rand.Int64N(int64(backoff/2)))
-		WarnStdoutAndScanningLog(fmt.Sprintf("[ListBlobsRetry] status=503 retry=%d delay=%s; retrying the same page after SDK retries were exhausted", attempt, delay))
+		WarnStdoutAndScanningLog(fmt.Sprintf("[ListBlobsRetry] %s retry=%d delay=%s; retrying the same page", reason, attempt, delay))
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
