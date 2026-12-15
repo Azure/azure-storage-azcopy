@@ -33,7 +33,7 @@ stages:
         
         - task: GoTool@0
           inputs:
-            version: '1.27.4'
+            version: '1.27.5'
           displayName: 'Install Go'
 
         - script: |

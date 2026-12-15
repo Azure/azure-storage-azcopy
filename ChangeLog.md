@@ -1,6 +1,20 @@
 
 # Change Log
 
+## Version 10.34.3
+
+### Bug Fixes
+
+1.  Fix an issue where subsequent sync runs could skip incomplete Azure Files destinations after an interrupted transfer with `--preserve-info` enabled. [#3700](https://github.com/Azure/azure-storage-azcopy/pull/3700)
+
+### Dependency updates
+
+1. Golang 1.27.4 -> 1.27.5
+2. golang.org/x/crypto v0.59.0 -> v0.62.0, golang.org/x/net v0.62.0 -> v0.65.0, golang.org/x/sys v0.50.0 -> v0.51.0, golang.org/x/text v0.44.0 -> v0.45.0
+3. Remaining direct and indirect dependencies refreshed to their latest minor/patch releases, including azcore v1.24.0 -> v1.24.1, azblob v1.8.3 -> v1.8.4, aztables v1.4.1 -> v1.4.2, cloud.google.com/go/storage v1.70.0 -> v1.71.1, google.golang.org/api v0.313.0 -> v0.319.0, google.golang.org/grpc v1.85.0 -> v1.86.0, golang-jwt/jwt/v5 v5.3.1 -> v5.4.0 and klauspost/compress v1.20.4 -> v1.21.0.
+4. Dropped the `replace` directive that pinned `github.com/Azure/azure-sdk-for-go/sdk/storage/azfile` to an old pseudo-version; the module now builds against the required v1.7.2.
+5. `govulncheck ./...` is clean after these upgrades. The Go toolchain and `golang.org/x/net` upgrades pick up fixes for GO-2026-7052, GO-2026-7051, GO-2026-7049, GO-2026-7039, GO-2026-7038 and GO-2026-7037 (`net/http`, `net/http/httputil`, `mime/multipart` and `encoding/json`), which were the only vulnerabilities found before the change.
+
 ## Version 10.34.2
 
 ### Bug Fixes
