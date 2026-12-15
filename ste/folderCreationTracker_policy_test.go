@@ -43,11 +43,15 @@ func TestFolderCreationTracker_lockPolicy(t *testing.T) {
 				common.EFolderPropertiesOption.AllFolders(),
 				common.EFolderPropertiesOption.AllFoldersExceptRoot(),
 			} {
-				tracker := NewFolderCreationTracker(fpo, &JobPartPlanHeader{FromTo: tt.fromTo}).(*jpptFolderTracker)
+				tracker := newFolderCreationTrackerForJob(fpo, nil, tt.fromTo).(*jpptFolderTracker)
 				assert.Equal(t, !buildmode.IsMover || !tt.unlockedWhenMover, tracker.lockFolderCreation)
 			}
-			tracker := NewFolderCreationTracker(common.EFolderPropertiesOption.NoFolders(), &JobPartPlanHeader{FromTo: tt.fromTo})
-			assert.IsType(t, &nullFolderTracker{}, tracker)
+			tracker := newFolderCreationTrackerForJob(common.EFolderPropertiesOption.NoFolders(), nil, tt.fromTo)
+			if tt.fromTo.To().IsFile() || tt.fromTo.To() == common.ELocation.BlobFS() {
+				assert.IsType(t, &jpptFolderTracker{}, tracker)
+			} else {
+				assert.IsType(t, &nullFolderTracker{}, tracker)
+			}
 		})
 	}
 }
@@ -64,13 +68,13 @@ func TestFolderCreationTracker_fileToFileCreationOutsideLock(t *testing.T) {
 		common.EFromTo.FileNFSFileNFS(),
 	} {
 		t.Run(fromTo.String(), func(t *testing.T) {
-			tracker := NewFolderCreationTracker(common.EFolderPropertiesOption.AllFolders(), &JobPartPlanHeader{FromTo: fromTo}).(*jpptFolderTracker)
-			tracker.plan = &mockedJPPH{
-				status: []*JobPartPlanTransfer{
-					{atomicTransferStatus: common.ETransferStatus.NotStarted()},
-					{atomicTransferStatus: common.ETransferStatus.NotStarted()},
-				},
+			transfers := []*JobPartPlanTransfer{
+				{atomicTransferStatus: common.ETransferStatus.NotStarted()},
+				{atomicTransferStatus: common.ETransferStatus.NotStarted()},
 			}
+			tracker := newFolderCreationTrackerForJob(common.EFolderPropertiesOption.AllFolders(), func(index JpptFolderIndex) *JobPartPlanTransfer {
+				return transfers[index.TransferIndex]
+			}, fromTo).(*jpptFolderTracker)
 
 			err := tracker.CreateFolder("created-before-registration", func() error {
 				if !tracker.mu.TryLock() {
@@ -78,12 +82,12 @@ func TestFolderCreationTracker_fileToFileCreationOutsideLock(t *testing.T) {
 					return nil
 				}
 				tracker.mu.Unlock()
-				tracker.RegisterPropertiesTransfer("registered-before-creation", 0)
+				tracker.RegisterPropertiesTransfer("registered-before-creation", 0, 0)
 				return nil
 			})
 			assert.NoError(t, err)
 			assert.True(t, tracker.IsFolderAlreadyCreated("created-before-registration"))
-			tracker.RegisterPropertiesTransfer("created-before-registration", 1)
+			tracker.RegisterPropertiesTransfer("created-before-registration", 0, 1)
 			assert.True(t, tracker.IsFolderAlreadyCreated("created-before-registration"))
 
 			var wg sync.WaitGroup
