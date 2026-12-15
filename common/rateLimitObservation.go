@@ -165,9 +165,33 @@ type rateLimitAttemptContext struct {
 	partitionSlots [2]*rateLimitPrefixSlot
 }
 
-func (c rateLimitAttemptContext) touchPartitionSlots(at time.Time) {
+// The context holds a *rateLimitAttemptContext that is immutable once
+// published, so attempts can share it and never copy it.
+func (c *rateLimitAttemptContext) touchPartitionSlots(at time.Time) {
 	c.partitionSlots[0].touch(at)
 	c.partitionSlots[1].touch(at)
+}
+
+// matches reports whether an annotation built from metadata, classification
+// and slots would equal c. Attempts with explicit dimensions never match.
+func (c *rateLimitAttemptContext) matches(metadata *RateLimitAttemptMetadata, classification RateLimitClassificationContext, slots [2]*rateLimitPrefixSlot) bool {
+	m := &c.metadata
+	return len(metadata.Dimensions) == 0 && len(m.Dimensions) == 0 &&
+		m.Bytes == metadata.Bytes && m.Ops == metadata.Ops &&
+		m.Side == metadata.Side && m.TrafficClass == metadata.TrafficClass && m.Path == metadata.Path &&
+		m.Endpoint == metadata.Endpoint && m.Operation == metadata.Operation &&
+		m.Prefix == metadata.Prefix && m.PartitionPrefix == metadata.PartitionPrefix &&
+		m.SourceEndpoint == metadata.SourceEndpoint && m.SourcePrefix == metadata.SourcePrefix &&
+		m.SourcePartitionPrefix == metadata.SourcePartitionPrefix &&
+		c.classification == classification && c.partitionSlots == slots
+}
+
+// RateLimitAnnotationCache remembers the last annotation built for one
+// transfer. Chunks and retries of a transfer are usually identical, so a hit
+// reuses the whole annotation, including its evidence-stream keys, instead of
+// rebuilding it. The zero value is ready to use and safe for concurrent use.
+type RateLimitAnnotationCache struct {
+	last atomic.Pointer[rateLimitAttemptContext]
 }
 
 // WithRateLimitAccounting binds worker-local accounting to a job context.
@@ -182,6 +206,14 @@ func WithRateLimitAccounting(ctx context.Context, accounting *RateLimitAccountin
 // each HTTP attempt. The context must already carry job-local accounting.
 // The first successful annotation logs that passive observation is active.
 func WithRateLimitAttempt(ctx context.Context, metadata RateLimitAttemptMetadata, classification RateLimitClassificationContext) (context.Context, error) {
+	return WithRateLimitAttemptCached(ctx, metadata, classification, nil)
+}
+
+// WithRateLimitAttemptCached is WithRateLimitAttempt that reuses the cache's
+// last annotation when this one is identical, and otherwise replaces it. A nil
+// cache disables reuse. Prefix slots are still bound on every call, so a
+// prefix that lost its slot, or gained one, is never served from the cache.
+func WithRateLimitAttemptCached(ctx context.Context, metadata RateLimitAttemptMetadata, classification RateLimitClassificationContext, cache *RateLimitAnnotationCache) (context.Context, error) {
 	if err := metadata.Validate(); err != nil {
 		return ctx, err
 	}
@@ -192,20 +224,30 @@ func WithRateLimitAttempt(ctx context.Context, metadata RateLimitAttemptMetadata
 	if classification.Side != metadata.Side {
 		return ctx, fmt.Errorf("rate-limit classification side %q does not match attempt side %q", classification.Side, metadata.Side)
 	}
+	trafficClass := string(metadata.TrafficClass)
 	accounting.traceActivationOnce.Do(func() {
-		LogToJobLogWithPrefix("[ratelimit] passive observation active for "+string(metadata.TrafficClass)+" requests", LogInfo)
+		LogToJobLogWithPrefix("[ratelimit] passive observation active for "+trafficClass+" requests", LogInfo)
 	})
 	now := time.Now()
 	var slots [2]*rateLimitPrefixSlot
 	metadata.PartitionPrefix, slots[0] = accounting.boundPartitionPrefix(metadata.Endpoint, metadata.Side, metadata.PartitionPrefix, now)
 	metadata.SourcePartitionPrefix, slots[1] = accounting.boundPartitionPrefix(metadata.SourceEndpoint, RateLimitSource, metadata.SourcePartitionPrefix, now)
+	if cache != nil {
+		if cached := cache.last.Load(); cached != nil && cached.matches(&metadata, classification, slots) {
+			return context.WithValue(ctx, rateLimitAttemptContextKey{}, cached), nil
+		}
+	}
 	metadata.Dimensions = append([]RateLimitDimension(nil), metadata.Dimensions...)
-	return context.WithValue(ctx, rateLimitAttemptContextKey{}, rateLimitAttemptContext{
+	attempt := &rateLimitAttemptContext{
 		metadata:       metadata,
 		classification: classification,
 		evidenceKeys:   rateLimitEvidenceStreamKeys(metadata, classification),
 		partitionSlots: slots,
-	}), nil
+	}
+	if cache != nil && len(metadata.Dimensions) == 0 {
+		cache.last.Store(attempt)
+	}
+	return context.WithValue(ctx, rateLimitAttemptContextKey{}, attempt), nil
 }
 
 // RateLimitAccountingFromContext returns the job-local accounting bound to ctx.
@@ -226,14 +268,14 @@ func RateLimitAttemptFromContext(ctx context.Context) (*RateLimitAccounting, Rat
 	return accounting, attempt.metadata, attempt.classification, true
 }
 
-func rateLimitAttemptFromContext(ctx context.Context) (*RateLimitAccounting, rateLimitAttemptContext, bool) {
+func rateLimitAttemptFromContext(ctx context.Context) (*RateLimitAccounting, *rateLimitAttemptContext, bool) {
 	accounting, ok := RateLimitAccountingFromContext(ctx)
 	if !ok {
-		return nil, rateLimitAttemptContext{}, false
+		return nil, nil, false
 	}
-	attempt, ok := ctx.Value(rateLimitAttemptContextKey{}).(rateLimitAttemptContext)
-	if !ok {
-		return nil, rateLimitAttemptContext{}, false
+	attempt, ok := ctx.Value(rateLimitAttemptContextKey{}).(*rateLimitAttemptContext)
+	if !ok || attempt == nil {
+		return nil, nil, false
 	}
 	return accounting, attempt, true
 }
@@ -502,7 +544,7 @@ func observeRateLimitHTTPResponseAt(
 	if err := metadata.Validate(); err != nil {
 		return err
 	}
-	parsed, parseErr := ParseRateLimitHTTPResponse(response)
+	parsed, parseErr := parseRateLimitHTTPResponse(response, rateLimitErrorBodyNeeded(response, metadata))
 	classification := ClassifyRateLimitResponse(parsed, classificationContext)
 	if parseErr != nil {
 		classification.Outcome = RateLimitOutcomeUnknown
@@ -883,6 +925,29 @@ func LogRateLimitObservationError(logger ILogger, stage, operation string, err e
 // alongside the response metadata; callers must not interpret it as evidence
 // that the request was successful or quiet.
 func ParseRateLimitHTTPResponse(response *http.Response) (RateLimitHTTPResponse, error) {
+	return parseRateLimitHTTPResponse(response, true)
+}
+
+// rateLimitErrorBodyNeeded reports whether the error body can change how a
+// response to this attempt is classified. Only 429 and 503 consult the message
+// to pick a throttle dimension; every other error status is a plain failure
+// whatever the body says. A server-side copy is the exception: the service
+// can wrap a failure of the copy source, identified in the body or headers,
+// inside any error status, so its error bodies are always read.
+func rateLimitErrorBodyNeeded(response *http.Response, metadata RateLimitAttemptMetadata) bool {
+	if metadata.Path == RateLimitServerSideCopy && metadata.SourceEndpoint != "" {
+		return true
+	}
+	if response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusServiceUnavailable {
+		return true
+	}
+	return response.Header.Get("x-ms-copy-source-status-code") != "" ||
+		strings.EqualFold(response.Header.Get("x-ms-error-code"), "CannotVerifyCopySource")
+}
+
+// parseRateLimitHTTPResponse is ParseRateLimitHTTPResponse that, when readBody
+// is false, leaves the body unread and returns only status and header details.
+func parseRateLimitHTTPResponse(response *http.Response, readBody bool) (RateLimitHTTPResponse, error) {
 	if response == nil {
 		return RateLimitHTTPResponse{}, errors.New("cannot parse rate-limit details from a nil HTTP response")
 	}
@@ -901,7 +966,7 @@ func ParseRateLimitHTTPResponse(response *http.Response) (RateLimitHTTPResponse,
 		parsed.CopySourceStatusCode, _ = strconv.Atoi(status)
 	}
 
-	if response.StatusCode < http.StatusBadRequest {
+	if response.StatusCode < http.StatusBadRequest || !readBody {
 		return parsed, nil
 	}
 	if response.Body == nil || response.Body == http.NoBody {

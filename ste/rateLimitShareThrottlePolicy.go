@@ -55,6 +55,12 @@ func withAzureFilesDestinationPacing(ctx context.Context, shareKey string, pacer
 
 func (azureFilesThrottlePolicy) Do(req *policy.Request) (*http.Response, error) {
 	raw := req.Raw()
+	// Blob and DFS requests also pass through here; rule them out from the host
+	// alone, which is the same test ShareKeyFromRawURL applies, before paying
+	// for a URL string and a full parse.
+	if !isAzureFilesHost(raw.URL.Host) {
+		return req.Next()
+	}
 	shareKey := common.ShareKeyFromRawURL(raw.URL.String())
 	if shareKey == "" {
 		return req.Next()
@@ -83,6 +89,14 @@ func (azureFilesThrottlePolicy) Do(req *policy.Request) (*http.Response, error) 
 		common.HandleShareResponse(sourceKey, common.ThrottleNone, 0)
 	}
 	return response, err
+}
+
+// isAzureFilesHost reports whether host names an Azure Files endpoint. It is
+// the host test ShareKeyFromRawURL applies (a ".file." label, case-insensitive),
+// without parsing the URL; strings.ToLower does not allocate for hosts that are
+// already lower case.
+func isAzureFilesHost(host string) bool {
+	return strings.Contains(strings.ToLower(host), ".file.")
 }
 
 func azureFilesThrottleFeedback(response *http.Response, method, targetKey, sourceKey string) (string, common.ThrottleKind) {

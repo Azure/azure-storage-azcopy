@@ -68,6 +68,8 @@ type blobRateLimitTransfer struct {
 	proxy          common.RateLimitAttemptMetadata
 	sourceProvider common.RateLimitProvider
 	sourceSize     int64
+	// Chunks and retries of a transfer repeat the same annotation per side.
+	targetCache, sourceCache common.RateLimitAnnotationCache
 }
 
 // withRateLimitTransfer attaches the transfer identity once so Blob pipeline
@@ -85,7 +87,7 @@ func withRateLimitTransfer(ctx context.Context, fromTo common.FromTo, info *Tran
 	if fromTo.To() != common.ELocation.Blob() {
 		return ctx
 	}
-	t := blobRateLimitTransfer{target: blobRateLimitObjectFromURL(info.Destination), sourceSize: info.SourceSize}
+	t := &blobRateLimitTransfer{target: blobRateLimitObjectFromURL(info.Destination), sourceSize: info.SourceSize}
 	if t.target.host == "" {
 		return ctx
 	}
@@ -111,27 +113,74 @@ func withRateLimitCleanupContext(ctx context.Context) context.Context {
 	return context.WithValue(ctx, rateLimitCleanupRequestKey{}, true)
 }
 
+type blobOperationKey struct{ method, comp string }
+
+// blobOperationNames holds the "METHOD comp" labels of the common Blob
+// operations so labelling a request does not allocate.
+var blobOperationNames = func() map[blobOperationKey]string {
+	names := make(map[blobOperationKey]string)
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodHead, http.MethodPost, http.MethodDelete} {
+		for _, comp := range []string{
+			"block", "blocklist", "page", "appendblock", "properties", "metadata", "lease", "snapshot",
+			"tags", "tier", "undelete", "list", "copy", "incrementalcopy", "expiry", "seal", "rename",
+			"acl", "query", "pagelist", "blobs",
+		} {
+			names[blobOperationKey{method, comp}] = method + " " + comp
+		}
+	}
+	return names
+}()
+
+func blobRateLimitOperation(method, comp string) string {
+	if comp == "" {
+		return method
+	}
+	if name, ok := blobOperationNames[blobOperationKey{method, comp}]; ok {
+		return name
+	}
+	return method + " " + comp
+}
+
+// rawQueryValue returns the first value of the query parameter name without
+// parsing the whole query into a map. Parameter names are never escaped by the
+// SDK, so only values are unescaped, and only when they need it.
+func rawQueryValue(rawQuery, name string) string {
+	for rawQuery != "" {
+		var pair string
+		pair, rawQuery, _ = strings.Cut(rawQuery, "&")
+		key, value, _ := strings.Cut(pair, "=")
+		if key != name {
+			continue
+		}
+		if strings.ContainsAny(value, "%+") {
+			if unescaped, err := url.QueryUnescape(value); err == nil {
+				return unescaped
+			}
+		}
+		return value
+	}
+	return ""
+}
+
 func withInferredBlobRateLimitAttempt(req *http.Request) context.Context {
 	ctx := req.Context()
-	t, ok := ctx.Value(blobRateLimitTransferKey{}).(blobRateLimitTransfer)
+	t, ok := ctx.Value(blobRateLimitTransferKey{}).(*blobRateLimitTransfer)
 	if !ok {
 		return ctx
 	}
-	side, object := common.RateLimitTarget, t.target
+	side, object, cache := common.RateLimitTarget, &t.target, &t.targetCache
 	if ctx.Value(rateLimitSourceRequestKey{}) == true {
-		side, object = common.RateLimitSource, t.source
+		side, object, cache = common.RateLimitSource, &t.source, &t.sourceCache
 	}
 	if !object.matches(req.URL) {
 		return ctx
 	}
 
-	comp := req.URL.Query().Get("comp")
+	comp := rawQueryValue(req.URL.RawQuery, "comp")
 	metadata := common.RateLimitAttemptMetadata{
 		Endpoint: object.host, Side: side, TrafficClass: common.RateLimitCopy,
-		Path: common.RateLimitClientSideCopy, Operation: req.Method, PartitionPrefix: object.prefix, Ops: 1,
-	}
-	if comp != "" {
-		metadata.Operation += " " + comp
+		Path: common.RateLimitClientSideCopy, Operation: blobRateLimitOperation(req.Method, comp),
+		PartitionPrefix: object.prefix, Ops: 1,
 	}
 	classification := common.RateLimitClassificationContext{Side: side, Provider: common.RateLimitProviderAzureBlob}
 	if side == common.RateLimitTarget && req.Method == http.MethodPut {
@@ -151,7 +200,7 @@ func withInferredBlobRateLimitAttempt(req *http.Request) context.Context {
 			}
 		}
 	}
-	annotated, err := common.WithRateLimitAttempt(ctx, metadata, classification)
+	annotated, err := common.WithRateLimitAttemptCached(ctx, metadata, classification, cache)
 	if err != nil {
 		common.LogRateLimitObservationError(nil, "Blob request annotation", metadata.Operation, err)
 	}
@@ -194,23 +243,29 @@ func httpRangeSize(value string, total int64) int64 {
 // buckets and dilute throttle evidence.
 type s3RateLimitObject struct {
 	endpoint, bucket, key string
-	size                  int64
+	// virtualPath and pathStylePath are the request paths for this object, built once.
+	virtualPath, pathStylePath string
+	size                       int64
+	// cache reuses the annotation of consecutive identical GETs of the object.
+	cache common.RateLimitAnnotationCache
 }
 
-func s3RateLimitObjectFromURL(rawURL string, size int64) (s3RateLimitObject, bool) {
+func s3RateLimitObjectFromURL(rawURL string, size int64) (*s3RateLimitObject, bool) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return s3RateLimitObject{}, false
+		return nil, false
 	}
 	parts, err := common.NewS3URLParts(*parsed)
 	if err != nil || parts.BucketName == "" || parts.ObjectKey == "" {
-		return s3RateLimitObject{}, false
+		return nil, false
 	}
-	return s3RateLimitObject{
-		endpoint: common.RateLimitS3EndpointIdentity(parts.Endpoint, parts.BucketName),
-		bucket:   parts.BucketName,
-		key:      parts.ObjectKey,
-		size:     size,
+	return &s3RateLimitObject{
+		endpoint:      common.RateLimitS3EndpointIdentity(parts.Endpoint, parts.BucketName),
+		bucket:        parts.BucketName,
+		key:           parts.ObjectKey,
+		virtualPath:   "/" + parts.ObjectKey,
+		pathStylePath: "/" + parts.BucketName + "/" + parts.ObjectKey,
+		size:          size,
 	}, true
 }
 
@@ -218,12 +273,12 @@ func s3RateLimitObjectFromURL(rawURL string, size int64) (s3RateLimitObject, boo
 // The host is not compared because S3 clients may be redirected to regional
 // endpoints; both virtual-host ("/key") and path-style ("/bucket/key") paths
 // are accepted. Bucket-level requests such as location lookup are ignored.
-func (o s3RateLimitObject) inferAttempt(req *http.Request) context.Context {
+func (o *s3RateLimitObject) inferAttempt(req *http.Request) context.Context {
 	ctx := req.Context()
 	if req.Method != http.MethodGet && req.Method != http.MethodHead {
 		return ctx
 	}
-	if req.URL.Path != "/"+o.key && req.URL.Path != "/"+o.bucket+"/"+o.key {
+	if req.URL.Path != o.virtualPath && req.URL.Path != o.pathStylePath {
 		return ctx
 	}
 	metadata := common.RateLimitAttemptMetadata{
@@ -237,9 +292,9 @@ func (o s3RateLimitObject) inferAttempt(req *http.Request) context.Context {
 			metadata.Bytes = httpRangeSize(byteRange, o.size)
 		}
 	}
-	annotated, err := common.WithRateLimitAttempt(ctx, metadata, common.RateLimitClassificationContext{
+	annotated, err := common.WithRateLimitAttemptCached(ctx, metadata, common.RateLimitClassificationContext{
 		Side: common.RateLimitSource, Provider: common.RateLimitProviderS3,
-	})
+	}, &o.cache)
 	if err != nil {
 		common.LogRateLimitObservationError(nil, "S3 request annotation", metadata.Operation, err)
 	}
