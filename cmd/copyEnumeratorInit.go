@@ -23,7 +23,6 @@ import (
 	"github.com/Azure/azure-storage-azcopy/v10/common/ternary"
 
 	"github.com/Azure/azure-storage-azcopy/v10/common/buildmode"
-	"github.com/Azure/azure-storage-azcopy/v10/common/enum"
 	"github.com/Azure/azure-storage-azcopy/v10/jobsAdmin"
 
 	"github.com/Azure/azure-storage-azcopy/v10/common"
@@ -51,7 +50,9 @@ func (cca *CookedCopyCmdArgs) validateSourceDir(traverser ResourceTraverser) err
 }
 
 func (cca *CookedCopyCmdArgs) initEnumerator(jobPartOrder common.CopyJobPartOrderRequest, srcCredInfo cred.CredentialInfo, ctx context.Context) (*CopyEnumerator, error) {
-	ctx = ensureRateLimitAccounting(ctx)
+	ctx = withEnumerationRateLimiting(ctx, cca.jobID,
+		rateLimitEnumerationTarget{cca.Source, cca.FromTo.From(), common.RateLimitSource},
+		rateLimitEnumerationTarget{cca.Destination, cca.FromTo.To(), common.RateLimitTarget})
 	var traverser ResourceTraverser
 	var err error
 	jobPartOrder.FileAttributes = common.FileTransferAttributes{
@@ -402,11 +403,9 @@ func (cca *CookedCopyCmdArgs) isDestDirectory(dst common.ResourceString, ctx con
 		return false
 	}
 
-	// Files->Files with proactive stats on: flag the destination so it does not start
-	// share stats polling, which is source-only.
-	skipDestShareStats := cca.FromTo.From().IsFile() && cca.FromTo.To().IsFile() &&
-		enum.EEnvironmentVariable.EnableAzFilesProactiveStats().Get() == "true"
-
+	if cca.FromTo == common.EFromTo.FileFile() {
+		ctx = withEnumerationRateLimitSide(ctx, common.RateLimitTarget)
+	}
 	rt, err := InitResourceTraverser(dst, cca.FromTo.To(), ctx, InitResourceTraverserOptions{
 		Credential: &dstCredInfo,
 
@@ -419,7 +418,6 @@ func (cca *CookedCopyCmdArgs) isDestDirectory(dst common.ResourceString, ctx con
 
 		ExcludeContainers: cca.excludeContainer,
 		HardlinkHandling:  cca.hardlinks,
-		IsSyncDestination: skipDestShareStats,
 	})
 
 	if err != nil {

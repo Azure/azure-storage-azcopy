@@ -45,7 +45,7 @@ func newGCPSourceInfoProvider(jptm IJobPartTransferMgr) (ISourceInfoProvider, er
 	}
 
 	ctx := jptm.Context()
-	ctx = withPipelineNetworkStats(ctx, nil)
+	ctx = withSourceRequestContext(ctx)
 	p.ctx = ctx
 
 	p.gcpClient, err = gcpClientFactory.GetGCPClient(

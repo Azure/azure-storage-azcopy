@@ -21,7 +21,9 @@
 package ste
 
 import (
+	"context"
 	"net/http"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-storage-azcopy/v10/common"
@@ -29,30 +31,72 @@ import (
 
 type rateLimitObservationPolicy struct{}
 
-// newRateLimitObservationPolicy builds a passive Azure SDK per-retry policy.
+type rateLimitAzureRequestInferenceKey struct{}
+
+// WithAzureRateLimitRequestInference registers a fallback that the Azure SDK
+// per-retry policy calls for requests not annotated explicitly or by transfer
+// inference. infer returns the request context, annotated only when the
+// request should be accounted. It is separate from the common S3 transport
+// hook so an S3 inference never classifies Azure requests.
+func WithAzureRateLimitRequestInference(ctx context.Context, infer func(*http.Request) context.Context) context.Context {
+	return context.WithValue(ctx, rateLimitAzureRequestInferenceKey{}, infer)
+}
+
+// newRateLimitObservationPolicy builds the Azure SDK per-retry accounting policy.
 func newRateLimitObservationPolicy() policy.Policy {
 	return rateLimitObservationPolicy{}
 }
 
-// Do records an annotated HTTP attempt without changing the response or error
-// returned to the SDK's retry policy.
+// Do admits and records an annotated HTTP attempt. Admission waits only in
+// adaptive enforce mode and happens before the attempt is marked in flight;
+// the response or error is returned to the SDK's retry policy unchanged.
 func (rateLimitObservationPolicy) Do(req *policy.Request) (*http.Response, error) {
+	requestContext := req.Raw().Context()
+	_, metadata, _, annotated := common.RateLimitAttemptFromContext(requestContext)
+	if !annotated {
+		requestContext = withInferredBlobRateLimitAttempt(req.Raw())
+		_, metadata, _, annotated = common.RateLimitAttemptFromContext(requestContext)
+	}
+	if !annotated {
+		if infer, ok := requestContext.Value(rateLimitAzureRequestInferenceKey{}).(func(*http.Request) context.Context); ok {
+			requestContext = infer(req.Raw())
+			_, metadata, _, annotated = common.RateLimitAttemptFromContext(requestContext)
+		}
+	}
+	attemptStarted := false
+	if annotated {
+		if requestContext.Value(rateLimitCleanupRequestKey{}) != true {
+			if err := common.AdmitRateLimitAttempt(requestContext); err != nil {
+				return nil, err
+			}
+		}
+		if err := common.RecordRateLimitAttemptStarted(requestContext, time.Now()); err != nil {
+			common.LogRateLimitObservationError(nil, "Azure SDK attempt start", metadata.Operation, err)
+		} else {
+			attemptStarted = true
+		}
+	}
+
 	response, requestErr := req.Next()
-	accounting, metadata, classification, ok := common.RateLimitAttemptFromContext(req.Raw().Context())
-	if !ok {
+	if !annotated {
 		return response, requestErr
 	}
 
 	var observationErr error
 	if response == nil {
 		if requestErr != nil {
-			observationErr = common.ObserveRateLimitTransportFailure(accounting, metadata, classification)
+			observationErr = common.ObserveRateLimitTransportFailureFromContext(requestContext)
 		}
 	} else {
-		observationErr = common.ObserveRateLimitHTTPResponse(accounting, metadata, classification, response)
+		observationErr = common.ObserveRateLimitHTTPResponseFromContext(requestContext, response)
 	}
 	if observationErr != nil {
 		common.LogRateLimitObservationError(nil, "Azure SDK retry observation", metadata.Operation, observationErr)
+	}
+	if attemptStarted {
+		if err := common.RecordRateLimitAttemptFinished(requestContext, time.Now()); err != nil {
+			common.LogRateLimitObservationError(nil, "Azure SDK attempt finish", metadata.Operation, err)
+		}
 	}
 	return response, requestErr
 }

@@ -31,7 +31,8 @@ import (
 
 type urlToAzureFileCopier struct {
 	azureFileSenderBase
-	srcURL string
+	srcURL           string
+	sourceSharePacer common.IOPSPacer
 }
 
 func newURLToAzureFileCopier(jptm IJobPartTransferMgr, destination string, pacer pacer, sip ISourceInfoProvider) (sender, error) {
@@ -47,7 +48,11 @@ func newURLToAzureFileCopier(jptm IJobPartTransferMgr, destination string, pacer
 		return nil, err
 	}
 
-	return &urlToAzureFileCopier{azureFileSenderBase: *senderBase, srcURL: srcURL}, nil
+	return &urlToAzureFileCopier{
+		azureFileSenderBase: *senderBase,
+		srcURL:              srcURL,
+		sourceSharePacer:    sourceSharePacer(srcURL),
+	}, nil
 }
 
 func (u *urlToAzureFileCopier) GenerateCopyFunc(id common.ChunkID, blockIndex int32, adjustedChunkSize int64, chunkIsWholeFile bool) chunkFunc {
@@ -60,12 +65,13 @@ func (u *urlToAzureFileCopier) GenerateCopyFunc(id common.ChunkID, blockIndex in
 			return
 		}
 
-		// upload the range (including application of global pacing. We don't have a separate wait reason for global pacing
-		// so just do it inside the S2SCopyOnWire state). The service pulls the bytes from the source URL, so charge both
-		// bandwidth (adjustedChunkSize) and one IOP for the UploadRangeFromURL REST call.
+		// The service pulls the bytes from the source URL, so charge both source
+		// and destination share budgets for the range. Destination pacing includes
+		// the single global --cap-mbps reservation.
 		u.jptm.LogChunkStatus(id, common.EWaitReason.S2SCopyOnWire())
-		if err := pacerAcquire(u.jptm.Context(), u.pacer, adjustedChunkSize, 1); err != nil {
-			u.jptm.FailActiveUpload("Pacing block (global level)", err)
+		if err := pacerAcquireFileCopyRange(u.jptm.Context(), u.sourceSharePacer, u.pacer, adjustedChunkSize); err != nil {
+			u.jptm.FailActiveUpload("Pacing block (Azure Files share/global)", err)
+			return
 		}
 		// destination auth is OAuth, so we need to use the special policy to add the x-ms-file-request-intent header since the SDK has not yet implemented it.
 		token, err := u.jptm.GetS2SSourceTokenCredential(u.jptm.Context())

@@ -270,8 +270,7 @@ func (s *blockBlobSenderBase) Epilogue() {
 			destBlobTier = nil
 		}
 
-		ctx := withBlobCopyRateLimitAttempt(jptm, "CommitBlockList", common.RateLimitClientSideCopy, 0)
-		_, err := s.destBlockBlobClient.CommitBlockList(ctx, blockIDs,
+		_, err := s.destBlockBlobClient.CommitBlockList(jptm.Context(), blockIDs,
 			&blockblob.CommitBlockListOptions{
 				HTTPHeaders:  &s.headersToApply,
 				Metadata:     s.metadataToApply,
@@ -377,7 +376,7 @@ func (s *blockBlobSenderBase) Cleanup() {
 	if jptm.IsDeadInflight() && atomic.LoadInt32(&s.atomicChunksWritten) != 0 {
 		// there is a possibility that some uncommitted blocks will be there
 		// Delete the uncommitted blobs
-		deletionContext, cancelFn := context.WithTimeout(context.WithValue(context.Background(), ServiceAPIVersionOverride, DefaultServiceApiVersion), 30*time.Second)
+		deletionContext, cancelFn := context.WithTimeout(context.WithValue(withRateLimitCleanupContext(jptm.Context()), ServiceAPIVersionOverride, DefaultServiceApiVersion), 30*time.Second)
 		defer cancelFn()
 		if jptm.WasCanceled() {
 			// If we cancelled, and the only blocks that exist are uncommitted, then clean them up.

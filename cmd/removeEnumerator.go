@@ -48,7 +48,7 @@ func newRemoveEnumerator(cca *CookedCopyCmdArgs) (enumerator *CopyEnumerator, er
 	var sourceTraverser ResourceTraverser
 
 	ctx := context.WithValue(context.TODO(), ste.ServiceAPIVersionOverride, ste.DefaultServiceApiVersion)
-	ctx = ensureRateLimitAccounting(ctx)
+	ctx = withEnumerationRateLimiting(ctx, cca.jobID, rateLimitEnumerationTarget{cca.Source, cca.FromTo.From(), common.RateLimitTarget})
 
 	srcCredInfo, err := GetTargetCredInfo(cca.Source, cca.FromTo.From(), GetTargetCredInfoOptions{
 		Context:            ctx,

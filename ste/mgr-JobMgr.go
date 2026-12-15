@@ -353,7 +353,8 @@ func (jm *jobMgr) Reset(appCtx context.Context, commandString string) IJobMgr {
 	}
 	jm.logConcurrencyParameters()
 	jm.ctx, jm.cancel = context.WithCancel(appCtx)
-	jm.rateLimitAccounting = common.NewRateLimitAccounting()
+	// Shared with this job's enumerator so ops control sees listing and copy work.
+	jm.rateLimitAccounting = common.RateLimitAccountingForJob(jm.jobID)
 	jm.ctx = common.WithRateLimitAccounting(jm.ctx, jm.rateLimitAccounting)
 	atomic.StoreUint64(&jm.atomicNumberOfBytesCovered, 0)
 	atomic.StoreUint64(&jm.atomicTotalBytesToXfer, 0)
@@ -983,6 +984,7 @@ func (jm *jobMgr) DeferredCleanupJobMgr() {
 	// Call jm.Cancel to signal routines workdone.
 	// This will take care of any jobPartMgr release.
 	jm.Cancel()
+	common.ReleaseRateLimitAccounting(jm.jobID)
 
 	// Remove JobPartsMgr from jobPartMgr kv.
 	jm.deleteJobPartsMgrs()

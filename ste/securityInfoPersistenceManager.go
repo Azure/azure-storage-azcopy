@@ -33,7 +33,7 @@ func newSecurityInfoPersistenceManager(ctx context.Context) *securityInfoPersist
 // Technically, yes, GetSDDLFromID can be used in conjunction with PutSDDL.
 // Being realistic though, GetSDDLFromID will only be called when downloading,
 // and PutSDDL will only be called when uploading/doing S2S.
-func (sipm *securityInfoPersistenceManager) PutSDDL(sddlString string, shareClient *share.Client) (string, error) {
+func (sipm *securityInfoPersistenceManager) PutSDDL(ctx context.Context, sddlString string, shareClient *share.Client) (string, error) {
 	sddlKey := shareClient.URL() + "|SDDL|" + sddlString
 
 	// Acquire a read lock.
@@ -48,7 +48,10 @@ func (sipm *securityInfoPersistenceManager) PutSDDL(sddlString string, shareClie
 		return id.(string), nil
 	}
 
-	cResp, err := shareClient.CreatePermission(sipm.ctx, sddlString, nil)
+	if _, ok := ctx.Value(azureFilesDestinationPacingKey{}).(azureFilesDestinationPacing); !ok {
+		ctx = sipm.ctx
+	}
+	cResp, err := shareClient.CreatePermission(ctx, sddlString, nil)
 
 	if err != nil {
 		return "", err
@@ -64,7 +67,7 @@ func (sipm *securityInfoPersistenceManager) PutSDDL(sddlString string, shareClie
 }
 
 func (sipm *securityInfoPersistenceManager) GetSDDLFromID(id string, shareClient *share.Client) (string, error) {
-	
+
 	//GetPermission call only works against the share root, and not against a share snapshot
 	sddlKey := shareClient.URL() + "|ID|" + id
 
@@ -79,7 +82,7 @@ func (sipm *securityInfoPersistenceManager) GetSDDLFromID(id string, shareClient
 	}
 
 	//remove snap if any
-	shareClient, err := shareClient.WithSnapshot("") 
+	shareClient, err := shareClient.WithSnapshot("")
 	if err != nil {
 		return "", err
 	}

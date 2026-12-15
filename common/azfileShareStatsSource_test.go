@@ -191,13 +191,19 @@ func TestPollStats_CounterReset_ZerosThrottleCounts(t *testing.T) {
 	// After reset, throttle counts should be zero.
 	assert.Equal(t, int64(0), stats.IopsThrottleCount)
 	assert.Equal(t, int64(0), stats.BandwidthThrottleCount)
+
+	// Counters from the reset poll are the new baseline, not a new throttle.
+	stats, err = src.PollStats()
+	require.NoError(t, err)
+	assert.Zero(t, stats.IopsThrottleCount)
+	assert.Zero(t, stats.BandwidthThrottleCount)
 }
 
 // ============================================================================
 // PollStats — no throttling block (non-premium share)
 // ============================================================================
 
-func TestPollStats_NoThrottlingBlock_ReturnsZeroLimits(t *testing.T) {
+func TestPollStats_NoThrottlingBlock_IsUnsupported(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte(`<ShareStats><ShareUsageBytes>100</ShareUsageBytes></ShareStats>`))
@@ -205,19 +211,26 @@ func TestPollStats_NoThrottlingBlock_ReturnsZeroLimits(t *testing.T) {
 	defer server.Close()
 
 	src := NewAzfileShareStatsSource(server.URL+"/myshare", server.Client(), sourceTestLogger{})
-	stats, err := src.PollStats()
-	require.NoError(t, err)
-
-	// All zeros = unlimited, no throttles.
-	assert.Equal(t, int64(0), stats.IopsLimit)
-	assert.Equal(t, int64(0), stats.BandwidthLimitBytesPerSec)
-	assert.Equal(t, int64(0), stats.IopsThrottleCount)
-	assert.Equal(t, int64(0), stats.BandwidthThrottleCount)
+	_, err := src.PollStats()
+	require.ErrorIs(t, err, ErrShareStatsUnsupported)
 }
 
 // ============================================================================
 // PollStats — HTTP error
 // ============================================================================
+
+func TestPollStats_UnsupportedHTTPError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("x-ms-error-code", "FeatureNotSupportedOnAccount")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("GetShareStats is not supported for this account"))
+	}))
+	defer server.Close()
+
+	src := NewAzfileShareStatsSource(server.URL+"/myshare", server.Client(), sourceTestLogger{})
+	_, err := src.PollStats()
+	require.ErrorIs(t, err, ErrShareStatsUnsupported)
+}
 
 func TestPollStats_HTTPError_ReturnsError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -229,6 +242,44 @@ func TestPollStats_HTTPError_ReturnsError(t *testing.T) {
 	src := NewAzfileShareStatsSource(server.URL+"/myshare", server.Client(), sourceTestLogger{})
 	_, err := src.PollStats()
 	assert.Error(t, err)
+}
+
+func TestPollStats_CachesUnsupportedButRetriesTransientErrors(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		status      int
+		code        string
+		body        string
+		unsupported bool
+	}{
+		{"unsupported response", http.StatusBadRequest, "FeatureNotSupportedOnAccount", "<Error/>", true},
+		{"missing block", http.StatusOK, "", "<ShareStats/>", true},
+		{"transient failure", http.StatusServiceUnavailable, "ServerBusy", "<Error/>", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("x-ms-error-code", test.code)
+				w.WriteHeader(test.status)
+				_, _ = w.Write([]byte(test.body))
+			}))
+			defer server.Close()
+			source := NewAzfileShareStatsSource(server.URL+"/share", server.Client(), sourceTestLogger{})
+			for i := 0; i < 3; i++ {
+				_, err := source.PollStats()
+				require.Error(t, err)
+				if test.unsupported {
+					require.ErrorIs(t, err, ErrShareStatsUnsupported)
+				}
+			}
+			want := int32(3)
+			if test.unsupported {
+				want = 1
+			}
+			assert.Equal(t, want, calls.Load())
+		})
+	}
 }
 
 // ============================================================================
@@ -262,7 +313,7 @@ func TestShareStatsSourceFactory_CreatesSource(t *testing.T) {
 	key := server.URL[len("http://"):] + "/myshare"
 	factory := ShareStatsSourceFactory(server.Client(), sourceTestLogger{})
 
-	src := factory(key, server.URL+"/myshare")
+	src := factory(key, server.URL+"/myshare", nil)
 	require.NotNil(t, src)
 
 	// Since the test server uses http://, but the factory prepends https://,
