@@ -41,7 +41,7 @@ type rateLimitWorkSeries struct {
 	lastSeen int64
 }
 
-// rateLimitWorkHistory keeps recent per-key totals; RateLimitAccounting.mu
+// rateLimitWorkHistory keeps recent per-key totals; RateLimitAccounting.workMu
 // protects every field in this structure.
 type rateLimitWorkHistory struct {
 	bucketSeconds [rateLimitWorkHistorySeconds]int64
@@ -304,36 +304,14 @@ func (h *rateLimitWorkHistory) snapshot(start, end time.Time) (RateLimitWorkRate
 	snapshot := RateLimitWorkRateSnapshot{
 		Start:          start,
 		End:            end,
-		Complete:       h.hasHistory && startSecond >= h.firstSecond && endSecond-1 <= h.latestSecond,
+		Complete:       h.covers(startSecond, endSecond),
 		DroppedUpdates: h.dropped,
 		Rates:          make(map[RateLimitWorkKey]RateLimitWorkRate),
-	}
-	if snapshot.Complete {
-		for second := startSecond; second < endSecond; second++ {
-			if !h.bucketMatches(second) {
-				snapshot.Complete = false
-				break
-			}
-		}
-	}
-	if h.hasLoss && h.lossFrom < endSecond && h.lossUntil > startSecond {
-		snapshot.Complete = false
 	}
 
 	seconds := float64(endSecond - startSecond)
 	for key, series := range h.streams {
-		var counts RateLimitWorkCounts
-		for second := startSecond; second < endSecond; second++ {
-			index := second % rateLimitWorkHistorySeconds
-			if index < 0 {
-				index += rateLimitWorkHistorySeconds
-			}
-			slot := series.slots[index]
-			if slot.second == second {
-				counts.OfferedUnits += slot.counts.OfferedUnits
-				counts.GoodputUnits += slot.counts.GoodputUnits
-			}
-		}
+		counts := series.sum(startSecond, endSecond)
 		if counts.OfferedUnits != 0 || counts.GoodputUnits != 0 {
 			snapshot.Rates[key] = RateLimitWorkRate{
 				OfferedUnitsPerSecond: float64(counts.OfferedUnits) / seconds,
@@ -342,6 +320,37 @@ func (h *rateLimitWorkHistory) snapshot(start, end time.Time) (RateLimitWorkRate
 		}
 	}
 	return snapshot, nil
+}
+
+// covers reports whether every second in [startSecond, endSecond) is held by
+// retained, loss-free history.
+func (h *rateLimitWorkHistory) covers(startSecond, endSecond int64) bool {
+	if !h.hasHistory || startSecond < h.firstSecond || endSecond-1 > h.latestSecond {
+		return false
+	}
+	for second := startSecond; second < endSecond; second++ {
+		if !h.bucketMatches(second) {
+			return false
+		}
+	}
+	return !(h.hasLoss && h.lossFrom < endSecond && h.lossUntil > startSecond)
+}
+
+// sum totals one key's work over [startSecond, endSecond).
+func (s *rateLimitWorkSeries) sum(startSecond, endSecond int64) RateLimitWorkCounts {
+	var counts RateLimitWorkCounts
+	for second := startSecond; second < endSecond; second++ {
+		index := second % rateLimitWorkHistorySeconds
+		if index < 0 {
+			index += rateLimitWorkHistorySeconds
+		}
+		slot := &s.slots[index]
+		if slot.second == second {
+			counts.OfferedUnits += slot.counts.OfferedUnits
+			counts.GoodputUnits += slot.counts.GoodputUnits
+		}
+	}
+	return counts
 }
 
 // RateLimitWorkRates returns work rates for a whole-second interval. The
@@ -356,10 +365,48 @@ func (a *RateLimitAccounting) RateLimitWorkRatesAt(start, end, now time.Time) (R
 	if a == nil {
 		return RateLimitWorkRateSnapshot{}, errors.New("rate-limit accounting is nil")
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.workMu.Lock()
+	defer a.workMu.Unlock()
 	a.workHistory.advance(now)
 	return a.workHistory.snapshot(start, end)
+}
+
+// measureRateLimitWork sums offered and goodput rates over [start, end) for
+// the keys selected by owns, without building a per-key snapshot. complete is
+// false when the history cannot prove full coverage of the interval, exactly as
+// RateLimitWorkRateSnapshot.Complete.
+func (a *RateLimitAccounting) measureRateLimitWork(start, end, now time.Time, owns func(RateLimitWorkKey) bool) (offered, goodput float64, complete bool, err error) {
+	if a == nil {
+		return 0, 0, false, errors.New("rate-limit accounting is nil")
+	}
+	startSecond, endSecond := start.Unix(), end.Unix()
+	if start.Nanosecond() != 0 || end.Nanosecond() != 0 {
+		return 0, 0, false, errors.New("rate-limit work interval must use whole-second boundaries")
+	}
+	if endSecond <= startSecond {
+		return 0, 0, false, errors.New("rate-limit work interval end must be after start")
+	}
+	if endSecond-startSecond > rateLimitWorkHistorySeconds {
+		return 0, 0, false, fmt.Errorf("rate-limit work interval exceeds %d-second retention", rateLimitWorkHistorySeconds)
+	}
+
+	a.workMu.Lock()
+	defer a.workMu.Unlock()
+	a.workHistory.advance(now)
+	if !a.workHistory.covers(startSecond, endSecond) {
+		return 0, 0, false, nil
+	}
+	var total RateLimitWorkCounts
+	for key, series := range a.workHistory.streams {
+		if !owns(key) {
+			continue
+		}
+		counts := series.sum(startSecond, endSecond)
+		total.OfferedUnits += counts.OfferedUnits
+		total.GoodputUnits += counts.GoodputUnits
+	}
+	seconds := float64(endSecond - startSecond)
+	return float64(total.OfferedUnits) / seconds, float64(total.GoodputUnits) / seconds, true, nil
 }
 
 // rateLimitSecondStart rounds at down to its UTC whole-second boundary.

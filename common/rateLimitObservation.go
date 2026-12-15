@@ -1232,12 +1232,17 @@ type rateLimitResponseSample struct {
 type RateLimitAccounting struct {
 	traceActivationOnce sync.Once
 	evidenceTickerOnce  sync.Once
-	mu                  sync.Mutex
-	responses           map[RateLimitStreamKey]RateLimitResponseCounts
-	diagnostics         map[RateLimitDiagnosticKey]uint64
-	work                map[RateLimitWorkKey]RateLimitWorkCounts
-	workHistory         rateLimitWorkHistory
-	evidence            *rateLimitEvidenceCollector
+	// mu guards the cumulative response and diagnostic counters. workMu guards
+	// work and workHistory, which the controller tick scans once per second, so
+	// those scans never block response counting. Neither lock is held while
+	// taking the other.
+	mu          sync.Mutex
+	workMu      sync.Mutex
+	responses   map[RateLimitStreamKey]RateLimitResponseCounts
+	diagnostics map[RateLimitDiagnosticKey]uint64
+	work        map[RateLimitWorkKey]RateLimitWorkCounts
+	workHistory rateLimitWorkHistory
+	evidence    *rateLimitEvidenceCollector
 	// partitionPrefixes maps tracked rateLimitPrefixKey groups to their
 	// *rateLimitPrefixSlot; at most rateLimitMaxPartitionPrefixes at once.
 	partitionPrefixes    sync.Map
@@ -1325,14 +1330,19 @@ func (a *RateLimitAccounting) recordResponseSamples(samples []rateLimitResponseS
 			a.diagnostics[sample.diagnostic]++
 		}
 	}
-	for _, delta := range work {
-		counts := a.work[delta.key]
-		counts.OfferedUnits += delta.offered
-		counts.GoodputUnits += delta.goodput
-		a.work[delta.key] = counts
-		a.workHistory.record(delta.key, delta.offered, delta.goodput, observedAt)
-	}
 	a.mu.Unlock()
+
+	if len(work) > 0 {
+		a.workMu.Lock()
+		for _, delta := range work {
+			counts := a.work[delta.key]
+			counts.OfferedUnits += delta.offered
+			counts.GoodputUnits += delta.goodput
+			a.work[delta.key] = counts
+			a.workHistory.record(delta.key, delta.offered, delta.goodput, observedAt)
+		}
+		a.workMu.Unlock()
+	}
 
 	if a.evidence != nil {
 		a.evidence.recordResponses(samples, observedAt)
@@ -1384,8 +1394,8 @@ func (a *RateLimitAccounting) recordWork(key RateLimitWorkKey, units int64, good
 		return fmt.Errorf("rate-limit work units must be non-negative, got %d", units)
 	}
 
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.workMu.Lock()
+	defer a.workMu.Unlock()
 	counts := a.work[key]
 	var delta rateLimitWorkDelta
 	delta.key = key
@@ -1434,8 +1444,8 @@ func (a *RateLimitAccounting) WorkSnapshot() map[RateLimitWorkKey]RateLimitWorkC
 	if a == nil {
 		return nil
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.workMu.Lock()
+	defer a.workMu.Unlock()
 	snapshot := make(map[RateLimitWorkKey]RateLimitWorkCounts, len(a.work))
 	for key, counts := range a.work {
 		snapshot[key] = counts

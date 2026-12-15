@@ -124,9 +124,9 @@ func (a *RateLimitAccounting) AdvanceRateLimitEvidence(now time.Time) RateLimitE
 
 // advanceRateLimitWork initializes elapsed work buckets under the accounting lock.
 func (a *RateLimitAccounting) advanceRateLimitWork(now time.Time) {
-	a.mu.Lock()
+	a.workMu.Lock()
 	a.workHistory.advance(now)
-	a.mu.Unlock()
+	a.workMu.Unlock()
 }
 
 // RateLimitEvidenceSnapshot returns recent closed and currently open windows.

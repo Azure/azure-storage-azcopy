@@ -718,15 +718,9 @@ func rateLimitWindowRatio(window RateLimitEvidenceWindow) float64 {
 // measure sums this controller's offered and goodput rates over [start, end).
 // ok is false when the work history cannot prove complete coverage.
 func (c *rateLimitAdaptiveController) measure(accounting *RateLimitAccounting, start, end, now time.Time) (offered, goodput float64, ok bool) {
-	snapshot, err := accounting.RateLimitWorkRatesAt(start, end, now)
-	if err != nil || !snapshot.Complete {
+	offered, goodput, complete, err := accounting.measureRateLimitWork(start, end, now, c.ownsWork)
+	if err != nil || !complete {
 		return 0, 0, false
-	}
-	for key, rate := range snapshot.Rates {
-		if c.ownsWork(key) {
-			offered += rate.OfferedUnitsPerSecond
-			goodput += rate.GoodputUnitsPerSecond
-		}
 	}
 	return offered, goodput, true
 }
