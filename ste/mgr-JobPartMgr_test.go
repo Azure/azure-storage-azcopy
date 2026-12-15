@@ -21,10 +21,130 @@
 package ste
 
 import (
-	"github.com/stretchr/testify/assert"
+	"context"
+	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/Azure/azure-storage-azcopy/v10/common"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+type selectionCompletionJobMgr struct {
+	IJobMgr
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (m *selectionCompletionJobMgr) ReportJobPartDone(jobPartProgressInfo) {
+	close(m.entered)
+	<-m.release
+}
+
+func (*selectionCompletionJobMgr) Log(common.LogLevel, string) {}
+
+func TestSelectionTransferCompletionWaitsForRuntimeEpilog(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "part")
+	require.NoError(t, err)
+	defer file.Close()
+	size := int64(unsafe.Sizeof(JobPartPlanHeader{}))
+	require.NoError(t, file.Truncate(size))
+	mapped, err := common.NewMMF(file, true, 0, size)
+	require.NoError(t, err)
+	defer mapped.Unmap()
+	manager := &selectionCompletionJobMgr{entered: make(chan struct{}), release: make(chan struct{})}
+	part := &jobPartMgr{jobMgr: manager, planMMF: (*JobPartPlanMMF)(mapped)}
+	part.Plan().NumTransfers = 1
+	part.Plan().SetJobPartStatus(common.EJobStatus.Completed())
+	atomic.StoreUint32(&part.atomicSchedulingDone, 1)
+	require.False(t, part.TransfersComplete(), "persisted completion is not runtime completion")
+
+	done := make(chan struct{})
+	var release sync.Once
+	defer func() {
+		release.Do(func() { close(manager.release) })
+		<-done
+	}()
+	go func() {
+		defer close(done)
+		part.ReportTransferDone(common.ETransferStatus.Success())
+	}()
+	<-manager.entered
+	require.False(t, part.TransfersComplete(), "the last epilog is still using the plan")
+	release.Do(func() { close(manager.release) })
+	<-done
+	require.True(t, part.TransfersComplete())
+	atomic.StoreUint32(&part.atomicSchedulingDone, 0)
+	require.False(t, part.TransfersComplete(), "scheduling must also have returned")
+}
+
+type selectionQuietLogger struct{ common.ILoggerResetable }
+
+func (selectionQuietLogger) ShouldLog(common.LogLevel) bool { return false }
+func (selectionQuietLogger) Log(common.LogLevel, string)    {}
+
+type selectionQuietChunkLogger struct{ common.ChunkStatusLoggerCloser }
+
+func (selectionQuietChunkLogger) FlushLog() {}
+
+func TestSelectionCancellationDoesNotCompleteAPartOrCloseTransferReports(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "part")
+	require.NoError(t, err)
+	defer file.Close()
+	size := int64(unsafe.Sizeof(JobPartPlanHeader{}))
+	require.NoError(t, file.Truncate(size))
+	mapped, err := common.NewMMF(file, true, 0, size)
+	require.NoError(t, err)
+	defer mapped.Unmap()
+	part := &jobPartMgr{planMMF: (*JobPartPlanMMF)(mapped)}
+	part.Plan().SetJobStatus(common.EJobStatus.Cancelling())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager := &jobMgr{
+		ctx: ctx, cancel: cancel, jobPartMgrs: newJobPartToJobPartMgr(),
+		jobPartProgress: make(chan jobPartProgressInfo), reportCancelCh: make(chan struct{}, 1), partReporterDone: make(chan struct{}),
+		logger: selectionQuietLogger{}, chunkStatusLogger: selectionQuietChunkLogger{},
+		jstm: &jobStatusManager{
+			xferDone: make(chan xferDoneMsg, 1), xferDoneDrained: make(chan struct{}),
+			statusMgrDone: make(chan struct{}), listReq: make(chan struct{}), respChan: make(chan common.ListJobSummaryResponse),
+		},
+	}
+	manager.jobPartMgrs.Set(0, part)
+	manager.jobPartMgrs.Set(1, part)
+	go manager.handleStatusUpdateMessage()
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		manager.reportJobPartDoneHandler()
+	}()
+	defer func() {
+		manager.reportCancelCh <- struct{}{}
+		select {
+		case <-stopped:
+			require.True(t, manager.statusMgrClosed(), "cleanup left the incomplete job's status reporter running")
+		case <-time.After(time.Second):
+			t.Error("part reporter did not stop")
+		}
+	}()
+	manager.Cancel()
+	reported := make(chan struct{})
+	manager.ReportJobPartDone(jobPartProgressInfo{completionChan: reported})
+	select {
+	case <-reported:
+	case <-time.After(time.Second):
+		t.Fatal("cancellation prevented the remaining part from reporting")
+	}
+	require.Equal(t, uint32(1), atomic.LoadUint32(&manager.partsDone), "cancellation is not a completed part")
+	manager.SendXferDoneMsg(xferDoneMsg{TransferStatus: common.ETransferStatus.Success()})
+	require.Eventually(t, func() bool {
+		return manager.ListJobSummary().TransfersCompleted == 1
+	}, time.Second, time.Millisecond, "incomplete enumeration must still accept transfer epilogs")
+}
 
 func TestInferContentType(t *testing.T) {
 	a := assert.New(t)

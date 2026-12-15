@@ -50,6 +50,7 @@ type copyTransferProcessor struct {
 	symlinkHandlingType    common.SymlinkHandlingType
 	dryrunMode             bool
 	hardlinkHandlingType   common.HardlinkHandlingType
+	selectionFilesOnly     bool
 
 	//XDM: This is only essential when sync is through syncOrchestrator
 	syncTransferMutex sync.Mutex // mutex to synchronize access to the transfer scheduler
@@ -172,7 +173,13 @@ func (d DryrunTransfer) MarshalJSON() ([]byte, error) {
 }
 
 func (s *copyTransferProcessor) scheduleCopyTransfer(storedObject StoredObject) (err error) {
+	if s.selectionFilesOnly && storedObject.entityType == common.EEntityType.Folder() {
+		return nil
+	}
+	return s.scheduleTransfer(storedObject)
+}
 
+func (s *copyTransferProcessor) scheduleTransfer(storedObject StoredObject) (err error) {
 	// Escape paths on destinations where the characters are invalid
 	// And re-encode them where the characters are valid.
 	var srcRelativePath, dstRelativePath string

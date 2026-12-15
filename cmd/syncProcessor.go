@@ -50,8 +50,9 @@ func newSyncTransferProcessor(cca *cookedSyncCmdArgs,
 
 	// note that the source and destination, along with the template are given to the generic processor's constructor
 	// this means that given an object with a relative path, this processor already knows how to schedule the right kind of transfers
-	return newCopyTransferProcessor(copyJobTemplate, numOfTransfersPerPart, cca.source, cca.destination,
+	processor := newCopyTransferProcessor(copyJobTemplate, numOfTransfersPerPart, cca.source, cca.destination,
 		reportFirstPart, reportFinalPart, cca.preserveAccessTier, cca.dryrunMode)
+	return processor
 }
 
 // base for delete processors targeting different resources
@@ -78,6 +79,7 @@ type interactiveDeleteProcessor struct {
 
 	// dryrunMode
 	dryrunMode bool
+	strict     bool
 }
 
 func (d *interactiveDeleteProcessor) removeImmediately(object StoredObject) (err error) {
@@ -121,6 +123,9 @@ func (d *interactiveDeleteProcessor) removeImmediately(object StoredObject) (err
 		glcm.Info(msg + "; check the scanning log file for more details")
 		if azcopyScanningLogger != nil {
 			azcopyScanningLogger.Log(common.LogError, msg+": "+err.Error())
+		}
+		if err != nil && d.strict {
+			return err
 		}
 	}
 

@@ -42,6 +42,7 @@ import (
 
 // allow us to iterate through a path pointing to the blob endpoint
 type blobTraverser struct {
+	manifest      *manifestTraversalState
 	rawURL        string
 	serviceClient *service.Client
 	ctx           context.Context
@@ -118,6 +119,10 @@ func (e ErrorBlobInfo) Location() common.Location {
 // END - Implementing methods defined in TraverserErrorItemInfo
 
 func (t *blobTraverser) writeToBlobErrorChannel(err ErrorBlobInfo) {
+	if t.manifest != nil {
+		t.manifest.record(err.ErrorMessage())
+		return
+	}
 	if t.errorChannel != nil {
 		select {
 		case t.errorChannel <- err:
@@ -223,7 +228,8 @@ retry:
 	}
 	props, err := blobClient.GetProperties(t.ctx, &blob.GetPropertiesOptions{CPKInfo: t.cpkOptions.GetCPKInfo()})
 
-	if err != nil && strings.HasSuffix(blobURLParts.BlobName, common.AZCOPY_PATH_SEPARATOR_STRING) {
+	if err != nil && strings.HasSuffix(blobURLParts.BlobName, common.AZCOPY_PATH_SEPARATOR_STRING) &&
+		(t.manifest == nil || bloberror.HasCode(err, bloberror.BlobNotFound)) {
 		// Trim & retry, maybe the directory stub is DFS style.
 		blobURLParts.BlobName = strings.TrimSuffix(blobURLParts.BlobName, common.AZCOPY_PATH_SEPARATOR_STRING)
 		goto retry
@@ -270,6 +276,22 @@ func (t *blobTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 	// check if the url points to a single blob
 	blobProperties, isBlob, isDirStub, blobName, err := t.getPropertiesIfSingleBlob()
 
+	if t.manifest != nil {
+		if t.manifest.kind == ManifestExact {
+			if err != nil {
+				return err
+			}
+			if !isBlob || isDirStub {
+				return ErrManifestEntryType
+			}
+		} else if err != nil && !bloberror.HasCode(err, bloberror.BlobNotFound) {
+			return err
+		}
+		if isDirStub {
+			t.manifest.markFound()
+		}
+	}
+
 	var respErr *azcore.ResponseError
 	if errors.As(err, &respErr) {
 		errorBlobInfo := ErrorBlobInfo{
@@ -314,7 +336,7 @@ func (t *blobTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 		}
 
 		relPath := ""
-		if strings.HasSuffix(blobName, "/") {
+		if strings.HasSuffix(blobName, "/") && t.manifest == nil {
 			relPath = "\x00" // Because the ste will trim the / suffix from our source, or we may not already have it.
 		}
 
@@ -336,6 +358,9 @@ func (t *blobTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 		if t.s2sPreserveSourceTags {
 			blobTagsMap, err := t.getBlobTags()
 			if err != nil {
+				if t.manifest != nil {
+					return fmt.Errorf("read selected blob tags: %w", err)
+				}
 				panic("Couldn't fetch blob tags due to error: " + err.Error())
 			}
 			if len(blobTagsMap) > 0 {

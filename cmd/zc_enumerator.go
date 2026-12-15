@@ -119,6 +119,9 @@ func (s *StoredObject) isSingleSourceFile() bool {
 	return s.relativePath == "" && (s.entityType == common.EEntityType.File() || s.entityType == common.EEntityType.Hardlink())
 }
 
+// RelativePath is the literal job-root-relative name, before destination encoding.
+func (s StoredObject) RelativePath() string { return s.relativePath }
+
 func (s *StoredObject) isSourceRootFolder() bool {
 	return s.relativePath == "" && s.entityType == common.EEntityType.Folder()
 }
@@ -380,6 +383,7 @@ type enumerationCounterFunc func(entityType common.EntityType)
 var enumerationCounterFuncNoop enumerationCounterFunc = func(entityType common.EntityType) {}
 
 type InitResourceTraverserOptions struct {
+	SourceSelection  *SourceSelection
 	DestResourceType *common.Location // Used by Azure Files
 
 	Credential                  *common.CredentialInfo // Required for most remote traversers
@@ -440,6 +444,10 @@ func (o *InitResourceTraverserOptions) PerformChecks() error {
 func InitResourceTraverser(resource common.ResourceString, resourceLocation common.Location, ctx context.Context, opts InitResourceTraverserOptions) (ResourceTraverser, error) {
 	if ctx == nil {
 		return nil, errors.New("a valid context must be supplied to create a traverser")
+	}
+	if opts.SourceSelection != nil && (resourceLocation != common.ELocation.Local() ||
+		opts.ListOfFiles != nil || opts.ListOfVersionIDs != nil || strings.Contains(resource.ValueLocal(), "*")) {
+		return nil, errors.New("time selection requires a mounted source root without manifest, list, version, or wildcard selection")
 	}
 
 	err := opts.PerformChecks()
@@ -730,6 +738,9 @@ func InitResourceTraverser(resource common.ResourceString, resourceLocation comm
 		panic("sanity check: somehow didn't spawn a traverser")
 	}
 
+	if opts.SourceSelection != nil {
+		return opts.SourceSelection.wrap(ctx, resource, output)
+	}
 	return output, nil
 }
 
@@ -782,6 +793,9 @@ type preFilterProvider interface {
 // they define the work flow in the most generic terms
 
 type syncEnumerator struct {
+	manifestEnumerate func() error
+	selection         *selectionSyncState
+	ctx               context.Context
 	// these allow us to go through the source and destination
 	// there is flexibility in which side we scan first, it could be either the source or the destination
 	primaryTraverser   ResourceTraverser
@@ -830,6 +844,24 @@ func newSyncEnumerator(primaryTraverser, secondaryTraverser ResourceTraverser, i
 }
 
 func (e *syncEnumerator) Enumerate() (err error) {
+	checkContext := func() error {
+		if e.ctx != nil && (e.selection != nil || e.primaryTraverserTemplate.options.SourceSelection != nil) {
+			return e.ctx.Err()
+		}
+		return nil
+	}
+	if e.manifestEnumerate != nil {
+		if err := e.manifestEnumerate(); err != nil {
+			return err
+		}
+		return e.finalize()
+	}
+	if e.selection != nil {
+		defer func() { err = errors.Join(err, e.selection.close()) }()
+	}
+	if err = checkContext(); err != nil {
+		return err
+	}
 	handleAcceptableErrors := func() {
 		switch {
 		case err == nil: // don't do any error checking
@@ -843,8 +875,26 @@ func (e *syncEnumerator) Enumerate() (err error) {
 	}
 
 	// enumerate the primary resource and build lookup map
-	err = e.primaryTraverser.Traverse(noPreProccessor, e.objectIndexer.store, e.filters)
-	handleAcceptableErrors()
+	sourceProcessor := e.objectIndexer.store
+	sourceFilters := e.filters
+	targetFilters := e.filters
+	if e.selection != nil {
+		sourceProcessor = e.selection.sourceProcessor(sourceProcessor)
+		sourceFilters = ScopeSelectionFilters(e.filters, "", true)
+		targetFilters = ScopeSelectionFilters(e.filters, "", false)
+	}
+	err = e.primaryTraverser.Traverse(noPreProccessor, sourceProcessor, sourceFilters)
+	if e.selection != nil {
+		if err != nil {
+			return err
+		}
+		if err = e.selection.filter.CheckEnumeration(e.selection.ctx); err != nil {
+			return err
+		}
+	}
+	if e.primaryTraverserTemplate.options.SourceSelection == nil {
+		handleAcceptableErrors()
+	}
 	if err != nil {
 		return err
 	}
@@ -853,13 +903,16 @@ func (e *syncEnumerator) Enumerate() (err error) {
 	// they will be passed to the object comparator
 	// which can process given objects based on what's already indexed
 	// note: transferring can start while scanning is ongoing
-	err = e.secondaryTraverser.Traverse(noPreProccessor, e.objectComparator, e.filters)
+	err = e.secondaryTraverser.Traverse(noPreProccessor, e.objectComparator, targetFilters)
 	handleAcceptableErrors()
 	if err != nil {
 		return
 	}
 
 	// execute the finalize func which may perform useful clean up steps
+	if err = checkContext(); err != nil {
+		return err
+	}
 	err = e.finalize()
 	if err != nil {
 		return
