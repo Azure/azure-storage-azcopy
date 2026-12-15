@@ -23,6 +23,7 @@ package common
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -37,12 +38,16 @@ type rateLimitWorkSlot struct {
 }
 
 type rateLimitWorkSeries struct {
+	// mu serializes concurrent recordShared calls; every other access holds
+	// the history's write lock.
+	mu       sync.Mutex
 	slots    [rateLimitWorkHistorySeconds]rateLimitWorkSlot
 	lastSeen int64
 }
 
 // rateLimitWorkHistory keeps recent per-key totals; RateLimitAccounting.workMu
-// protects every field in this structure.
+// protects every field in this structure. recordShared may run concurrently
+// under the read lock; every other method needs the write lock.
 type rateLimitWorkHistory struct {
 	bucketSeconds [rateLimitWorkHistorySeconds]int64
 	initialized   [rateLimitWorkHistorySeconds]bool
@@ -252,6 +257,51 @@ func (h *rateLimitWorkHistory) record(key RateLimitWorkKey, offered, goodput uin
 	slot.counts.OfferedUnits += offered
 	slot.counts.GoodputUnits += goodput
 	series.lastSeen = second
+}
+
+// recordWorkHistory adds work to the history. In steady state the second's
+// bucket and the key's series already exist, so the attempt takes only the
+// read lock; otherwise it falls back to the exclusive path.
+func (a *RateLimitAccounting) recordWorkHistory(key RateLimitWorkKey, offered, goodput uint64, at time.Time) {
+	a.workMu.RLock()
+	recorded := a.workHistory.recordShared(key, offered, goodput, at)
+	a.workMu.RUnlock()
+	if recorded {
+		return
+	}
+	a.workMu.Lock()
+	a.workHistory.record(key, offered, goodput, at)
+	a.workMu.Unlock()
+}
+
+// recordShared adds attempt units when no history state needs to change: the
+// second is retained, its bucket exists, and the key already has a series. It
+// must run under the history's read lock and reports false when the caller
+// must use record under the write lock.
+func (h *rateLimitWorkHistory) recordShared(key RateLimitWorkKey, offered, goodput uint64, at time.Time) bool {
+	second := at.Unix()
+	if !h.hasHistory || second < h.firstSecond || second > h.latestSecond || !h.bucketMatches(second) {
+		return false
+	}
+	series := h.streams[key]
+	if series == nil {
+		return false
+	}
+	index := second % rateLimitWorkHistorySeconds
+	if index < 0 {
+		index += rateLimitWorkHistorySeconds
+	}
+	series.mu.Lock()
+	slot := &series.slots[index]
+	if slot.second != second {
+		slot.second = second
+		slot.counts = RateLimitWorkCounts{}
+	}
+	slot.counts.OfferedUnits += offered
+	slot.counts.GoodputUnits += goodput
+	series.lastSeen = second
+	series.mu.Unlock()
+	return true
 }
 
 // recordDrop records a history gap that invalidates queries covering that time.

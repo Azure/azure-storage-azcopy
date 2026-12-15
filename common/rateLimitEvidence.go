@@ -42,7 +42,10 @@ const (
 )
 
 type rateLimitEvidenceShard struct {
-	mu      sync.Mutex
+	// mu: attempts that only add to an open window or move an in-flight
+	// count take the read lock and use atomics; creating streams or windows,
+	// closing windows, pruning and snapshots take the write lock.
+	mu      sync.RWMutex
 	streams map[RateLimitStreamKey]*rateLimitEvidenceStream
 }
 
@@ -56,10 +59,62 @@ type rateLimitEvidenceKey struct {
 }
 
 type rateLimitEvidenceStream struct {
-	inFlight int64
+	inFlight atomic.Int64
 	provider RateLimitProvider
-	open     *RateLimitEvidenceWindow
+	open     *rateLimitOpenWindow
 	closed   []RateLimitEvidenceWindow
+}
+
+// rateLimitOpenWindow accumulates one stream window. The counters are atomic
+// so concurrent attempts add under the shard's read lock; the identity fields
+// only change under its write lock.
+type rateLimitOpenWindow struct {
+	stream    RateLimitStreamKey
+	provider  RateLimitProvider
+	startedAt time.Time
+
+	activity          atomic.Bool
+	eligible          atomic.Uint64
+	successes         atomic.Uint64
+	failures          atomic.Uint64
+	throttles         atomic.Uint64
+	unknown           atomic.Uint64
+	transportFailures atomic.Uint64
+}
+
+func (w *rateLimitOpenWindow) add(outcome RateLimitOutcome) {
+	w.activity.Store(true)
+	switch outcome {
+	case RateLimitOutcomeSuccess:
+		w.eligible.Add(1)
+		w.successes.Add(1)
+	case RateLimitOutcomeFailure:
+		w.eligible.Add(1)
+		w.failures.Add(1)
+	case RateLimitOutcomeThrottle:
+		w.eligible.Add(1)
+		w.throttles.Add(1)
+	case RateLimitOutcomeUnknown:
+		w.unknown.Add(1)
+	case RateLimitOutcomeTransportFailure:
+		w.transportFailures.Add(1)
+	}
+}
+
+// snapshot copies the window's current counts into its public form.
+func (w *rateLimitOpenWindow) snapshot() RateLimitEvidenceWindow {
+	return RateLimitEvidenceWindow{
+		Stream:             w.stream,
+		Provider:           w.provider,
+		StartedAt:          w.startedAt,
+		EligibleResponses:  w.eligible.Load(),
+		Successes:          w.successes.Load(),
+		ClassifiedFailures: w.failures.Load(),
+		Throttles:          w.throttles.Load(),
+		Unknown:            w.unknown.Load(),
+		TransportFailures:  w.transportFailures.Load(),
+		Activity:           w.activity.Load(),
+	}
 }
 
 // RateLimitEvidenceWindow is a bounded summary of one non-overlapping stream
@@ -265,6 +320,9 @@ func (c *rateLimitEvidenceCollector) recordResponses(samples []rateLimitResponse
 			continue
 		}
 		shard := &c.shards[ref.shard]
+		if c.recordResponsesShared(shard, samples, ref.shard, at) {
+			continue
+		}
 		shard.mu.Lock()
 		for _, candidate := range samples {
 			candidateRef := candidate.evidenceKey
@@ -279,26 +337,57 @@ func (c *rateLimitEvidenceCollector) recordResponses(samples []rateLimitResponse
 			if stream.open == nil {
 				stream.open = newRateLimitEvidenceWindow(candidateRef.stream, stream.provider, at)
 			}
-			window := stream.open
-			window.Activity = true
-			switch candidate.outcome {
-			case RateLimitOutcomeSuccess:
-				window.EligibleResponses++
-				window.Successes++
-			case RateLimitOutcomeFailure:
-				window.EligibleResponses++
-				window.ClassifiedFailures++
-			case RateLimitOutcomeThrottle:
-				window.EligibleResponses++
-				window.Throttles++
-			case RateLimitOutcomeUnknown:
-				window.Unknown++
-			case RateLimitOutcomeTransportFailure:
-				window.TransportFailures++
-			}
+			stream.open.add(candidate.outcome)
 		}
 		shard.mu.Unlock()
 	}
+}
+
+// maxSharedEvidenceBatch bounds the stack space used to stage a shared update.
+const maxSharedEvidenceBatch = 16
+
+// sharedStreamLocked returns the stream for ref when attempts can update it
+// under the shard's read lock: it exists, has an open window that has not
+// reached its closing boundary, and needs no provider update. Anything else
+// needs the write lock.
+func sharedStreamLocked(shard *rateLimitEvidenceShard, ref rateLimitEvidenceKey, at time.Time) *rateLimitEvidenceStream {
+	stream := shard.streams[ref.stream]
+	if stream == nil || stream.open == nil || (stream.provider == "" && ref.provider != "") {
+		return nil
+	}
+	if rateLimitSecondStart(at).Sub(stream.open.startedAt) >= rateLimitEvidenceMaxWindow {
+		return nil
+	}
+	return stream
+}
+
+// recordResponsesShared adds every sample of one shard under the read lock. It
+// changes nothing and returns false unless all of them qualify, so the caller
+// can redo the whole shard under the write lock.
+func (c *rateLimitEvidenceCollector) recordResponsesShared(shard *rateLimitEvidenceShard, samples []rateLimitResponseSample, index uint8, at time.Time) bool {
+	if len(samples) > maxSharedEvidenceBatch {
+		return false
+	}
+	var windows [maxSharedEvidenceBatch]*rateLimitOpenWindow
+	var outcomes [maxSharedEvidenceBatch]RateLimitOutcome
+	n := 0
+	shard.mu.RLock()
+	defer shard.mu.RUnlock()
+	for _, sample := range samples {
+		if sample.evidenceKey.shard != index {
+			continue
+		}
+		stream := sharedStreamLocked(shard, sample.evidenceKey, at)
+		if stream == nil {
+			return false
+		}
+		windows[n], outcomes[n] = stream.open, sample.outcome
+		n++
+	}
+	for i := 0; i < n; i++ {
+		windows[i].add(outcomes[i])
+	}
+	return true
 }
 
 // recordAttemptStarted marks each prepared stream in flight; it locks each
@@ -316,6 +405,9 @@ func (c *rateLimitEvidenceCollector) recordAttemptStarted(keys []rateLimitEviden
 			continue
 		}
 		shard := &c.shards[ref.shard]
+		if c.recordAttemptStartedShared(shard, keys, ref.shard, at) {
+			continue
+		}
 		shard.mu.Lock()
 		for _, candidate := range keys {
 			if candidate.shard != ref.shard {
@@ -329,11 +421,39 @@ func (c *rateLimitEvidenceCollector) recordAttemptStarted(keys []rateLimitEviden
 			if stream.open == nil {
 				stream.open = newRateLimitEvidenceWindow(candidate.stream, stream.provider, at)
 			}
-			stream.open.Activity = true
-			stream.inFlight++
+			stream.open.activity.Store(true)
+			stream.inFlight.Add(1)
 		}
 		shard.mu.Unlock()
 	}
+}
+
+// recordAttemptStartedShared is the read-lock form of the loop above; see
+// recordResponsesShared.
+func (c *rateLimitEvidenceCollector) recordAttemptStartedShared(shard *rateLimitEvidenceShard, keys []rateLimitEvidenceKey, index uint8, at time.Time) bool {
+	if len(keys) > maxSharedEvidenceBatch {
+		return false
+	}
+	var streams [maxSharedEvidenceBatch]*rateLimitEvidenceStream
+	n := 0
+	shard.mu.RLock()
+	defer shard.mu.RUnlock()
+	for _, candidate := range keys {
+		if candidate.shard != index {
+			continue
+		}
+		stream := sharedStreamLocked(shard, candidate, at)
+		if stream == nil {
+			return false
+		}
+		streams[n] = stream
+		n++
+	}
+	for i := 0; i < n; i++ {
+		streams[i].open.activity.Store(true)
+		streams[i].inFlight.Add(1)
+	}
+	return true
 }
 
 // recordAttemptFinished clears in-flight state for prepared streams, locking
@@ -351,20 +471,59 @@ func (c *rateLimitEvidenceCollector) recordAttemptFinished(keys []rateLimitEvide
 			continue
 		}
 		shard := &c.shards[ref.shard]
+		if c.recordAttemptFinishedShared(shard, keys, ref.shard, at) {
+			continue
+		}
 		shard.mu.Lock()
 		for _, candidate := range keys {
 			if candidate.shard != ref.shard {
 				continue
 			}
 			stream := shard.streams[candidate.stream]
-			if stream == nil || stream.inFlight == 0 {
+			if stream == nil || stream.inFlight.Load() == 0 {
 				continue
 			}
 			c.closeExpiredWindowLocked(candidate.stream, stream, at)
-			stream.inFlight--
+			stream.inFlight.Add(-1)
 		}
 		shard.mu.Unlock()
 	}
+}
+
+// recordAttemptFinishedShared decrements in-flight counts under the read lock
+// unless a stream's window is due to close, which needs the write lock.
+func (c *rateLimitEvidenceCollector) recordAttemptFinishedShared(shard *rateLimitEvidenceShard, keys []rateLimitEvidenceKey, index uint8, at time.Time) bool {
+	if len(keys) > maxSharedEvidenceBatch {
+		return false
+	}
+	var streams [maxSharedEvidenceBatch]*rateLimitEvidenceStream
+	n := 0
+	shard.mu.RLock()
+	defer shard.mu.RUnlock()
+	for _, candidate := range keys {
+		if candidate.shard != index {
+			continue
+		}
+		stream := shard.streams[candidate.stream]
+		if stream == nil || stream.inFlight.Load() == 0 {
+			continue
+		}
+		if stream.open != nil && rateLimitSecondStart(at).Sub(stream.open.startedAt) >= rateLimitEvidenceMaxWindow {
+			return false
+		}
+		streams[n] = stream
+		n++
+	}
+	for i := 0; i < n; i++ {
+		// Never below zero: a concurrent finish may have taken the last one.
+		for {
+			current := streams[i].inFlight.Load()
+			if current == 0 || streams[i].inFlight.CompareAndSwap(current, current-1) {
+				break
+			}
+		}
+	}
+	return true
 }
 
 // streamLocked looks up or creates a stream while the caller holds shard.mu.
@@ -373,7 +532,7 @@ func (c *rateLimitEvidenceCollector) streamLocked(shard *rateLimitEvidenceShard,
 		if stream.provider == "" && ref.provider != "" {
 			stream.provider = ref.provider
 			if stream.open != nil {
-				stream.open.Provider = ref.provider
+				stream.open.provider = ref.provider
 			}
 		}
 		return stream
@@ -415,27 +574,28 @@ func (c *rateLimitEvidenceCollector) reserveStreamSlot() bool {
 }
 
 // newRateLimitEvidenceWindow opens a stream window at the start of at's second.
-func newRateLimitEvidenceWindow(key RateLimitStreamKey, provider RateLimitProvider, at time.Time) *RateLimitEvidenceWindow {
-	return &RateLimitEvidenceWindow{Stream: key, Provider: provider, StartedAt: rateLimitSecondStart(at)}
+func newRateLimitEvidenceWindow(key RateLimitStreamKey, provider RateLimitProvider, at time.Time) *rateLimitOpenWindow {
+	return &rateLimitOpenWindow{stream: key, provider: provider, startedAt: rateLimitSecondStart(at)}
 }
 
 // closeExpiredWindowLocked closes a window at its five-second boundary when
-// the caller holds the stream's shard lock.
+// the caller holds the stream's shard write lock.
 func (c *rateLimitEvidenceCollector) closeExpiredWindowLocked(key RateLimitStreamKey, stream *rateLimitEvidenceStream, now time.Time) {
-	if stream.open != nil && rateLimitSecondStart(now).Sub(stream.open.StartedAt) >= rateLimitEvidenceMaxWindow {
-		c.closeWindowLocked(key, stream, stream.open.StartedAt.Add(rateLimitEvidenceMaxWindow))
+	if stream.open != nil && rateLimitSecondStart(now).Sub(stream.open.startedAt) >= rateLimitEvidenceMaxWindow {
+		c.closeWindowLocked(key, stream, stream.open.startedAt.Add(rateLimitEvidenceMaxWindow))
 	}
 }
 
 // closeWindowLocked finalizes a window and starts a successor if work remains
-// in flight; the caller must hold the stream's shard lock.
+// in flight; the caller must hold the stream's shard write lock, so no
+// attempt is adding to the window.
 func (c *rateLimitEvidenceCollector) closeWindowLocked(key RateLimitStreamKey, stream *rateLimitEvidenceStream, now time.Time) {
-	window := stream.open
-	if window == nil {
+	if stream.open == nil {
 		return
 	}
+	window := stream.open.snapshot()
 	window.ClosedAt = now
-	window.InFlightAtClose = stream.inFlight
+	window.InFlightAtClose = stream.inFlight.Load()
 	window.Sufficient = window.EligibleResponses >= rateLimitEvidenceMinResponses
 	if window.Sufficient {
 		ratio := float64(window.Throttles) / float64(window.EligibleResponses)
@@ -445,11 +605,11 @@ func (c *rateLimitEvidenceCollector) closeWindowLocked(key RateLimitStreamKey, s
 			window.Unknown == 0 &&
 			window.TransportFailures == 0
 	}
-	stream.closed = append(stream.closed, *window)
+	stream.closed = append(stream.closed, window)
 	stream.open = nil
-	if stream.inFlight > 0 {
+	if stream.inFlight.Load() > 0 {
 		stream.open = newRateLimitEvidenceWindow(key, stream.provider, now)
-		stream.open.Activity = true
+		stream.open.activity.Store(true)
 	}
 }
 
@@ -462,12 +622,12 @@ func (c *rateLimitEvidenceCollector) advanceWindows(now time.Time) {
 		shard.mu.Lock()
 		for key, stream := range shard.streams {
 			if stream.open != nil &&
-				boundary.After(stream.open.StartedAt) &&
-				(stream.open.EligibleResponses >= rateLimitEvidenceMinResponses ||
-					boundary.Sub(stream.open.StartedAt) >= rateLimitEvidenceMaxWindow) {
+				boundary.After(stream.open.startedAt) &&
+				(stream.open.eligible.Load() >= rateLimitEvidenceMinResponses ||
+					boundary.Sub(stream.open.startedAt) >= rateLimitEvidenceMaxWindow) {
 				closedAt := boundary
-				if boundary.Sub(stream.open.StartedAt) >= rateLimitEvidenceMaxWindow {
-					closedAt = stream.open.StartedAt.Add(rateLimitEvidenceMaxWindow)
+				if boundary.Sub(stream.open.startedAt) >= rateLimitEvidenceMaxWindow {
+					closedAt = stream.open.startedAt.Add(rateLimitEvidenceMaxWindow)
 				}
 				c.closeWindowLocked(key, stream, closedAt)
 			}
@@ -500,8 +660,8 @@ func (c *rateLimitEvidenceCollector) snapshot(now time.Time) RateLimitEvidenceSn
 		for _, stream := range shard.streams {
 			snapshot.ClosedPools = append(snapshot.ClosedPools, stream.closed...)
 			if stream.open != nil {
-				open := *stream.open
-				open.InFlightAtClose = stream.inFlight
+				open := stream.open.snapshot()
+				open.InFlightAtClose = stream.inFlight.Load()
 				snapshot.OpenPools = append(snapshot.OpenPools, open)
 			}
 		}
@@ -543,7 +703,7 @@ func (c *rateLimitEvidenceCollector) pruneStreamLocked(shard *rateLimitEvidenceS
 		kept = kept[len(kept)-maxRateLimitEvidenceWindows:]
 	}
 	stream.closed = kept
-	if stream.open == nil && stream.inFlight == 0 && len(stream.closed) == 0 {
+	if stream.open == nil && stream.inFlight.Load() == 0 && len(stream.closed) == 0 {
 		delete(shard.streams, key)
 		c.streamCount.Add(-1)
 	}

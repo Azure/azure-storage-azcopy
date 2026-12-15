@@ -1232,15 +1232,16 @@ type rateLimitResponseSample struct {
 type RateLimitAccounting struct {
 	traceActivationOnce sync.Once
 	evidenceTickerOnce  sync.Once
-	// mu guards the cumulative response and diagnostic counters. workMu guards
-	// work and workHistory, which the controller tick scans once per second, so
-	// those scans never block response counting. Neither lock is held while
-	// taking the other.
-	mu          sync.Mutex
-	workMu      sync.Mutex
-	responses   map[RateLimitStreamKey]RateLimitResponseCounts
-	diagnostics map[RateLimitDiagnosticKey]uint64
-	work        map[RateLimitWorkKey]RateLimitWorkCounts
+	// The cumulative counters are lock-free: attempts to one endpoint all hit
+	// the same few streams, so any mutex around them serializes every worker.
+	// A snapshot may observe one attempt's counters partly applied.
+	responses   rateLimitCounterMap[RateLimitStreamKey, rateLimitResponseTotals]
+	diagnostics rateLimitCounterMap[RateLimitDiagnosticKey, atomic.Uint64]
+	work        rateLimitCounterMap[RateLimitWorkKey, rateLimitWorkTotals]
+	// workMu protects workHistory. Recording an attempt whose second and key
+	// are already tracked takes the read lock; the one-second controller tick,
+	// history advance and first-use paths take the write lock.
+	workMu      sync.RWMutex
 	workHistory rateLimitWorkHistory
 	evidence    *rateLimitEvidenceCollector
 	// partitionPrefixes maps tracked rateLimitPrefixKey groups to their
@@ -1251,12 +1252,78 @@ type RateLimitAccounting struct {
 	adaptive *rateLimitAdaptive
 }
 
+// rateLimitResponseTotals is the atomic form of RateLimitResponseCounts.
+type rateLimitResponseTotals struct {
+	responses, successes, throttles, unknown, transportFailures atomic.Uint64
+}
+
+func (t *rateLimitResponseTotals) add(outcome RateLimitOutcome) {
+	switch outcome {
+	case RateLimitOutcomeSuccess:
+		t.responses.Add(1)
+		t.successes.Add(1)
+	case RateLimitOutcomeFailure:
+		t.responses.Add(1)
+	case RateLimitOutcomeThrottle:
+		t.responses.Add(1)
+		t.throttles.Add(1)
+	case RateLimitOutcomeUnknown:
+		t.unknown.Add(1)
+	case RateLimitOutcomeTransportFailure:
+		t.transportFailures.Add(1)
+	}
+}
+
+func (t *rateLimitResponseTotals) load() RateLimitResponseCounts {
+	return RateLimitResponseCounts{
+		Responses: t.responses.Load(), Successes: t.successes.Load(), Throttles: t.throttles.Load(),
+		Unknown: t.unknown.Load(), TransportFailures: t.transportFailures.Load(),
+	}
+}
+
+// rateLimitWorkTotals is the atomic form of RateLimitWorkCounts.
+type rateLimitWorkTotals struct {
+	offered, goodput atomic.Uint64
+}
+
+// rateLimitCounterMap maps a key to a counter that is created on first use and
+// never removed, so a looked-up pointer stays valid and is updated atomically.
+// Lookups of existing counters take only a read lock.
+type rateLimitCounterMap[K comparable, V any] struct {
+	mu sync.RWMutex
+	m  map[K]*V
+}
+
+func (c *rateLimitCounterMap[K, V]) get(key K) *V {
+	c.mu.RLock()
+	counter := c.m[key]
+	c.mu.RUnlock()
+	if counter != nil {
+		return counter
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if counter = c.m[key]; counter == nil {
+		if c.m == nil {
+			c.m = make(map[K]*V)
+		}
+		counter = new(V)
+		c.m[key] = counter
+	}
+	return counter
+}
+
+func (c *rateLimitCounterMap[K, V]) each(visit func(K, *V)) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for key, counter := range c.m {
+		visit(key, counter)
+	}
+}
+
 // NewRateLimitAccounting creates empty passive-observation counters.
 func NewRateLimitAccounting() *RateLimitAccounting {
 	return &RateLimitAccounting{
-		responses:   make(map[RateLimitStreamKey]RateLimitResponseCounts),
-		diagnostics: make(map[RateLimitDiagnosticKey]uint64),
-		work:        make(map[RateLimitWorkKey]RateLimitWorkCounts),
 		workHistory: newRateLimitWorkHistory(),
 		evidence:    newRateLimitEvidenceCollector(),
 	}
@@ -1308,40 +1375,17 @@ func (a *RateLimitAccounting) recordResponseSamples(samples []rateLimitResponseS
 		}
 	}
 
-	a.mu.Lock()
 	for _, sample := range samples {
-		counts := a.responses[sample.key]
-		switch sample.outcome {
-		case RateLimitOutcomeSuccess:
-			counts.Responses++
-			counts.Successes++
-		case RateLimitOutcomeFailure:
-			counts.Responses++
-		case RateLimitOutcomeThrottle:
-			counts.Responses++
-			counts.Throttles++
-		case RateLimitOutcomeUnknown:
-			counts.Unknown++
-		case RateLimitOutcomeTransportFailure:
-			counts.TransportFailures++
-		}
-		a.responses[sample.key] = counts
+		a.responses.get(sample.key).add(sample.outcome)
 		if sample.hasDiagnostic {
-			a.diagnostics[sample.diagnostic]++
+			a.diagnostics.get(sample.diagnostic).Add(1)
 		}
 	}
-	a.mu.Unlock()
-
-	if len(work) > 0 {
-		a.workMu.Lock()
-		for _, delta := range work {
-			counts := a.work[delta.key]
-			counts.OfferedUnits += delta.offered
-			counts.GoodputUnits += delta.goodput
-			a.work[delta.key] = counts
-			a.workHistory.record(delta.key, delta.offered, delta.goodput, observedAt)
-		}
-		a.workMu.Unlock()
+	for _, delta := range work {
+		totals := a.work.get(delta.key)
+		totals.offered.Add(delta.offered)
+		totals.goodput.Add(delta.goodput)
+		a.recordWorkHistory(delta.key, delta.offered, delta.goodput, observedAt)
 	}
 
 	if a.evidence != nil {
@@ -1364,9 +1408,7 @@ func (a *RateLimitAccounting) RecordDiagnostic(key RateLimitDiagnosticKey) error
 	if key.StatusCode < http.StatusOK || key.StatusCode > 999 {
 		return fmt.Errorf("invalid rate-limit diagnostic status code %d", key.StatusCode)
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.diagnostics[key]++
+	a.diagnostics.get(key).Add(1)
 	return nil
 }
 
@@ -1394,20 +1436,17 @@ func (a *RateLimitAccounting) recordWork(key RateLimitWorkKey, units int64, good
 		return fmt.Errorf("rate-limit work units must be non-negative, got %d", units)
 	}
 
-	a.workMu.Lock()
-	defer a.workMu.Unlock()
-	counts := a.work[key]
+	totals := a.work.get(key)
 	var delta rateLimitWorkDelta
 	delta.key = key
 	if goodput {
-		counts.GoodputUnits += uint64(units)
+		totals.goodput.Add(uint64(units))
 		delta.goodput = uint64(units)
 	} else {
-		counts.OfferedUnits += uint64(units)
+		totals.offered.Add(uint64(units))
 		delta.offered = uint64(units)
 	}
-	a.work[key] = counts
-	a.workHistory.record(delta.key, delta.offered, delta.goodput, time.Now())
+	a.recordWorkHistory(delta.key, delta.offered, delta.goodput, time.Now())
 	return nil
 }
 
@@ -1416,12 +1455,10 @@ func (a *RateLimitAccounting) ResponseSnapshot() map[RateLimitStreamKey]RateLimi
 	if a == nil {
 		return nil
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	snapshot := make(map[RateLimitStreamKey]RateLimitResponseCounts, len(a.responses))
-	for key, counts := range a.responses {
-		snapshot[key] = counts
-	}
+	snapshot := make(map[RateLimitStreamKey]RateLimitResponseCounts)
+	a.responses.each(func(key RateLimitStreamKey, totals *rateLimitResponseTotals) {
+		snapshot[key] = totals.load()
+	})
 	return snapshot
 }
 
@@ -1430,12 +1467,10 @@ func (a *RateLimitAccounting) DiagnosticSnapshot() map[RateLimitDiagnosticKey]ui
 	if a == nil {
 		return nil
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	snapshot := make(map[RateLimitDiagnosticKey]uint64, len(a.diagnostics))
-	for key, count := range a.diagnostics {
-		snapshot[key] = count
-	}
+	snapshot := make(map[RateLimitDiagnosticKey]uint64)
+	a.diagnostics.each(func(key RateLimitDiagnosticKey, count *atomic.Uint64) {
+		snapshot[key] = count.Load()
+	})
 	return snapshot
 }
 
@@ -1444,12 +1479,10 @@ func (a *RateLimitAccounting) WorkSnapshot() map[RateLimitWorkKey]RateLimitWorkC
 	if a == nil {
 		return nil
 	}
-	a.workMu.Lock()
-	defer a.workMu.Unlock()
-	snapshot := make(map[RateLimitWorkKey]RateLimitWorkCounts, len(a.work))
-	for key, counts := range a.work {
-		snapshot[key] = counts
-	}
+	snapshot := make(map[RateLimitWorkKey]RateLimitWorkCounts)
+	a.work.each(func(key RateLimitWorkKey, totals *rateLimitWorkTotals) {
+		snapshot[key] = RateLimitWorkCounts{OfferedUnits: totals.offered.Load(), GoodputUnits: totals.goodput.Load()}
+	})
 	return snapshot
 }
 
