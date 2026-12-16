@@ -256,6 +256,14 @@ func TestStaticFlatRangesAllFailures(t *testing.T) {
 	require.NotContains(t, logger.text(), "[FlatListRangeComplete]")
 }
 
+// outOfRangePages holds records the service must never return for a bounded range [a,b).
+// The xml-prefixed selectors serve them as XML, the fallback format used when Photon is unavailable.
+var outOfRangePages = map[string][]string{
+	"bounds":     {"outside"},
+	"xml-after":  {"outside"},
+	"xml-before": {"0"},
+}
+
 // staticTestTraverser serves sorted, bounded Arrow pages through a real blob traverser.
 // The failure selector injects protocol, authorization, cancellation or bounds errors.
 func staticTestTraverser(t *testing.T, keys []string, root, failure string) (*BlobTraverser, *atomic.Int32) {
@@ -319,10 +327,10 @@ func staticTestTraverser(t *testing.T, keys []string, root, failure string) (*Bl
 				next = strconv.Itoa(end)
 			}
 		}
-		if failure == "bounds" {
-			page, next = []string{"outside"}, ""
+		if outside, ok := outOfRangePages[failure]; ok {
+			page, next = outside, ""
 		}
-		if failure == "legacy" || failure == "xml" {
+		if failure == "legacy" || failure == "xml" || strings.HasPrefix(failure, "xml-") {
 			w.Header().Set("Content-Type", "application/xml")
 			fmt.Fprint(w, "<EnumerationResults><Blobs>")
 			for _, key := range page {
@@ -746,6 +754,21 @@ func TestStaticFlatRangesAcceptsXMLFallback(t *testing.T) {
 		return nil
 	}, nil))
 	require.Equal(t, []string{"a", "b", "c", "m"}, names)
+}
+
+// TestStaticFlatRangesXMLFallbackRejectsOutOfRange checks that XML pages with records outside [a,b)
+// fail before any record from the page is emitted, matching the Arrow bounds enforcement.
+func TestStaticFlatRangesXMLFallbackRejectsOutOfRange(t *testing.T) {
+	for _, failure := range []string{"xml-after", "xml-before"} {
+		t.Run(failure, func(t *testing.T) {
+			src, _ := staticTestTraverser(t, nil, "", failure)
+			traverser := &flatRangeTraverser{blob: src, bounds: flatListRange{start: "a", end: "b"}}
+			emitted := 0
+			require.ErrorContains(t, traverser.Traverse(nil, func(StoredObject) error { emitted++; return nil }, nil),
+				"static range bounds/order violation")
+			require.Zero(t, emitted)
+		})
+	}
 }
 
 // TestStaticFlatRangesSyncContinuesAfterFailure checks healthy-range progress and delete isolation.
