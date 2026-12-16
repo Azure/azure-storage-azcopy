@@ -54,6 +54,7 @@ func newRemoveEnumerator(cca *CookedCopyCmdArgs) (enumerator *traverser.CopyEnum
 	if !from.SupportsTrailingDot() {
 		cca.trailingDot = common.ETrailingDotOption.Disable()
 	}
+	ctx = withEnumerationRateLimiting(ctx, cca.jobID, rateLimitEnumerationTarget{cca.Source, cca.FromTo.From(), common.RateLimitTarget})
 
 	srcCredInfo, err := GetTargetCredInfo(cca.Source, cca.FromTo.From(), GetTargetCredInfoOptions{
 		Context: ctx, CanBePublic: false, SharedKeyAllowed: false,

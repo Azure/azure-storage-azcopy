@@ -62,7 +62,6 @@ jobs:
             if (-Not (Test-Path -Path "./coverage")) {
               New-Item -Path "./coverage" -ItemType Directory
             }
-
             # Create log directory
             if (-Not (Test-Path -Path "${env:AZCOPY_E2E_LOG_OUTPUT}")) {
               New-Item -Path "${env:AZCOPY_E2E_LOG_OUTPUT}" -ItemType Directory
@@ -98,7 +97,6 @@ jobs:
               Write-Error "Unsupported operating system"
               exit 1
             }
-
             # Build the Go program
             if ('${{ parameters.test_cli_param }}' -like "*SWSyncTestSuite*") {
                 Write-Output "Building executable with sliding window and mover tags"

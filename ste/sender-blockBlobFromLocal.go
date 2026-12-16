@@ -102,8 +102,9 @@ func (u *blockBlobUploader) generatePutBlock(id common.ChunkID, blockIndex int32
 
 		// step 3: put block to remote
 		u.jptm.LogChunkStatus(id, common.EWaitReason.Body())
-		body := newPacedRequestBody(u.jptm.Context(), reader, u.pacer)
-		_, err := u.destBlockBlobClient.StageBlock(u.jptm.Context(), encodedBlockID, body,
+		ctx := u.jptm.Context()
+		body := newPacedRequestBody(ctx, reader, u.pacer)
+		_, err := u.destBlockBlobClient.StageBlock(ctx, encodedBlockID, body,
 			&blockblob.StageBlockOptions{
 				CPKInfo:      u.jptm.CpkInfo(),
 				CPKScopeInfo: u.jptm.CpkScopeInfo(),
@@ -166,8 +167,9 @@ func (u *blockBlobUploader) generatePutWholeBlob(id common.ChunkID, reader commo
 			}
 
 			// Upload the file
-			body := newPacedRequestBody(jptm.Context(), reader, u.pacer)
-			_, err = u.destBlockBlobClient.Upload(jptm.Context(), body,
+			ctx := jptm.Context()
+			body := newPacedRequestBody(ctx, reader, u.pacer)
+			_, err = u.destBlockBlobClient.Upload(ctx, body,
 				&blockblob.UploadOptions{
 					HTTPHeaders:  &u.headersToApply,
 					Metadata:     u.metadataToApply.Metadata,

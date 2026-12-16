@@ -30,6 +30,27 @@ func TestM3TraverserReusesProvidedServiceClient(t *testing.T) {
 	}
 }
 
+func TestSyncDestinationEnumerationRateLimitSide(t *testing.T) {
+	client, err := common.GetServiceClientForLocation(common.ELocation.Blob(),
+		common.ResourceString{Value: "https://example.blob.core.windows.net/container"},
+		enum.ECredentialType.Anonymous(), nil, &azcore.ClientOptions{}, nil)
+	require.NoError(t, err)
+	for _, destination := range []bool{false, true} {
+		traversal, err := InitResourceTraverser(
+			common.ResourceString{Value: "https://example.blob.core.windows.net/container"},
+			common.ELocation.Blob(), context.Background(),
+			InitResourceTraverserOptions{Client: client, IsSyncDestination: destination})
+		require.NoError(t, err)
+		blobTraversal, ok := traversal.(*BlobTraverser)
+		require.True(t, ok)
+		side, marked := common.EnumerationRateLimitSideFromContext(blobTraversal.ctx)
+		require.Equal(t, destination, marked)
+		if destination {
+			require.Equal(t, common.RateLimitTarget, side)
+		}
+	}
+}
+
 func TestM3S3TraversalClientsAreReusedOnlyWithinJob(t *testing.T) {
 	ctx := context.Background()
 	resource, err := url.Parse("https://s3.amazonaws.com/example-bucket/prefix/")

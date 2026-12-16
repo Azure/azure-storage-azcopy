@@ -22,7 +22,6 @@ package ste
 
 import (
 	"net/http"
-	"strings"
 
 	"github.com/Azure/azure-storage-azcopy/v10/common"
 )
@@ -46,16 +45,5 @@ func isAzureFilesThrottleResponse(statusCode int) bool {
 // codes return ThrottleNone. Keeping this Azure Files-specific parsing in ste
 // (not common) lets the controller serve other services (e.g. Blob) too.
 func classifyAzureFilesThrottle(statusCode int, errBody string) common.ThrottleKind {
-	if !isAzureFilesThrottleResponse(statusCode) {
-		return common.ThrottleNone
-	}
-	b := strings.ToLower(errBody)
-	switch {
-	case strings.Contains(b, "operations per second is over the account limit"):
-		return common.ThrottleIops
-	case strings.Contains(b, "gress is over the account limit"): // ingress or egress
-		return common.ThrottleBandwidth
-	default:
-		return common.ThrottleUnknown
-	}
+	return common.ClassifyAzureFilesThrottle(statusCode, errBody)
 }

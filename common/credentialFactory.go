@@ -24,6 +24,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 
@@ -151,7 +152,7 @@ func createS3ClientForPrivateNetwork(credInfo CredentialInfo, cred *credentials.
 	client, err := minio.New(minioEndpoint, &minio.Options{
 		Creds:        minioCred,
 		Secure:       true,
-		Transport:    transport,
+		Transport:    NewRateLimitRoundTripper(transport),
 		Region:       credInfo.S3CredentialInfo.Region,
 		BucketLookup: bucketLookup,
 	})
@@ -160,6 +161,17 @@ func createS3ClientForPrivateNetwork(credInfo CredentialInfo, cred *credentials.
 	}
 	client.SetS3EnableDualstack(false)
 	return client, nil
+}
+
+// newS3Transport returns minio's tuned default transport (compression disabled,
+// larger idle-connection pools) wrapped with rate-limit observation, so adding
+// the wrapper never changes the client's transport behavior.
+func newS3Transport(secure bool) (http.RoundTripper, error) {
+	transport, err := minio.DefaultTransport(secure)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create S3 transport: %w", err)
+	}
+	return NewRateLimitRoundTripper(transport), nil
 }
 
 // CreateS3Credential creates AWS S3 credential according to credential info.
@@ -189,7 +201,11 @@ func CreateS3ClientFromProvider(credInfo CredentialInfo) (*minio.Client, error) 
 	fmt.Println("Creating S3 Client for public access")
 	cred := credentials.New(credInfo.S3CredentialInfo.Provider)
 	bucketLookup := getS3BucketLookup(credInfo.S3CredentialInfo.Endpoint)
-	s3Client, err := minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: cred, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup})
+	transport, err := newS3Transport(true)
+	if err != nil {
+		return nil, err
+	}
+	s3Client, err := minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: cred, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup, Transport: transport})
 	return s3Client, err
 }
 
@@ -201,7 +217,11 @@ func CreateS3Client(ctx context.Context, credInfo CredentialInfo, option Credent
 
 	if credInfo.CredentialType == enum.ECredentialType.S3PublicBucket() {
 		cred := credentials.NewStatic("", "", "", credentials.SignatureAnonymous)
-		return minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: cred, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup})
+		transport, err := newS3Transport(true)
+		if err != nil {
+			return nil, err
+		}
+		return minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: cred, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup, Transport: transport})
 	}
 	//support custom credential provider
 	if credInfo.S3CredentialInfo.Provider != nil {
@@ -219,7 +239,11 @@ func CreateS3Client(ctx context.Context, credInfo CredentialInfo, option Credent
 		s3Client, err := createS3ClientForPrivateNetwork(credInfo, credential)
 		return s3Client, err
 	}
-	s3Client, err := minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: credential, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup})
+	transport, err := newS3Transport(true)
+	if err != nil {
+		return nil, err
+	}
+	s3Client, err := minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: credential, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup, Transport: transport})
 
 	if logger != nil {
 		s3Client.TraceOn(NewS3HTTPTraceLogger(logger, LogDebug))

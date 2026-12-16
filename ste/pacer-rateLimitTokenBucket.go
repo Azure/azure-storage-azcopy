@@ -23,7 +23,9 @@ package ste
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Azure/azure-storage-azcopy/v10/common"
 )
@@ -44,6 +46,11 @@ type rateLimitTokenBucketPacer struct {
 	// rather than only the cumulative total.
 	atomicLastIopsWaits int64
 	atomicLastBwWaits   int64
+
+	observedMu     sync.Mutex
+	observedSecond [10]int64
+	observedBytes  [10]int64
+	observedOps    [10]int64
 }
 
 const azureFilesIopsBurstSeconds float32 = 1
@@ -100,7 +107,57 @@ func (d *rateLimitTokenBucketPacer) AcquireIO(ctx context.Context, bytes, ops in
 			"rateLimitTokenBucketPacer: bandwidth tokens requested=%d available=%d remaining=%d target=%d/sec waits=%d (+%d)",
 			bytes, remaining+bytes, remaining, d.tokenBucketPacer.targetBytesPerSecond(), totalWaits, newWaits), common.LogDebug)
 	}
+	d.recordObservedWork(bytes, ops)
 	return nil
+}
+
+func (d *rateLimitTokenBucketPacer) recordObservedWork(bytes, ops int64) {
+	if bytes <= 0 && ops <= 0 {
+		return
+	}
+	second := time.Now().Unix()
+	index := second % int64(len(d.observedSecond))
+	d.observedMu.Lock()
+	if d.observedSecond[index] != second {
+		d.observedSecond[index] = second
+		d.observedBytes[index] = 0
+		d.observedOps[index] = 0
+	}
+	d.observedBytes[index] += max(bytes, 0)
+	d.observedOps[index] += max(ops, 0)
+	d.observedMu.Unlock()
+}
+
+func (d *rateLimitTokenBucketPacer) observedRates() (iops, bandwidth int64) {
+	now := time.Now().Unix()
+	oldest := now
+	var bytes, ops int64
+	d.observedMu.Lock()
+	defer d.observedMu.Unlock()
+	for i, second := range d.observedSecond {
+		if second <= now && second > now-int64(len(d.observedSecond)) {
+			bytes += d.observedBytes[i]
+			ops += d.observedOps[i]
+			if second < oldest {
+				oldest = second
+			}
+		}
+	}
+	elapsed := now - oldest + 1
+	if elapsed < 1 {
+		elapsed = 1
+	}
+	return ops / elapsed, bytes / elapsed
+}
+
+func (d *rateLimitTokenBucketPacer) ObservedIOPSRate() int64 {
+	iops, _ := d.observedRates()
+	return iops
+}
+
+func (d *rateLimitTokenBucketPacer) ObservedBandwidthRate() int64 {
+	_, bandwidth := d.observedRates()
+	return bandwidth
 }
 
 // UpdateTargetIOPS adjusts the IOPS rate independently of bandwidth (used by the
@@ -123,8 +180,8 @@ func (d *rateLimitTokenBucketPacer) Close() error {
 }
 
 var (
-	_ ioPacer           = (*rateLimitTokenBucketPacer)(nil)
-	_ PacerAdmin        = (*rateLimitTokenBucketPacer)(nil)
-	_ common.IOPSPacer  = (*rateLimitTokenBucketPacer)(nil)
+	_ ioPacer              = (*rateLimitTokenBucketPacer)(nil)
+	_ PacerAdmin           = (*rateLimitTokenBucketPacer)(nil)
+	_ common.IOPSPacer     = (*rateLimitTokenBucketPacer)(nil)
 	_ common.RateLimitSink = (*rateLimitTokenBucketPacer)(nil) // the dual-mode controller drives this pacer's IOPS + bandwidth targets
 )
