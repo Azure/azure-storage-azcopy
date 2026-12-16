@@ -22,13 +22,12 @@ package ste
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/file"
 	"github.com/Azure/azure-storage-azcopy/v10/common/ternary"
-
-	"sync/atomic"
 
 	"github.com/Azure/azure-storage-azcopy/v10/common"
 )
@@ -156,8 +155,7 @@ func (c *urlToBlockBlobCopier) generatePutBlockFromURL(id common.ChunkID, blockI
 			options.FileRequestIntent = &fileIntent
 		}
 
-		ctx := withBlobCopyRateLimitAttempt(c.jptm, "StageBlockFromURL", common.RateLimitServerSideCopy, adjustedChunkSize)
-		_, err = c.destBlockBlobClient.StageBlockFromURL(ctx, encodedBlockID, c.srcURL, options)
+		_, err = c.destBlockBlobClient.StageBlockFromURL(c.jptm.Context(), encodedBlockID, c.srcURL, options)
 
 		if err != nil {
 			c.jptm.FailActiveSend("Staging block from URL", err)
@@ -201,7 +199,7 @@ func (c *urlToBlockBlobCopier) generateStartPutBlobFromURL(id common.ChunkID, bl
 
 		options := &blockblob.UploadBlobFromURLOptions{
 			HTTPHeaders:                    &c.headersToApply,
-			Metadata:                       c.metadataToApply,
+			Metadata:                       c.metadataToApply.Metadata,
 			Tier:                           destBlobTier,
 			Tags:                           blobTags,
 			CPKInfo:                        c.jptm.CpkInfo(),
@@ -214,8 +212,7 @@ func (c *urlToBlockBlobCopier) generateStartPutBlobFromURL(id common.ChunkID, bl
 			fileRequestIntent := blob.FileRequestIntentTypeBackup
 			options.FileRequestIntent = &fileRequestIntent
 		}
-		ctx := withBlobCopyRateLimitAttempt(c.jptm, "UploadBlobFromURL", common.RateLimitServerSideCopy, adjustedChunkSize)
-		_, err = c.destBlockBlobClient.UploadBlobFromURL(ctx, c.srcURL, options)
+		_, err = c.destBlockBlobClient.UploadBlobFromURL(c.jptm.Context(), c.srcURL, options)
 
 		if err != nil {
 			c.jptm.FailActiveSend(ternary.Iff(len(blobTags) > 0, "Committing block list (with tags)", "Committing block list"), err)

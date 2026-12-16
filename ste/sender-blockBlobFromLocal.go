@@ -23,14 +23,13 @@ package ste
 import (
 	"bytes"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/streaming"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
-	"github.com/Azure/azure-storage-azcopy/v10/common/ternary"
-
-	"sync/atomic"
 
 	"github.com/Azure/azure-storage-azcopy/v10/common"
+	"github.com/Azure/azure-storage-azcopy/v10/common/ternary"
 )
 
 type blockBlobUploader struct {
@@ -53,14 +52,14 @@ func (s *blockBlobUploader) Prologue(ps common.PrologueState) (destinationModifi
 
 		if unixSIP, ok := s.sip.(IUNIXPropertyBearingSourceInfoProvider); ok {
 			// Clone the metadata before we write to it, we shouldn't be writing to the same metadata as every other blob.
-			s.metadataToApply = s.metadataToApply.Clone()
+			s.metadataToApply = &common.SafeMetadata{Metadata: s.metadataToApply.Metadata.Clone()}
 
 			statAdapter, err := unixSIP.GetUNIXProperties()
 			if err != nil {
 				s.jptm.FailActiveSend("GetUNIXProperties", err)
 			}
 
-			common.AddStatToBlobMetadata(statAdapter, s.metadataToApply)
+			common.AddStatToBlobMetadata(statAdapter, s.metadataToApply, s.jptm.Info().PosixPropertiesStyle)
 		}
 	}
 
@@ -103,7 +102,7 @@ func (u *blockBlobUploader) generatePutBlock(id common.ChunkID, blockIndex int32
 
 		// step 3: put block to remote
 		u.jptm.LogChunkStatus(id, common.EWaitReason.Body())
-		ctx := withBlobCopyRateLimitAttempt(u.jptm, "StageBlock", common.RateLimitClientSideCopy, id.Length())
+		ctx := u.jptm.Context()
 		body := newPacedRequestBody(ctx, reader, u.pacer)
 		_, err := u.destBlockBlobClient.StageBlock(ctx, encodedBlockID, body,
 			&blockblob.StageBlockOptions{
@@ -145,11 +144,10 @@ func (u *blockBlobUploader) generatePutWholeBlob(id common.ChunkID, reader commo
 		}
 
 		if jptm.Info().SourceSize == 0 {
-			ctx := withBlobCopyRateLimitAttempt(jptm, "Upload", common.RateLimitClientSideCopy, 0)
-			_, err = u.destBlockBlobClient.Upload(ctx, streaming.NopCloser(bytes.NewReader(nil)),
+			_, err = u.destBlockBlobClient.Upload(jptm.Context(), streaming.NopCloser(bytes.NewReader(nil)),
 				&blockblob.UploadOptions{
 					HTTPHeaders:  &u.headersToApply,
-					Metadata:     u.metadataToApply,
+					Metadata:     u.metadataToApply.Metadata,
 					Tier:         destBlobTier,
 					Tags:         blobTags,
 					CPKInfo:      jptm.CpkInfo(),
@@ -169,12 +167,12 @@ func (u *blockBlobUploader) generatePutWholeBlob(id common.ChunkID, reader commo
 			}
 
 			// Upload the file
-			ctx := withBlobCopyRateLimitAttempt(jptm, "Upload", common.RateLimitClientSideCopy, jptm.Info().SourceSize)
+			ctx := jptm.Context()
 			body := newPacedRequestBody(ctx, reader, u.pacer)
 			_, err = u.destBlockBlobClient.Upload(ctx, body,
 				&blockblob.UploadOptions{
 					HTTPHeaders:  &u.headersToApply,
-					Metadata:     u.metadataToApply,
+					Metadata:     u.metadataToApply.Metadata,
 					Tier:         destBlobTier,
 					Tags:         blobTags,
 					CPKInfo:      jptm.CpkInfo(),

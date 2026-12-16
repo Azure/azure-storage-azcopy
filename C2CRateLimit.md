@@ -154,8 +154,11 @@ Key decisions:
 - **In-band control.** Rate decisions come from responses to the counted copy and enumeration operations (§4.1), not from Azure Monitor. Source and target account metrics are never read for rate limiting (§6, §11).
 - **Coordination differs by mode.** Capped jobs coordinate shares through Cosmos (membership document, or rate leases at high scale). Uncapped jobs have no coordination on the request path; workers read job-state at startup.
 - **Cosmos documents.** V4's Cosmos data model (Appendix A.1) is kept, with the **job-state** document (§7.6) and the **membership/lease** documents (§8.2–§8.3).
-- **Phase 2 observation wiring is passive.** Each transfer job manager owns a `RateLimitAccounting` instance in its context. Annotated Azure SDK calls, including Blob and Azure Files copy data requests, are observed by a per-retry pipeline policy; S3 calls are observed by a transport wrapper so SDK retries are counted as separate HTTP attempts. All S3 providers use one shared rate-limit classification profile; the S3 URL provider kind remains available for AWS-only prefix grouping. Enumeration contexts carry their own participant-local accounting and annotate listing calls with endpoint, side, provider, operation, and prefix. Azure Files retains its existing stats-assisted controller; shared observation does not replace that enforcement path. The observer restores error bodies before returning them to the SDK. No pacer, admission, retry, or controller behavior changes in this phase.
-- **Observation is not enforcement or reporting.** Phase 2 populates worker/participant-local snapshots only. It does not publish counters, combine participant snapshots, or feed controller decisions; those remain later stages.
+- **Phase 2 observation wiring is passive.** Each transfer job manager owns a `RateLimitAccounting` instance in its context. Annotated Azure SDK calls, including Blob and Azure Files copy data requests, are observed by a per-retry pipeline policy; S3 calls are observed by a transport wrapper so SDK retries are counted as separate HTTP attempts. All S3 providers use one shared rate-limit classification profile; the S3 URL provider kind remains available for AWS-only prefix grouping. Enumeration contexts share the job accounting and infer endpoint, side, provider, operation, and prefix for each request (§7.7). Azure Files retains its existing stats-assisted controller; shared observation does not replace that enforcement path. The observer restores error bodies before returning them to the SDK. No pacer, admission, retry, or controller behavior changes in this phase.
+- **Phase 3 evidence pools remain passive.** Each participant's accounting keeps non-overlapping per-stream response windows, closes them on the first one-second tick with at least 20 eligible responses or after five seconds, and marks a pool qualifying only at 20 responses, three throttles, and a ratio strictly above 1%. Unknown outcomes are excluded from the denominator and prevent quiet evidence; pending attempts and transport failures also prevent quiet. Closed windows are retained for 30 seconds, with a 4,096-stream cap; overflow is exposed as evidence loss rather than quiet. A cancellable accounting context advances pools once per second. With adaptive control off (the default), these pools do not drive controllers.
+- **Phase 4 work accounting remains passive.** Each observed attempt records offered units when its response or transport failure is observed; a successful response also records goodput. Both are assigned to the attempt's completion second, so retries that finish later are charged to that later interval. A bounded 32-second per-key ring retains offered and goodput rates; incomplete or overwritten intervals are explicitly marked incomplete, never zero. Client-side S3 reads contribute provider-scoped request units only; target writes contribute bytes and ops, while server-side source-proxy evidence does not create duplicate work. Response windows now use whole-second boundaries so their rates can be queried over the same interval. Work accounting remains local to each accounting instance; it is measured only by the Phase 4 adaptive controllers.
+- **Phase 4 adaptive controllers are worker-local and env-gated.** `AZCOPY_RATE_LIMIT_ADAPTIVE` selects `off`, `shadow`, or `enforce` (default when unset); an empty value means `off`, and an invalid value logs a warning and falls back to `off`. In `shadow` and `enforce`, each job's accounting (shared by its copy and enumeration participants in the same process) runs one bandwidth controller, one shared Blob ops controller for enumeration and copy requests, and one request controller per S3 source endpoint, on the existing one-second evidence tick (§7.3–§7.7). `shadow` computes and logs decisions but leaves admission unlimited; `enforce` also applies the rate to a per-controller debt-based admission bucket checked before every HTTP attempt, including SDK retries (§5.5). Controllers do not coordinate across workers. The range-size adapter (§5.3) is deferred to the final phase: until then, copy-origin Blob ops throttling drives the shared ops controller directly (lowering request rate, and with it bytes per second). Blob copy partition throttling drives per-prefix controllers that pace only the hot prefix (§5.4); the rest of the hot-prefix handler is deferred to the final phase. Azure Files keeps its existing controller.
+- **Observation is not reporting.** Phases 2–4 populate worker/participant-local snapshots only. They do not publish counters or combine participant snapshots; distributed control remains a later stage.
 - **Observation traces are bounded.** The first annotated request for each participant logs an activation message at info level. Annotation and observer failures share a process-wide warning budget of one per minute; the next warning includes the number suppressed. Routine HTTP attempts and throttle responses stay in the local counters, not the observation log.
 
 ---
@@ -369,6 +372,7 @@ Four separate buckets would always take identical amounts, and only the stricter
 ### 5.1.1 Client-side path specifics (S3→Blob)
 - **Worker network is part of the supply.** Each byte crosses the worker's network twice: in from S3, out to the target. Worker supply ≈ min(NIC in, NIC out, concurrency × range ÷ latency).
 - **Latency covers both legs.** For Little's law, use S3 `GetObject` time + `Put` time, or overlap the legs with a pipeline (download range *n + 1* while uploading range *n*).
+- **Work is charged on completion.** Each HTTP attempt's offered units, and its goodput if successful, belong to the whole-second interval in which the observer receives its response (or transport failure). A failed target `Put` in one second and its successful retry in a later second therefore produce offered bytes in both seconds and byte goodput only in the retry's second. The source `GetObject` is independently counted as one provider-scoped request when its response arrives; its range bytes are not bandwidth goodput. The source and target legs are never combined into one rate.
 - **Memory bounds in-flight work.** Buffered bytes ≈ in-flight ranges × range size, bounded by the copy engine's existing memory (cache) limiter. Cap in-flight ranges at memory budget ÷ range size. A buffer is released once its `Put` body has been sent (§4.4).
 - **Read-ahead.** Shared bandwidth tokens are taken at the `Put`, not at the S3 read, so prefetch can run ahead of the bandwidth rate until the memory limiter is full. That is a one-time burst of at most the memory budget; after it, S3 reads track Azure writes. The bandwidth rate therefore governs bytes written into Azure (§18.8).
 - **Scoped source waits.** Waiting for a provider-scoped S3 request token happens during prefetch, on the copy engine's transfer-initiation workers. If prefix pacing is enabled, limit initiators waiting on one paced prefix (default ¼ of the initiation pool, §15.4) so a hot prefix can't stall other work.
@@ -390,7 +394,8 @@ Enumeration uses the shared ops budget. There's no reserved listing share, no se
 - **Unpaced ops:** if neither an adaptive ops limit nor an explicit/provider-default ops ceiling is active, listing and copy aren't paced by ops; prefix handling still applies.
 - **Rate changes:** recompute the parent refill rate when `R` changes. Clamp the balance to the new capacity and preserve the bucket's burst bound; don't create tokens merely because `R` increases. In-flight requests aren't preempted. If an active controller supplies a nonpositive rate, surface an error and don't bypass the bucket; the zero-goodput seed remains unresolved (§7.4).
 - **Listing under copy load (accepted trade-off):** when copy saturates the ops rate, listing competes for tokens on equal terms and can be slowed, which can delay discovering more work. This is accepted in exchange for never holding back copy capacity. Monitor listing wait time (§14).
-- **Ops units and goodput:** use the ops bucket's admission units, not a sum of the source and target HTTP responses. In client-side S3-compatible→Blob, the S3 `GetObject` and the `Put` are separate admissions to separate limits: the GET counts in the provider-scoped source request-rate units and the `Put` counts in shared ops units. Credit each once in its own controller, and never add them together. Each retry has its own admission, and each successful retry admission, enumeration page, and `Put Block List` contributes its admission weight. Count failed attempts in offered units, not goodput. If a range is weighted because one admission represents more than one transaction against the same limit, use that weight consistently. Count the same hypothetical units when the ops bucket is bypassed. Bandwidth goodput instead counts successfully completed copy bytes once at the target, not enumeration bytes or both legs.
+- **Ops units and goodput:** use the ops bucket's admission units, not a sum of the source and target HTTP responses. In client-side S3-compatible→Blob, the S3 `GetObject` and the `Put` are separate work streams for separate limits: the GET counts one provider-scoped source request unit and the `Put` counts its bytes and ops in the target's shared controller. Credit each once in its own controller, and never add them together. Each retry is a separate attempt and is assigned to the whole-second interval when its response or transport failure is observed. A successful response contributes its admission weight to goodput in that same interval; failed attempts contribute offered load only. Enumeration pages and `Put Block List` count ops but no bytes. If a range is weighted because one admission represents more than one transaction against the same limit, use that weight consistently. Count the same hypothetical units when the ops bucket is bypassed. Bandwidth goodput counts successful target copy bytes once, not source-read bytes or both legs.
+- **Interval alignment and completeness:** work history uses 32 one-second buckets per local accounting instance. Queries use a start-inclusive, end-exclusive interval with whole-second boundaries. Empty seconds are valid zero only when the ring confirms coverage; an interval older than retained history or affected by dropped work is incomplete and must not be used as zero-load evidence. Rate calculations divide the complete interval's totals by its exact number of seconds. Enumeration and copy accounting instances are not combined unless they share the same accounting owner.
 - **Total-ops example:** with `R = 4,750` units/s, in one second 3,800 copy admissions succeed and 200 enumeration attempts produce 170 successes and 30 `src.ops` throttles. The listing ratio is 30/200 = 15%, but total ops goodput is 3,800 + 170 = 3,970 admission units/s. After a severe trip, the seed is 0.95 × 3,970 = 3,771.5 units/s, not 0.95 × 170 and not 0.95 × 4,000 failed-plus-successful attempts. The rate calculation uses all admitted copy and enumeration work over the selected pool's time span (§4.3.2).
 - **Separate samples:** enumeration counters are kept apart from copy counters (§4.1) so a high copy rate can't dilute listing throttles. Either set of counters can qualify an interval for the shared ops controller.
 - **Enumeration partition throttles never cut account controllers.** An Azure hot listing prefix is paced on its own (§5.4). S3-compatible listing uses its documented or verified scope (§18.5); container listings and unknown prefixes stay account/bucket scoped.
@@ -400,6 +405,8 @@ Enumeration uses the shared ops budget. There's no reserved listing share, no se
 Ops rate equals bandwidth ÷ range size only when every request has the same size. Small blobs (`PutBlobFromURL` or `Put Blob`) and the last short range of each blob break that relationship, so the ops limit needs its own bucket.
 
 ### 5.3 Range-size adapter (fixes ops throttling without lowering throughput)
+> **Implementation status: deferred to the final phase.** Until then, copy-origin `*.ops` throttling has no growth window: it goes straight to the shared ops controller (§5.1.2) with enumeration ops, and copy and listing requests are paced by the same ops rate.
+
 Range growth doesn't apply to enumeration-origin throttles: larger copy ranges can't reduce list requests. Enumeration `*.ops` throttles go straight to the shared ops controller (§5.1.2).
 
 For copy requests, requests per second = bytes per second ÷ range size. On copy-origin ops throttling (`*.ops`):
@@ -426,6 +433,8 @@ Blobs small enough for a single `Put Blob` or `PutBlobFromURL` use one target re
 | 64 KiB blobs (`PutBlobFromURL` or `Put Blob`) | ≈ 1.3 GB/s | Transactions, below the ingress limit |
 
 ### 5.4 Hot-partition handler
+> **Implementation status: prefix grouping and per-prefix pacing are implemented for Azure Blob copy; the rest is deferred to the final phase.** Each Blob copy attempt records its target prefix (and, for server-side copy, its Blob source prefix) as `container/` plus the first virtual directory. Only the `*.partition` stream and one request of prefix work per attempt are keyed by it; bandwidth and ops streams stay unprefixed. Each job tracks at most 256 prefixes at once, shared across endpoints and sides. A prefix takes a slot on its first attempt and gives it back after 60 seconds (2 × evidence retention) with no attempt annotated, started, or finished, so the cap limits concurrently active folders, not all folders in the job. Prefixes that arrive while every slot is in use share an overflow group that is observed but not controlled. A prefix whose partition pool qualifies with throttles gets its own request-rate controller (same AIMD rules, 10 req/s floor, at most 32 per job) that paces only that prefix's attempts. The controller is dropped when it is uncapped with no throttling left in the 30-second trip window, or, even while capped, when its prefix slot is freed for idleness; its bucket is then unlimited so waiting attempts proceed. Partition throttles never reach the bandwidth or ops controllers. Still deferred: re-sequencing work across prefixes, the spread-throttling fallback to bandwidth below, and enumeration and S3-compatible prefix scope.
+
 A generic `ServerBusy` (`*.partition`) means a hot partition, not an account limit. Microsoft notes throttling can occur on hot partitions even when the account is below its overall limits.
 - Keep a histogram of throttled responses by blob-name prefix.
 - For Azure Blob, if a few prefixes dominate, re-sequence work across prefixes and pace only those prefixes with a per-prefix limiter. For S3-compatible providers, use prefix scope only when documented or verified (§18.5).
@@ -504,7 +513,7 @@ Copy-origin `*.ops` throttling doesn't count toward any shared-ops trigger while
 The sustained gate replaces V4's "12 events and 20% ratio in 30 s". That rule never tripped at moderate overshoot: 4 × 300 MB/s offered against 1,000 MB/s gives 16.7% throttled indefinitely.
 
 ### 7.4 Decrease (probabilistic, per worker)
-This step responds to a newly closed throttle pool. It is run independently by each worker and controller (bandwidth or ops); source and target ratios are not added together. `r` is the maximum newly qualifying stream ratio for that controller at this tick (§4.3.2), expressed as a fraction (`0.02` means 2%). A pool must first meet §7.3's sample and throttle-count requirements. `goodput` and `offered` are measured over the selected stream's pool time span using the controller's own admission units, not derived by summing side-response counters:
+This step responds to a newly closed throttle pool. It is run independently by each worker and controller (bandwidth or ops); source and target ratios are not added together. `r` is the maximum newly qualifying stream ratio for that controller at this tick (§4.3.2), expressed as a fraction (`0.02` means 2%). A pool must first meet §7.3's sample and throttle-count requirements. `goodput` and `offered` are measured over the selected stream's whole-second pool span using the controller's own work keys, not derived by summing side-response counters. Each attempt is charged in the interval when its observer receives the response or transport failure; a retry succeeding in a later interval contributes goodput there. Use rates only when the work-history query reports complete coverage:
 
 - **Bandwidth:** `goodput` is successfully completed copy bytes per second, counted once at the target. `offered` is bytes/s offered by admitted copy work, including failed attempts.
 - **Ops:** both values use the ops admission units defined in §5.1.2. A range is counted once, not once for its source and again for its target; failed attempts are offered load, not goodput.
@@ -612,6 +621,18 @@ Rate limiting doesn't track enumeration state in job-state; listing shares the o
 
 ### 7.7 Uncap and end
 - **Uncap:** each controller returns to UNCAPPED independently after 5 minutes of verified quiet (§7.3), plus 0–30 s jitter. Insufficient or idle intervals do not advance that timer. The jitter avoids a synchronized blast (V4 §12.4).
+- **Phase 4 implementation (worker-local).** `common/rateLimitAdaptive.go` implements §7.3–§7.5 and this uncap for one worker, with these choices:
+  - **Activation:** `AZCOPY_RATE_LIMIT_ADAPTIVE=off|shadow|enforce`, default `enforce` when unset. `shadow` logs decisions only; `enforce` also paces admission.
+  - **Routing:** Blob target bandwidth and egress, plus server-side source-proxy bandwidth, go to the bandwidth controller. Enumeration and copy-origin Blob ops both go to the shared ops controller (§5.1.2), which measures and paces their combined request rate; until the range-size adapter (§5.3, deferred to the final phase) exists, copy-ops throttling lowers this rate directly. S3 source request throttles go to a per-endpoint request controller (§18.5), capped at 64 endpoints. Blob copy partition evidence with a tracked prefix goes to a per-prefix request controller (§5.4), capped at 32 per job; unprefixed, overflow-prefix, and enumeration partition evidence is not routed, nor is timeout, unknown, client-side download, or Azure Files evidence.
+  - **Floors:** bandwidth 10 MB/s, Blob ops 10 requests/s, S3 10 requests/s (MB = 10⁶ bytes). A seed or cut never goes below the floor, so a zero-goodput pool seeds the floor.
+  - **Debounce:** a capped controller reacts only to qualifying pools that started at or after its last cut; earlier pools belong to the same congestion event.
+  - **Deferral:** a trip or cut is deferred, not guessed, when work history does not cover the pool's interval.
+  - **Quiet:** only seconds covered by closed quiet pools and no non-quiet pool count. Open pools stop counting at their start. Idle, insufficient, and pending seconds do not count.
+  - **Admission:** each controller has a debt-based bucket with a 0.2-second burst cap. An attempt is admitted when the balance is non-negative and may go into debt; later attempts wait until the debt is repaid. Rate changes never mint tokens. Waits honor context cancellation and count against the SDK per-try timeout.
+  - **Transfer requests:** the transfer context carries the source and destination identity, so call sites pass `jptm.Context()` without per-request annotations. For Blob destinations, the Azure SDK retry policy annotates each attempt that matches the transfer's destination Blob object: data writes are charged their body size, or for server-side copies their `x-ms-source-range` or source size with source-proxy metadata; other requests (property checks, tags, metadata, block-list commits) cost one op. Explicit annotations, where present, take precedence. Direct Blob source requests are observed separately, without pacing; block-blob failure cleanup is also observed without waiting for admission. For S3 sources, the S3 transport annotates `GET`/`HEAD` requests for the transfer's source object (ranged reads are charged their range) as S3 source requests; bucket-level requests are not counted.
+  - **Enumeration requests:** the copy, sync, remove, set-properties and list commands register one job-level enumeration scope with the job's source and destination, so traversers pass their plain context without per-request annotations. Every Azure Blob (including DFS, mapped to the Blob host) or S3 request made with the enumeration context that targets a job endpoint is one enumeration op: listings, container and blob properties, tags, existence checks, `StatObject` during listing, and destination container creation. Blob requests resolve their side by an explicit sync-destination traverser marker, then by container, then default to the source; S3 requests are always source-side and use the job's configured endpoint and bucket, with AWS prefixes taken from the listing `prefix` or object key. Requests to other hosts (for example Azure Files) are not counted here. Transfers run under the job manager's context, never the enumeration context, so copy traffic cannot be classified as enumeration; both feed the same job accounting.
+  - **Local validation:** the [Blob copy throttle matrix](./internal/ratelimitsim/integration_test.go) runs AzCopy against `ratelimitsim` when `AZCOPY_RATELIMITSIM=1`. In its source/target TPS and fine-grained bandwidth cases, it checks settled, rolling 5-second offered work, including rejected retries. The test budget is the simulated limit plus 25% recovery headroom, 0.2 seconds of burst at that rate, and one request of debt. This checks effective pacing, not an exact bucket rate or a hard account ceiling.
+  - **Lifetime:** accounting is registered per job ID, reused by resume in the same process, and released when the job manager is cleaned up.
 - **End:** drain in-flight requests and deregister. Store `learnedFloor` per account and side: the highest goodput sustained without throttling, measured in-band. It only ever goes up and expires after a configurable time. It's used only for registration-time warnings (§8.6).
 
 ### 7.8 Scaling the worker pool
@@ -970,6 +991,13 @@ V4 §13 (Appendix A.7) is retained. Additions:
 
 Throttle events (V4 §4.2) add `side`, `dimension`, `prefix`, `op`, and `code`.
 
+### Goodput traces
+
+The job log emits `[ratelimit] goodput` at Debug level only. Idle intervals are omitted.
+
+- **Blob/S3:** every 30 seconds, at most one line per active endpoint, side, and copy path. Target ingress uses successful copy bytes (`B/s`); S3 source egress uses successful GET requests (`requests/s`), since receiving a response does not prove its streaming body was fully consumed. Server-side source egress is inferred from successful target copy bytes and labeled `measurement=server_side_proxy`. These diagnostics do not alter controller work accounting.
+- **Azure Files:** one line per supported share-stats poll with measurable traffic, reporting `ingress_Bps` and `egress_Bps` from consecutive service counter samples. `scope=share` means the rates include all share traffic, not just this job. Baselines, counter resets/decreases, and invalid intervals are skipped.
+
 ---
 
 ## 15. Configuration Reference
@@ -987,7 +1015,7 @@ Throttle events (V4 §4.2) add `side`, `dimension`, `prefix`, `op`, and `code`.
 ### 15.2 Signals and trip
 | Parameter | Default |
 |---|---|
-| Counted operations | Server-side (Blob→Blob, S3→Blob): `PutBlockFromURL`, `PutBlobFromURL`. Client-side S3→Blob: S3-compatible `GetObject` (source; provider-scoped request-rate limiter only), `Put Block`, `Put Blob` (target). OnPrem→Blob: `Put Block`, `Put Blob` (target). All Blob targets: `Put Block List` (ops only). Enumeration: Azure `List Blobs` / `List Containers`, S3-compatible `ListObjectsV2` / `ListObjects` / `ListObjectVersions` (ops only; shared ops bucket and provider-scoped request-rate handling, §5.1.2). |
+| Counted operations | Server-side (Blob→Blob, S3→Blob): `PutBlockFromURL`, `PutBlobFromURL`. Client-side S3→Blob: S3-compatible `GetObject` (source; provider-scoped request-rate limiter only), `Put Block`, `Put Blob` (target). OnPrem→Blob: `Put Block`, `Put Blob` (target). All Blob targets: `Put Block List` (ops only). Enumeration: Azure `List Blobs` / `List Containers` and other enumeration-time Blob requests (properties, tags, container creation), S3-compatible `ListObjectsV2` / `ListObjects` / `ListObjectVersions` / `StatObject` (ops only; shared ops bucket and provider-scoped request-rate handling, §5.1.2). |
 | Throttle codes | 503 (all `ServerBusy` messages); 429 treated as 503 if seen |
 | Interval | 1 s |
 | Minimum samples per pool | 20 |
@@ -1018,6 +1046,9 @@ Throttle events (V4 §4.2) add `side`, `dimension`, `prefix`, `op`, and `code`.
 | `CeilingProbeMinUtilization` (`AdaptiveCap`) | Offered ≥ 95% of the share over the quiet period |
 | Upper bound above the ceiling (`AdaptiveCap`) | None; anti-windup (≤ 1.25 × offered) only |
 | Retry backoff | full jitter, base 250 ms, cap 10 s; `Retry-After` as minimum |
+| `AZCOPY_RATE_LIMIT_ADAPTIVE` (Phase 4) | `enforce`; `off` only observes, `shadow` computes decisions without pacing, `enforce` paces admission |
+| Controller floors (Phase 4) | Bandwidth 10 MB/s; Blob ops 10 requests/s; S3 10 requests/s |
+| Admission burst (Phase 4) | 0.2 s of the current rate |
 
 ### 15.4 Buckets and range size
 | Parameter | Default |
@@ -1293,10 +1324,15 @@ The target side, Mode A / Mode B, AdaptiveCap, sample pooling, joins and leaves,
 
 ## 19. AzureFiles→AzureFiles: Source and Destination Share Stats
 
-AzureFiles→AzureFiles keeps the proactive/reactive dual-bucket control of V4 §5.9 (Appendix A.2), but the controller now uses `GetShareStats` results from **both** the source and the destination file share, not from the source share alone. A copy reads from the source share and writes to the destination share, and either share can be the binding limit. Where this section and Appendix A.2, A.4, or A.8 differ, this section applies.
+> **Implementation status: File-to-File share pacing is enabled by `AZCOPY_AZFILES_STATS_POLL=true`.** Each share with supported `GetShareStats` polls proactively; unsupported shares start uncapped and recover from reactive throttling without polling. Each server-side range charges both shares and the global `--cap-mbps` cap once. Destination create and metadata attempts use the destination IOPS bucket. Source-side response feedback requires explicit copy-source status. Destination-only upload pacing for OnPrem→AzureFiles and end-to-end simulator coverage remain deferred.
+
+The proposed design keeps the proactive/reactive dual-bucket control of V4 §5.9 (Appendix A.2), but uses `GetShareStats` results from **both** the source and destination shares. A copy reads from the source share and writes to the destination share, and either share can be the binding limit. Where this section and Appendix A.2, A.4, or A.8 differ, this section governs the proposed design.
 
 ### 19.1 Polling both shares
-- Poll `GetShareStats` on the source share and on the destination share every `GetShareStatsPollInterval` (30 s). Stagger the two polls by half an interval, plus jitter, so they don't land on the same tick.
+- Cache an unsupported `GetShareStats` result for the lifetime of the share stats source. Support is fixed by the share's SKU, so the initial probe decides it for the whole job; a supported share is never downgraded by a later poll error, which is treated as transient. Unsupported shares never poll again: controller refreshes skip polling in both uncapped and reactive mode. Transient failures are not cached as unsupported.
+- **Recovery without stats:** an unsupported share runs a stats-free recovery tick every `GetShareStatsPollInterval` instead of a poller. While reactive and not currently throttled, each tick raises the IOPS and bandwidth targets by the fixed fallback steps (`IopsStep`, `BandwidthStep`). After `QuietForProactiveReturn` with no throttle on either resource, pacing is removed and the share returns to uncapped. Renewed sustained throttling halves from the observed pacer rate again.
+- **Range-sized bandwidth floor:** Azure Files controllers enforce a 4 MiB/s minimum bandwidth target, matching the largest range chunk. This applies to positive proactive allocations as well as reactive AIMD, so a full-size range can acquire tokens. When a reported per-worker allocation is below 4 MiB/s, this floor intentionally permits a higher target; a zero (unlimited) reported bandwidth remains uncapped.
+- Probe both shares immediately. Subsequent `GetShareStats` polls run every `GetShareStatsPollInterval` (30 s) on a shared schedule. A destination-only share's slot is offset by half an interval plus up to two seconds of jitter. A share used on both sides keeps one poller.
 - Each worker keeps separate previous-counter values per share and computes per-poll deltas per share, as in V4 §5.9.3.
 - **Credentials:** each poll uses that share's own credential (source credential for the source share, destination credential for the destination share). Both must allow `GetShareStats`.
 - **Snapshots:** if the source is a share snapshot, poll the live source share. `GetShareStats` doesn't accept a snapshot, and the limits belong to the live share.
@@ -1312,44 +1348,25 @@ A copy uses source-share egress and IOPS, and destination-share ingress and IOPS
 | Destination | `IopsThrottledRequestCount` delta | IOPS controller |
 | Destination | `IngressThrottledBytes` delta | Bandwidth controller |
 
-Source `IngressThrottledBytes` and destination `EgressThrottledBytes` aren't used by this copy; record them for reporting only. Every throttle event carries its side (`src` or `dst`) for reporting and alerts.
+Only the counter for the share's role drives its bandwidth controller. A share used on both sides uses both deltas; adding a role does not count historical throttling. Both counters are logged for diagnostics.
 
 ### 19.3 Proactive mode: limits from both shares
-The proactive equal share uses the stricter of the two shares for each dimension:
+Each share has its own bandwidth and IOPS buckets. Its proactive targets come from its latest limits divided by the active worker count (one in the current wiring), subject to the range-sized bandwidth floor. A zero limit leaves that dimension unlimited. A copy range must pass both budgets, so the tighter share bounds it without imposing its rate on metadata requests to the other share. `BurstIopsAvailable` is transient headroom, not a steady-state baseline (V4 §5.9.3).
 
-$$
-effectiveIopsLimit = \min(srcIopsLimit, dstIopsLimit)
-$$
-
-$$
-effectiveBandwidthLimit = \min(srcBandwidthLimitMiBps, dstBandwidthLimitMiBps) \times 1024 \times 1024 \text{ (bytes/s)}
-$$
-
-$$
-workerIopsShare = \frac{effectiveIopsLimit}{activeWorkerCount}, \quad workerBandwidthShare = \frac{effectiveBandwidthLimit}{activeWorkerCount}
-$$
-
-- A limit of 0 (unlimited) on one share means that share doesn't constrain the dimension; use the other share's limit. If both are 0, the dimension is unlimited.
-- `BurstIopsAvailable` on either share is transient headroom, not a steady-state baseline (V4 §5.9.3).
-- Recompute the effective limits after every poll of either share.
-
-**Operation accounting.** The two local buckets stay the same (one IOPS, one bandwidth), with their rates taken from the effective limits above:
+**Operation accounting:**
 
 | Operation | Share(s) charged by the service | Bandwidth bucket | IOPS bucket |
 |---|---|---|---|
-| `PutRangeFromURL` (data) | Source read and destination write | `size` bytes | 1 op |
+| `PutRangeFromURL` (data) | Source read and destination write | `size` bytes per side | 1 op per side |
 | `GetProperties` (source metadata) | Source | 0 | 1 op |
-| Destination metadata and create calls (for example create file, set properties, set metadata) | Destination | 0 | 1 op |
+| Destination metadata and create calls (for example create file, set properties, set metadata) | Destination | 0 | 1 op per attempt, including SDK retries |
 
-One IOPS token per range is enough, because each share sees one transaction per range and the bucket rate is already the stricter share's limit.
+Each range takes one global bandwidth reservation. Range reservations are made before the SDK call, not repeated on its internal retries. If the source and destination are the same share, its buckets are charged twice. Failure cleanup can still run without waiting for destination metadata admission.
 
 ### 19.4 Reactive mode and return to proactive
-- **Enter reactive:** when either share reports a new throttle delta for a dimension (§19.2), that dimension's controller enters reactive mode. IOPS and bandwidth stay independent, as in V4 §5.9.4.
-- **Decrease:** apply V4 §5.9.4's multiplicative decrease once per poll interval per dimension, even if both shares report a delta in the same interval. Don't decrease twice for one interval.
-- **First-detection seed:** seed from half of the effective limit (§19.3), not the source share's limit.
-- **Additive increase:** cap the increase at the effective limit (the stricter share), not the source share's limit.
-- **Return to proactive:** only when **both** shares report no new deltas on **both** dimensions for `QuietForProactiveReturn` (60 s). Then adopt the proactive equal-share rates from the effective limits.
-- **Real-time responses:** 429/503 responses on the per-request path are attributed to the share that returned them. A destination error comes directly on the `PutRangeFromURL` response; a source error may come wrapped in a copy-source failure. Both feed the same IOPS or bandwidth controller.
+- **Enter reactive:** a new throttle delta (§19.2) or sustained HTTP throttling lowers the affected share's target for that dimension. IOPS and bandwidth decrease independently; a burst of feedback inside one congestion window is debounced.
+- **Seed and recover:** seed at half of that share's reported limit (or its observed reservation rate when there is no limit), subject to the floor. Recovery is additive toward that share's limit. A supported share returns to its proactive targets after both dimensions are quiet for `QuietForProactiveReturn` (60 s). An unsupported share returns to uncapped.
+- **Real-time responses:** direct 429/503 responses feed the request share's controller. For `PutRangeFromURL`, an explicit 429/503 `CopySourceStatusCode` from the error body or response header feeds the source share, even if the outer status is not a throttle. An identified copy-source failure without a throttle status is not charged to the destination's throttle detector. A successful range provides a response sample for both shares (one sample for a same-share range).
 
 ### 19.5 Edge cases
 | Case | Handling |
@@ -1366,8 +1383,8 @@ OnPrem→AzureFiles uses the same mechanism with only the destination share: `Io
 ### 19.7 Configuration and metrics
 | Parameter | Default | Description |
 |---|---|---|
-| `GetShareStatsPollInterval` | 30 s | Poll interval for each share; source and destination polls are staggered by half an interval plus jitter |
-| `AzureFilesShareStatsSides` | `Both` | `Both` (default) or `Source` (previous behavior, for rollout and fallback) |
+| `GetShareStatsPollInterval` | 30 s | Poll interval for each share; the recurring destination-only poller has a half-interval offset plus jitter |
+| `AzureFilesShareStatsSides` | Not implemented | Proposed `Both` or `Source` rollout control |
 
 Other AzureFiles settings are unchanged (Appendix A.8).
 

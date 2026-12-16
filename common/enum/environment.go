@@ -360,7 +360,7 @@ func (eEnvironmentVariable) GoogleCloudProject() EnvironmentVariable {
 func (eEnvironmentVariable) DefaultServiceApiVersion() EnvironmentVariable {
 	return EnvironmentVariable{
 		Name:         "AZCOPY_DEFAULT_SERVICE_API_VERSION",
-		DefaultValue: "2025-05-05",
+		DefaultValue: "2025-07-05",
 		Description:  "Overrides the service API version so that AzCopy could accommodate custom environments such as Azure Stack.",
 	}
 }
@@ -461,6 +461,15 @@ func (eEnvironmentVariable) EnableAzFilesProactiveStats() EnvironmentVariable {
 		Name:         "AZCOPY_AZFILES_STATS_POLL",
 		DefaultValue: "false",
 		Description:  "When set to true, enables proactive polling of Azure Files share throttling statistics via GetShareStats for File-to-File transfers.",
+	}
+}
+
+// RateLimitAdaptive selects the worker-local adaptive rate limiter mode.
+func (eEnvironmentVariable) RateLimitAdaptive() EnvironmentVariable {
+	return EnvironmentVariable{
+		Name:         "AZCOPY_RATE_LIMIT_ADAPTIVE",
+		DefaultValue: "enforce",
+		Description:  "Worker-local adaptive rate limiting for Blob, S3 and on-premises transfers. 'off' only observes responses; 'shadow' runs the controllers and logs their decisions without delaying requests; 'enforce' (default) also paces each HTTP attempt to the controller rates.",
 	}
 }
 

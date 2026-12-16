@@ -22,6 +22,7 @@ package common
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"sync"
@@ -32,6 +33,7 @@ import (
 const (
 	ModeProactive = "proactive"
 	ModeReactive  = "reactive"
+	ModeUncapped  = "uncapped"
 )
 
 // pacerClock abstracts wall-clock time so mode switching and backoff are
@@ -223,6 +225,13 @@ type RateLimitController struct {
 	// Blob), where only the real-time HTTP 429/503 signal governs.
 	pollStatsSignal bool
 
+	// statsUnsupported is fixed by the initial GetShareStats probe. When set,
+	// Refresh never polls and recovery runs through RecoverWithoutStats.
+	statsUnsupported bool
+	// enforceMinBandwidth keeps Azure Files range requests from exceeding the
+	// controller's bandwidth target, including in proactive mode.
+	enforceMinBandwidth bool
+
 	mode              string
 	activeWorkerCount int
 
@@ -268,7 +277,22 @@ var _ ResourceController = (*RateLimitController)(nil)
 // classification (done in ste). The core engine is unchanged; only the injected
 // source/classification/config differ per service.
 func NewAzureFilesController(sink RateLimitSink, source ResourceStatsSource, activeWorkers int, cfg RateLimitConfig) ResourceController {
-	return NewRateLimitController(sink, source, activeWorkers, cfg)
+	return newAzureFilesRateLimitController(sink, source, activeWorkers, cfg)
+}
+
+func newAzureFilesRateLimitController(sink RateLimitSink, source ResourceStatsSource, activeWorkers int, cfg RateLimitConfig) *RateLimitController {
+	cfg.MinBandwidth = max(cfg.MinBandwidth, int64(DefaultAzureFileChunkSize))
+	controller := NewRateLimitController(sink, source, activeWorkers, cfg)
+	controller.enforceMinBandwidth = true
+	return controller
+}
+
+// NewUncappedAzureFilesController starts without pacing when GetShareStats is
+// unsupported. Sustained throttle responses still move it into reactive AIMD.
+func NewUncappedAzureFilesController(sink RateLimitSink, source ResourceStatsSource, activeWorkers int, cfg RateLimitConfig) ResourceController {
+	controller := newAzureFilesRateLimitController(sink, source, activeWorkers, cfg)
+	controller.UseUncappedMode()
+	return controller
 }
 
 // NewBlobController builds a ResourceController for Blob -> Blob copies. Blob is
@@ -329,9 +353,18 @@ func (d *RateLimitController) SetActiveWorkerCount(n int) {
 // This is the authoritative, poll-paced path (~30s) and is the only path that
 // additively increases targets during recovery.
 func (d *RateLimitController) Refresh() (time.Duration, error) {
+	d.mu.Lock()
+	unsupported := d.statsUnsupported
+	d.mu.Unlock()
+	if unsupported {
+		return 0, ErrShareStatsUnsupported
+	}
+
 	stats, err := d.source.PollStats()
 	if err != nil {
-		d.trace(LogError, "stats poll failed: %v", err)
+		if !errors.Is(err, ErrShareStatsUnsupported) {
+			d.trace(LogError, "stats poll failed: %v", err)
+		}
 		return 0, err
 	}
 
@@ -471,6 +504,9 @@ func (d *RateLimitController) applyProactiveLocked(stats ResourceStats) {
 	}
 	iopsShare := stats.IopsLimit / int64(workers)
 	bwShare := stats.BandwidthLimitBytesPerSec / int64(workers)
+	if d.enforceMinBandwidth && bwShare > 0 {
+		bwShare = max(bwShare, d.cfg.MinBandwidth)
+	}
 	if d.cfg.DisableBandwidth {
 		bwShare = 0
 	}
@@ -550,6 +586,9 @@ func (d *RateLimitController) increaseBandwidthLocked(limit int64) {
 	next := prev + step
 	if limit > 0 && next > limit {
 		next = limit
+		if d.enforceMinBandwidth {
+			next = max(next, d.cfg.MinBandwidth)
+		}
 	}
 	if next == prev {
 		return
@@ -612,6 +651,11 @@ func (d *RateLimitController) decreaseIopsLocked(now time.Time, seedLimit int64)
 	}
 	prev := d.targetIops
 	if d.targetIops == 0 {
+		if seedLimit <= 0 {
+			if observed, ok := d.sink.(interface{ ObservedIOPSRate() int64 }); ok {
+				seedLimit = observed.ObservedIOPSRate()
+			}
+		}
 		d.targetIops = max(seedLimit/2, d.cfg.MinIops)
 	} else {
 		d.targetIops = max(d.targetIops/2, d.cfg.MinIops)
@@ -631,14 +675,63 @@ func (d *RateLimitController) decreaseBandwidthLocked(now time.Time, seedLimit i
 	}
 	prev := d.targetBw
 	if d.targetBw == 0 {
+		if seedLimit <= 0 {
+			if observed, ok := d.sink.(interface{ ObservedBandwidthRate() int64 }); ok {
+				seedLimit = observed.ObservedBandwidthRate()
+			}
+		}
 		d.targetBw = max(seedLimit/2, d.cfg.MinBandwidth)
 	} else {
 		d.targetBw = max(d.targetBw/2, d.cfg.MinBandwidth)
 	}
+
 	d.bwStreak++
 	d.lastBwDecreaseAt = now
 	d.trace(LogInfo, "bandwidth multiplicative decrease %d -> %d (streak=%d limit=%d)", prev, d.targetBw, d.bwStreak, seedLimit)
 	d.setBandwidthRateLocked(d.targetBw)
+}
+
+// UseUncappedMode is called when the initial GetShareStats probe establishes
+// that this share does not support statistics. Support is fixed for the job, so
+// stats are never polled again. It deliberately does not alter pacer targets,
+// which are already unlimited at controller creation.
+func (d *RateLimitController) UseUncappedMode() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.statsUnsupported = true
+	d.mode = ModeUncapped
+	d.lastStats = ResourceStats{}
+	d.primed = false
+}
+
+// RecoverWithoutStats is the stats-free counterpart of Refresh for shares
+// whose GetShareStats probe was unsupported. It never calls the stats source.
+// While reactive and not currently throttled it additively increases targets;
+// once both resources have been quiet for QuietForProactiveReturn it removes
+// pacing and returns to uncapped. It is a no-op for stats-supported shares.
+func (d *RateLimitController) RecoverWithoutStats() {
+	now := d.clock.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.statsUnsupported || d.mode != ModeReactive {
+		return
+	}
+	if d.detector.sustainedThrottling(resourceIops, now) || d.detector.sustainedThrottling(resourceBandwidth, now) {
+		return
+	}
+	if d.detector.quiet(resourceIops, now) && d.detector.quiet(resourceBandwidth, now) {
+		d.trace(LogInfo, "mode %s -> %s (both resources quiet, stats unsupported)", d.mode, ModeUncapped)
+		d.mode = ModeUncapped
+		d.iopsStreak, d.bwStreak = 0, 0
+		d.targetIops, d.targetBw = 0, 0
+		d.setRatesLocked(0, 0)
+		return
+	}
+	// No limit is known, so additiveStep falls back to IopsStep/BandwidthStep.
+	d.increaseIopsLocked(0)
+	if !d.cfg.DisableBandwidth {
+		d.increaseBandwidthLocked(0)
+	}
 }
 
 // Mode reports proactive vs. reactive.

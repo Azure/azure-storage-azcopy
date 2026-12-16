@@ -76,7 +76,7 @@ func newS3SourceInfoProvider(jptm IJobPartTransferMgr) (ISourceInfoProvider, err
 		p.credType = enum.ECredentialType.S3AccessKey()
 	}
 	ctx := jptm.Context()
-	ctx = withPipelineNetworkStats(ctx, nil)
+	ctx = withSourceRequestContext(ctx)
 	p.s3Client, err = s3ClientFactory.GetS3Client(ctx, common.CredentialInfo{
 		CredentialType: p.credType,
 		S3CredentialInfo: cred.S3CredentialInfo{
@@ -118,7 +118,7 @@ func (p *s3SourceInfoProvider) Properties() (*SrcProperties, error) {
 
 	// Get properties in backend.
 	if p.transferInfo.S2SGetPropertiesInBackend {
-		objectInfo, err := p.s3Client.StatObject(context.Background(), p.s3URLPart.BucketName, p.s3URLPart.ObjectKey, minio.StatObjectOptions{})
+		objectInfo, err := p.statObject()
 		if err != nil {
 			return nil, err
 		}
@@ -202,11 +202,15 @@ func (p *s3SourceInfoProvider) IsLocal() bool {
 }
 
 func (p *s3SourceInfoProvider) GetFreshFileLastModifiedTime() (time.Time, error) {
-	objectInfo, err := p.s3Client.StatObject(context.Background(), p.s3URLPart.BucketName, p.s3URLPart.ObjectKey, minio.StatObjectOptions{})
+	objectInfo, err := p.statObject()
 	if err != nil {
 		return time.Time{}, err
 	}
 	return objectInfo.LastModified, nil
+}
+
+func (p *s3SourceInfoProvider) statObject() (minio.ObjectInfo, error) {
+	return p.s3Client.StatObject(p.jptm.Context(), p.s3URLPart.BucketName, p.s3URLPart.ObjectKey, minio.StatObjectOptions{})
 }
 
 func (p *s3SourceInfoProvider) EntityType() common.EntityType {
@@ -222,16 +226,8 @@ func (p *s3SourceInfoProvider) GetObjectRange(offset, length int64) (io.ReadClos
 		options.Set("Range", *r)
 	}
 
-	ctx := withS3CopyReadRateLimitAttempt(
-		context.WithoutCancel(p.jptm.Context()),
-		common.RateLimitS3EndpointIdentity(p.s3URLPart.Endpoint, p.s3URLPart.BucketName),
-		p.s3URLPart.ProviderKind(),
-		"GetObject",
-		p.s3URLPart.ObjectKey,
-		length,
-	)
 	// Get the object with the specified range
-	body, err := p.s3Client.GetObject(ctx, p.s3URLPart.BucketName, p.s3URLPart.ObjectKey, options)
+	body, err := p.s3Client.GetObject(context.WithoutCancel(p.jptm.Context()), p.s3URLPart.BucketName, p.s3URLPart.ObjectKey, options)
 	if err != nil {
 		return nil, err
 	}
@@ -247,15 +243,7 @@ func (p *s3SourceInfoProvider) GetMD5(offset, count int64) ([]byte, error) {
 	}
 
 	// s3 does not support getting range md5
-	ctx := withS3CopyReadRateLimitAttempt(
-		context.WithoutCancel(p.jptm.Context()),
-		common.RateLimitS3EndpointIdentity(p.s3URLPart.Endpoint, p.s3URLPart.BucketName),
-		p.s3URLPart.ProviderKind(),
-		"GetObjectForMD5",
-		p.s3URLPart.ObjectKey,
-		count,
-	)
-	body, err := p.s3Client.GetObject(ctx, p.s3URLPart.BucketName, p.s3URLPart.ObjectKey, options)
+	body, err := p.s3Client.GetObject(context.WithoutCancel(p.jptm.Context()), p.s3URLPart.BucketName, p.s3URLPart.ObjectKey, options)
 	if err != nil {
 		return nil, err
 	}

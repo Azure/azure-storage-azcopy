@@ -22,7 +22,9 @@ package common
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 
@@ -161,6 +163,17 @@ func createS3ClientForPrivateNetwork(credInfo CredentialInfo, cred *credentials.
 	return client, nil
 }
 
+// newS3Transport returns minio's tuned default transport (compression disabled,
+// larger idle-connection pools) wrapped with rate-limit observation, so adding
+// the wrapper never changes the client's transport behavior.
+func newS3Transport(secure bool) (http.RoundTripper, error) {
+	transport, err := minio.DefaultTransport(secure)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create S3 transport: %w", err)
+	}
+	return NewRateLimitRoundTripper(transport), nil
+}
+
 // CreateS3Credential creates AWS S3 credential according to credential info.
 func CreateS3Credential(ctx context.Context, credInfo CredentialInfo, options CredentialOpOptions) (*credentials.Credentials, error) {
 	switch credInfo.CredentialType {
@@ -188,7 +201,11 @@ func CreateS3ClientFromProvider(credInfo CredentialInfo) (*minio.Client, error) 
 	fmt.Println("Creating S3 Client for public access")
 	cred := credentials.New(credInfo.S3CredentialInfo.Provider)
 	bucketLookup := getS3BucketLookup(credInfo.S3CredentialInfo.Endpoint)
-	s3Client, err := minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: cred, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup, Transport: NewRateLimitRoundTripper(nil)})
+	transport, err := newS3Transport(true)
+	if err != nil {
+		return nil, err
+	}
+	s3Client, err := minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: cred, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup, Transport: transport})
 	return s3Client, err
 }
 
@@ -200,7 +217,11 @@ func CreateS3Client(ctx context.Context, credInfo CredentialInfo, option Credent
 
 	if credInfo.CredentialType == enum.ECredentialType.S3PublicBucket() {
 		cred := credentials.NewStatic("", "", "", credentials.SignatureAnonymous)
-		return minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: cred, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup, Transport: NewRateLimitRoundTripper(nil)})
+		transport, err := newS3Transport(true)
+		if err != nil {
+			return nil, err
+		}
+		return minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: cred, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup, Transport: transport})
 	}
 	//support custom credential provider
 	if credInfo.S3CredentialInfo.Provider != nil {
@@ -218,7 +239,11 @@ func CreateS3Client(ctx context.Context, credInfo CredentialInfo, option Credent
 		s3Client, err := createS3ClientForPrivateNetwork(credInfo, credential)
 		return s3Client, err
 	}
-	s3Client, err := minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: credential, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup, Transport: NewRateLimitRoundTripper(nil)})
+	transport, err := newS3Transport(true)
+	if err != nil {
+		return nil, err
+	}
+	s3Client, err := minio.New(credInfo.S3CredentialInfo.Endpoint, &minio.Options{Creds: credential, Secure: true, Region: credInfo.S3CredentialInfo.Region, BucketLookup: bucketLookup, Transport: transport})
 
 	if logger != nil {
 		s3Client.TraceOn(NewS3HTTPTraceLogger(logger, LogDebug))
@@ -304,9 +329,9 @@ func (f *GCPClientFactory) GetGCPClient(ctx context.Context, credInfo Credential
 	}
 }
 
-func GetCpkInfo(cpkInfo bool) *blob.CPKInfo {
+func GetCpkInfo(cpkInfo bool) (*blob.CPKInfo, error) {
 	if !cpkInfo {
-		return nil
+		return nil, nil
 	}
 
 	// fetch EncryptionKey and EncryptionKeySHA256 from the environment variables
@@ -314,9 +339,8 @@ func GetCpkInfo(cpkInfo bool) *blob.CPKInfo {
 	encryptionKeySHA256 := enum.EEnvironmentVariable.CPKEncryptionKeySHA256().Get()
 	encryptionAlgorithmAES256 := blob.EncryptionAlgorithmTypeAES256
 
-	glcm := GetLifecycleMgr()
 	if encryptionKey == "" || encryptionKeySHA256 == "" {
-		glcm.Error("fatal: failed to fetch cpk encryption key (" + enum.EEnvironmentVariable.CPKEncryptionKey().Name +
+		return nil, errors.New("fatal: failed to fetch cpk encryption key (" + enum.EEnvironmentVariable.CPKEncryptionKey().Name +
 			") or hash (" + enum.EEnvironmentVariable.CPKEncryptionKeySHA256().Name + ") from environment variables")
 	}
 
@@ -324,7 +348,7 @@ func GetCpkInfo(cpkInfo bool) *blob.CPKInfo {
 		EncryptionKey:       &encryptionKey,
 		EncryptionKeySHA256: &encryptionKeySHA256,
 		EncryptionAlgorithm: &encryptionAlgorithmAES256,
-	}
+	}, nil
 }
 
 func GetCpkScopeInfo(cpkScopeInfo string) *blob.CPKScopeInfo {
