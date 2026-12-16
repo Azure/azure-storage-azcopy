@@ -22,12 +22,14 @@ package common_test
 
 import (
 	"encoding/json"
+	"testing"
+
+	"math"
+	"strconv"
+
 	"github.com/Azure/azure-storage-azcopy/v10/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"math"
-	"strconv"
-	"testing"
 )
 
 func TestEnhanceJobStatusInfo(t *testing.T) {
