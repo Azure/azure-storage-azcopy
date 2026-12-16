@@ -27,6 +27,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
+	"github.com/Azure/azure-storage-azcopy/v10/common"
 	"github.com/Azure/azure-storage-azcopy/v10/traverser"
 	"github.com/stretchr/testify/assert"
 
@@ -80,6 +82,48 @@ func TestExcludeFilter(t *testing.T) {
 		err := traverser.ProcessIfPassedFilters(excludeFilterList, traverser.StoredObject{Name: file}, dummyProcessor.process)
 		a.Equal(traverser.ErrIgnored, err)
 		a.Zero(len(dummyProcessor.record))
+	}
+}
+
+func TestExcludeBlobTierFilter(t *testing.T) {
+	a := assert.New(t)
+	tiers, err := parseExcludeBlobTiers("archive; Cool")
+	a.NoError(err)
+	a.Equal([]blob.AccessTier{blob.AccessTierArchive, blob.AccessTierCool}, tiers)
+
+	filters := traverser.BuildFilters(common.EFromTo.BlobLocal(), common.ResourceString{}, true, traverser.FilterOptions{ExcludeBlobTiers: tiers})
+	a.Len(filters, 1)
+
+	for tier, shouldPass := range map[blob.AccessTier]bool{
+		blob.AccessTierHot:     true,
+		blob.AccessTierCold:    true,
+		"":                     true, // e.g. premium accounts, which have no tiers
+		blob.AccessTierCool:    false,
+		blob.AccessTierArchive: false,
+	} {
+		processor := &dummyProcessor{}
+		err := traverser.ProcessIfPassedFilters(filters, traverser.StoredObject{Name: "f", EntityType: common.EEntityType.File(), BlobAccessTier: tier}, processor.process)
+		if shouldPass {
+			a.NoError(err, tier)
+			a.Len(processor.record, 1, tier)
+		} else {
+			a.Equal(traverser.ErrIgnored, err, tier)
+			a.Empty(processor.record, tier)
+		}
+	}
+
+	// Folders aren't blobs with data, so the tier filter doesn't apply to them.
+	processor := &dummyProcessor{}
+	a.NoError(traverser.ProcessIfPassedFilters(filters, traverser.StoredObject{Name: "d", EntityType: common.EEntityType.Folder(), BlobAccessTier: blob.AccessTierArchive}, processor.process))
+	a.Len(processor.record, 1)
+
+	a.EqualValues(2, filters[0].(*traverser.ExcludeBlobTierFilter).ExcludedCount())
+}
+
+func TestParseExcludeBlobTiersRejectsInvalidTiers(t *testing.T) {
+	for _, value := range []string{"None", "Premium", "P10", "Archive;"} {
+		_, err := parseExcludeBlobTiers(value)
+		assert.Error(t, err, value)
 	}
 }
 

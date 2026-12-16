@@ -308,6 +308,16 @@ type CopySyncCommonFlags struct {
 	PreserveSymlinks        *bool                        `flag:"preserve-symlinks"`
 	FollowSymlinks          *bool                        `flag:"follow-symlinks"`
 	HardlinkType            *common.HardlinkHandlingType `flag:"hardlinks"`
+	ExcludeBlobTier         []common.BlockBlobTier       `flag:"exclude-blob-tier,serializer:SerializeBlobTiers"`
+}
+
+func (CopySyncCommonFlags) SerializeBlobTiers(list any, a ScenarioAsserter, ctx context.Context) string {
+	tiers := GetTypeOrAssert[[]common.BlockBlobTier](a, list)
+	names := make([]string, 0, len(tiers))
+	for _, tier := range tiers {
+		names = append(names, tier.String())
+	}
+	return strings.Join(names, ";")
 }
 
 // CopyFlags is a more exclusive struct including flags exclusi

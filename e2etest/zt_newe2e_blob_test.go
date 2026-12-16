@@ -552,3 +552,57 @@ func (s *BlobTestSuite) Scenario_ListOfFilesIncludePattern(svm *ScenarioVariatio
 		validateObjectContent: true,
 	})
 }
+
+// Scenario_CopyExcludeBlobTier copies a container holding a Hot and an Archive blob. Without --exclude-blob-tier the
+// archived blob fails, because it can't be read until it's rehydrated. With --exclude-blob-tier=Archive it's skipped,
+// reported, and not counted as failed.
+func (s *BlobTestSuite) Scenario_CopyExcludeBlobTier(svm *ScenarioVariationManager) {
+	excludeArchive := ResolveVariation(svm, []bool{true, false})
+	dstLoc := ResolveVariation(svm, []common.Location{common.ELocation.Local(), common.ELocation.Blob()})
+
+	hotBody := NewRandomObjectContentContainer(SizeFromString("1K"))
+	src := CreateResource[ContainerResourceManager](svm, GetRootResource(svm, common.ELocation.Blob()), ResourceDefinitionContainer{
+		Objects: ObjectResourceMappingFlat{
+			"hot.txt": ResourceDefinitionObject{Body: hotBody,
+				ObjectProperties: ObjectProperties{BlobProperties: BlobProperties{BlockBlobAccessTier: pointerTo(blob.AccessTierHot)}}},
+			"archived.txt": ResourceDefinitionObject{Body: NewRandomObjectContentContainer(SizeFromString("1K")),
+				ObjectProperties: ObjectProperties{BlobProperties: BlobProperties{BlockBlobAccessTier: pointerTo(blob.AccessTierArchive)}}},
+		},
+	})
+	dst := CreateResource[ContainerResourceManager](svm, GetRootResource(svm, dstLoc), ResourceDefinitionContainer{})
+
+	var excludeTiers []common.BlockBlobTier
+	if excludeArchive {
+		excludeTiers = []common.BlockBlobTier{common.EBlockBlobTier.Archive()}
+	}
+
+	stdout, _ := RunAzCopy(svm, AzCopyCommand{
+		Verb:    AzCopyVerbCopy,
+		Targets: []ResourceManager{src, dst},
+		Flags: CopyFlags{
+			CopySyncCommonFlags: CopySyncCommonFlags{
+				Recursive:       pointerTo(true),
+				ExcludeBlobTier: excludeTiers,
+			},
+			AsSubdir: pointerTo(false),
+		},
+		ShouldFail: !excludeArchive,
+	})
+
+	ValidateMessageOutput(svm, stdout, "Excluded 1 source blob(s)", excludeArchive)
+	if !svm.Dryrun() {
+		summary := stdout.(*AzCopyParsedCopySyncRemoveStdout).FinalStatus
+		svm.Assert("completed transfers", Equal{}, summary.TransfersCompleted, uint32(1))
+		svm.Assert("failed transfers", Equal{}, summary.TransfersFailed, uint32(common.Iff(excludeArchive, 0, 1)))
+		svm.Assert("job status", Equal{}, summary.JobStatus,
+			common.Iff(excludeArchive, common.EJobStatus.Completed(), common.EJobStatus.CompletedWithErrors()))
+	}
+
+	expected := ObjectResourceMappingFlat{"hot.txt": ResourceDefinitionObject{Body: hotBody}}
+	if excludeArchive {
+		expected["archived.txt"] = ResourceDefinitionObject{ObjectShouldExist: pointerTo(false)}
+	}
+	ValidateResource[ContainerResourceManager](svm, dst, ResourceDefinitionContainer{Objects: expected}, ValidateResourceOptions{
+		validateObjectContent: true,
+	})
+}

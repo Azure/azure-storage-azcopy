@@ -356,6 +356,7 @@ func (t *transferExecutor) initCopyEnumerator(ctx context.Context, logLevel comm
 		return transferScheduler.scheduleTransfer(srcRelPath, dstRelPath, object)
 	}
 	finalizer := func() error {
+		traverser.ReportFilterExclusions(filters)
 		_, err := transferScheduler.DispatchFinalPart()
 		// cleanly exits if nothing is scheduled.
 		if err != nil && err != NothingScheduledError {

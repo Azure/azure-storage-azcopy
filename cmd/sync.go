@@ -56,6 +56,7 @@ type rawSyncCmdArgs struct {
 	legacyExclude         string // for warning messages only
 	includeRegex          string
 	excludeRegex          string
+	excludeBlobTier       string
 	compareHash           string
 	localHashStorageMode  string
 
@@ -135,6 +136,9 @@ func (raw rawSyncCmdArgs) toOptions(cmd *cobra.Command) (opts azcopy.SyncOptions
 	opts.ExcludeAttributes = parsePatterns(raw.excludeFileAttributes)
 	opts.IncludeRegex = parsePatterns(raw.includeRegex)
 	opts.ExcludeRegex = parsePatterns(raw.excludeRegex)
+	if opts.ExcludeBlobTiers, err = parseExcludeBlobTiers(raw.excludeBlobTier); err != nil {
+		return opts, err
+	}
 	err = opts.DeleteDestination.Parse(raw.deleteDestination)
 	if err != nil {
 		return opts, err
@@ -434,6 +438,13 @@ func init() {
 	syncCmd.PersistentFlags().StringVar(&raw.excludeRegex, "exclude-regex", "",
 		"Exclude the relative path of the files that match with the regular expressions. "+
 			"\n Separate regular expressions with ';'.")
+
+	syncCmd.PersistentFlags().StringVar(&raw.excludeBlobTier, "exclude-blob-tier", "",
+		"Optionally excludes source blobs in the specified access tiers (Hot, Cool, Cold, Archive). "+
+			"\n For example, use Archive to skip archived blobs, which can't be read until they are rehydrated. "+
+			"\n Excluded blobs are not transferred and are not counted as failed; AzCopy reports how many it excluded. "+
+			"\n With --delete-destination, the destination's copies of excluded blobs are kept. "+
+			"\n Only applies when the source is Blob Storage. Separate multiple tiers with ';'.")
 
 	syncCmd.PersistentFlags().StringVar(&raw.deleteDestination, "delete-destination", "false",
 		"Defines whether to delete extra files from the destination that are not present at the source. "+

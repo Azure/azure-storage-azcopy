@@ -59,7 +59,7 @@ var telemetryFlagAllowlist = map[string]struct{}{
 	"cpk-by-name": {}, "cpk-by-value": {}, "decompress": {}, "delete-destination": {},
 	"delete-destination-file": {}, "delete-snapshots": {}, "delete-test-data": {}, "disable-auto-decoding": {},
 	"disable-telemetry": {}, "dry-run": {}, "endpoint": {}, "exclude": {},
-	"exclude-attributes": {}, "exclude-blob-type": {}, "exclude-container": {}, "exclude-path": {},
+	"exclude-attributes": {}, "exclude-blob-tier": {}, "exclude-blob-type": {}, "exclude-container": {}, "exclude-path": {},
 	"exclude-pattern": {}, "exclude-regex": {}, "file-count": {}, "flush-threshold": {},
 	"follow-symlinks": {}, "force-if-read-only": {}, "format": {}, "from-to": {}, "hardlinks": {},
 	"identity": {}, "ignore-error-if-completed": {}, "include": {}, "include-after": {},
@@ -104,6 +104,7 @@ var telemetryFlagValuePolicies = map[string]telemetryValuePolicy{
 	"delete-test-data":              {"OptBenchmarkDeleteTestData", normalizeTelemetryBool},
 	"disable-auto-decoding":         {"OptDisableAutoDecoding", normalizeTelemetryBool},
 	"dry-run":                       {"OptDryRun", normalizeTelemetryBool},
+	"exclude-blob-tier":             {"OptExcludeBlobTiers", normalizeTelemetryCategoryList},
 	"exclude-blob-type":             {"OptExcludeBlobTypes", normalizeTelemetryCategoryList},
 	"file-count":                    {"OptBenchmarkFileCount", normalizeTelemetryInt},
 	"follow-symlinks":               {"OptFollowSymlinks", normalizeTelemetryBool},
@@ -211,6 +212,7 @@ var telemetryCategoryValues = map[string]string{
 	"compare-hash":                "none md5",
 	"delete-destination":          "true false prompt",
 	"delete-snapshots":            "none include only",
+	"exclude-blob-tier":           "hot cool cold archive",
 	"exclude-blob-type":           "blockblob pageblob appendblob",
 	"from-to":                     "localblob localfile bloblocal filelocal blobpipe pipeblob filepipe filesmbpipe pipefile pipefilesmb blobtrash filetrash filesmbtrash blobfstrash localblobfs blobfslocal blobfsblobfs blobfsblob blobfsfile blobfsfilesmb blobblobfs fileblobfs filesmbblobfs blobblob fileblob filesmbblob blobfile blobfilesmb filefile s3blob gcpblob blobnone blobfsnone filenone localfilenfs filenfslocal filenfsfilenfs localfilesmb filesmblocal filesmbfilesmb filesmbfilenfs filenfsfilesmb benchmarkblob benchmarkfile benchmarkfilenfs benchmarkblobfs",
 	"hardlinks":                   "follow preserve skip",
@@ -226,12 +228,15 @@ var telemetryCategoryValues = map[string]string{
 	"trailing-dot":                "enable disable allowtounsafedestination",
 }
 
+// telemetryCategoryListFlags take several category values, which normalizeTelemetryCategoryList joins with ','.
+var telemetryCategoryListFlags = map[string]bool{"exclude-blob-tier": true, "exclude-blob-type": true}
+
 func telemetryCategoryAllowed(flag, value string) bool {
 	allowed, category := telemetryCategoryValues[flag]
 	if !category {
 		return true
 	}
-	if flag != "exclude-blob-type" && strings.Contains(value, ",") {
+	if !telemetryCategoryListFlags[flag] && strings.Contains(value, ",") {
 		return false
 	}
 	for _, item := range strings.Split(value, ",") {

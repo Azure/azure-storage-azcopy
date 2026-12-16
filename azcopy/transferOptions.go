@@ -301,6 +301,7 @@ func (c *CookedTransferOptions) applyDefaultsAndInferOptions(opts CopyOptions) (
 		IncludeBefore:     opts.IncludeBefore,
 		IncludeAfter:      opts.IncludeAfter,
 		ExcludeBlobTypes:  opts.ExcludeBlobTypes,
+		ExcludeBlobTiers:  opts.ExcludeBlobTiers,
 		IncludePatterns:   opts.IncludePatterns,
 		ExcludePatterns:   opts.ExcludePatterns,
 		ExcludePaths:      opts.ExcludePaths,
@@ -547,6 +548,10 @@ func (c *CookedTransferOptions) validateOptions() (err error) {
 	}
 	// warn on exclude unsupported wildcards here. Include have to be later, to cover list-of-files
 	WarnIfAnyHasWildcard("exclude-path", c.filterOptions.ExcludePaths)
+
+	if err = ValidateExcludeBlobTiers(c.filterOptions.ExcludeBlobTiers, c.fromTo); err != nil {
+		return err
+	}
 
 	// metadata
 	if c.fromTo.To() == common.ELocation.None() && strings.EqualFold(c.metadata, common.MetadataAndBlobTagsClearFlag) { // in case of Blob, BlobFS and Files

@@ -110,6 +110,8 @@ type rawCopyCmdArgs struct {
 	output        string // TODO: Is this unused now? replaced with param at root level?
 	// list of blobTypes to exclude while enumerating the transfer
 	excludeBlobType string
+	// list of source blob access tiers to exclude while enumerating the transfer, e.g. "Archive"
+	excludeBlobTier string
 	// Opt-in flag to persist SMB ACLs to Azure Files.
 	preserveSMBPermissions bool
 	preservePermissions    bool // Separate flag so that we don't get funkiness with two "flags" targeting the same boolean
@@ -302,6 +304,10 @@ func (raw *rawCopyCmdArgs) toCopyOptions(cmd *cobra.Command) (opts azcopy.CopyOp
 		opts.ExcludeBlobTypes = excludeBlobTypes
 	}
 
+	if opts.ExcludeBlobTiers, err = parseExcludeBlobTiers(raw.excludeBlobTier); err != nil {
+		return opts, err
+	}
+
 	err = opts.S2SHandleInvalidateMetadata.Parse(raw.s2sInvalidMetadataHandleOption)
 	if err != nil {
 		return opts, err
@@ -353,6 +359,23 @@ func getMetadata(metadataString string) (metadata map[string]string, err error) 
 		}
 	}
 	return meta, nil
+}
+
+// parseExcludeBlobTiers parses the ';'-separated --exclude-blob-tier value.
+func parseExcludeBlobTiers(value string) ([]blob.AccessTier, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+
+	var tiers []blob.AccessTier
+	for _, name := range strings.Split(value, ";") {
+		var tier common.BlockBlobTier
+		if err := tier.Parse(strings.TrimSpace(name)); err != nil || tier == common.EBlockBlobTier.None() {
+			return nil, fmt.Errorf("invalid access tier '%s' in --exclude-blob-tier. Use one or more of Hot, Cool, Cold and Archive, separated by ';'", name)
+		}
+		tiers = append(tiers, tier.ToAccessTierType())
+	}
+	return tiers, nil
 }
 
 func (raw *rawCopyCmdArgs) toOptions() (cooked CookedCopyCmdArgs, err error) {
@@ -1529,6 +1552,12 @@ func init() {
 		"Optionally specifies the type of blob (BlockBlob/ PageBlob/ AppendBlob) to exclude when copying blobs from the container "+
 			"or the account. \n Use of this flag is not applicable for copying data from non azure-service to service. "+
 			"\n More than one blob should be separated by ';'. ")
+
+	cpCmd.PersistentFlags().StringVar(&raw.excludeBlobTier, "exclude-blob-tier", "",
+		"Optionally excludes source blobs in the specified access tiers (Hot, Cool, Cold, Archive). "+
+			"\n For example, use Archive to skip archived blobs, which can't be read until they are rehydrated. "+
+			"\n Excluded blobs are not transferred and are not counted as failed; AzCopy reports how many it excluded. "+
+			"\n Only applies when the source is Blob Storage. Separate multiple tiers with ';'.")
 
 	// options change how the transfers are performed
 	cpCmd.PersistentFlags().Float64Var(&raw.blockSizeMB, "block-size-mb", 0,
