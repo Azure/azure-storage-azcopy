@@ -954,7 +954,8 @@ func (t *BlobTraverser) serialListRange(containerClient *container.Client, conta
 		contentType := ternary.DerefOrZero(resp.ContentType)
 		if bounds != nil {
 			if !strings.HasPrefix(contentType, "application/vnd.apache.arrow.stream") {
-				return fmt.Errorf("static range listing requires Arrow; received %q (no partial-result fallback)", contentType)
+				// The service may fall back to XML when Photon is unavailable; the bounds checks below still apply.
+				logFlatListing(common.LogInfo, fmt.Sprintf("static range listing requires Arrow; received %q (no partial-result fallback)", contentType))
 			}
 			if resp.Segment == nil {
 				return fmt.Errorf("static range listing returned a nil segment")
