@@ -490,7 +490,7 @@ func InitResourceTraverser(resource common.ResourceString, resourceLocation comm
 		return nil, err
 	}
 	if opts.IsSyncDestination {
-		ctx = withEnumerationRateLimitSide(ctx, common.RateLimitTarget)
+		ctx = common.WithEnumerationRateLimitSide(ctx, common.RateLimitTarget)
 	}
 
 	// ScanPacer (enumeration IOPS metering) is only supported for Azure Files locations
@@ -855,6 +855,7 @@ func (e *SyncEnumerator) Enumerate() (err error) {
 		case fileerror.HasCode(err, fileerror.ResourceNotFound),
 			datalakeerror.HasCode(err, datalakeerror.ResourceNotFound),
 			bloberror.HasCode(err, bloberror.BlobNotFound),
+			errors.Is(err, errSyncDestinationNotFound),
 			strings.Contains(err.Error(), "The system cannot find the"),
 			errors.Is(err, os.ErrNotExist):
 			err = nil // Oh no! Oh well. We'll create it later.

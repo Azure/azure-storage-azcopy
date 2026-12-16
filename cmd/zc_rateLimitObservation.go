@@ -53,8 +53,6 @@ type rateLimitEnumerationScope struct {
 	endpoints []rateLimitEnumerationEndpoint
 }
 
-type rateLimitEnumerationSideKey struct{}
-
 // withEnumerationRateLimiting prepares a command's enumeration context in one
 // step. It binds rate-limit accounting unless the context already has one:
 // the job's shared accounting, so listing and transfers in this process feed
@@ -83,12 +81,6 @@ func withEnumerationRateLimiting(ctx context.Context, jobID common.JobID, target
 	}
 	ctx = ste.WithAzureRateLimitRequestInference(ctx, scope.inferAzureBlob)
 	return common.WithRateLimitRequestInference(ctx, scope.inferS3)
-}
-
-// withEnumerationRateLimitSide marks a traverser context with its job side so
-// requests resolve correctly when source and destination share an account.
-func withEnumerationRateLimitSide(ctx context.Context, side common.RateLimitSide) context.Context {
-	return context.WithValue(ctx, rateLimitEnumerationSideKey{}, side)
 }
 
 func newRateLimitEnumerationEndpoint(target rateLimitEnumerationTarget) (rateLimitEnumerationEndpoint, bool) {
@@ -146,7 +138,7 @@ func (s rateLimitEnumerationScope) resolve(ctx context.Context, host, container 
 	if len(candidates) == 0 {
 		return rateLimitEnumerationEndpoint{}, false
 	}
-	if side, ok := ctx.Value(rateLimitEnumerationSideKey{}).(common.RateLimitSide); ok {
+	if side, ok := common.EnumerationRateLimitSideFromContext(ctx); ok {
 		for _, endpoint := range candidates {
 			if endpoint.side == side {
 				return endpoint, true

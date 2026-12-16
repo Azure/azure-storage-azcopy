@@ -740,7 +740,9 @@ func (a *RateLimitAccounting) startRateLimitEvidenceTicker(ctx context.Context) 
 	}
 	a.evidenceTickerOnce.Do(func() {
 		go func() {
-			a.advanceRateLimitWork(time.Now())
+			lastGoodputLog := time.Now()
+			previousGoodput := make(map[rateLimitGoodputKey]uint64)
+			a.advanceRateLimitWork(lastGoodputLog)
 			ticker := time.NewTicker(rateLimitEvidenceTickInterval)
 			defer ticker.Stop()
 			for {
@@ -752,6 +754,10 @@ func (a *RateLimitAccounting) startRateLimitEvidenceTicker(ctx context.Context) 
 					a.evidence.advanceWindows(now)
 					a.releaseIdlePartitionPrefixes(now)
 					a.adaptive.tick(a, now)
+					if now.Sub(lastGoodputLog) >= rateLimitGoodputLogInterval {
+						a.logRateLimitGoodput(lastGoodputLog, now, previousGoodput)
+						lastGoodputLog = now
+					}
 				}
 			}
 		}()

@@ -71,6 +71,7 @@ type shareStatsSample struct {
 	startTime                 time.Time // From ShareThrottlingStats.StartTime; used to detect counter resets.
 	endTime                   time.Time // From ShareThrottlingStats.EndTime; used to measure the poll interval.
 	totalEgressBytes          int64
+	totalIngressBytes         int64
 	egressThrottledBytes      int64
 	ingressThrottledBytes     int64
 	iopsThrottledRequestCount int64

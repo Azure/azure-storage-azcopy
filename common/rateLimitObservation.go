@@ -62,6 +62,20 @@ const (
 	RateLimitTarget RateLimitSide = "dst"
 )
 
+type rateLimitEnumerationSideKey struct{}
+
+// WithEnumerationRateLimitSide marks a traverser context with its job side so
+// requests resolve correctly when source and destination share an account.
+func WithEnumerationRateLimitSide(ctx context.Context, side RateLimitSide) context.Context {
+	return context.WithValue(ctx, rateLimitEnumerationSideKey{}, side)
+}
+
+// EnumerationRateLimitSideFromContext returns the explicit enumeration job side.
+func EnumerationRateLimitSideFromContext(ctx context.Context) (RateLimitSide, bool) {
+	side, ok := ctx.Value(rateLimitEnumerationSideKey{}).(RateLimitSide)
+	return side, ok
+}
+
 type RateLimitTrafficClass string
 
 const (
@@ -652,6 +666,7 @@ func observeRateLimitHTTPResponseAt(
 	if parseErr != nil {
 		return parseErr
 	}
+	accounting.recordRateLimitGoodput(metadata, classificationContext, classification.Outcome)
 	return nil
 }
 
@@ -1303,6 +1318,7 @@ type RateLimitAccounting struct {
 	responses   rateLimitCounterMap[RateLimitStreamKey, rateLimitResponseTotals]
 	diagnostics rateLimitCounterMap[RateLimitDiagnosticKey, atomic.Uint64]
 	work        rateLimitCounterMap[RateLimitWorkKey, rateLimitWorkTotals]
+	goodput     rateLimitCounterMap[rateLimitGoodputKey, atomic.Uint64]
 	// workMu protects workHistory. Recording an attempt whose second and key
 	// are already tracked takes the read lock; the one-second controller tick,
 	// history advance and first-use paths take the write lock.

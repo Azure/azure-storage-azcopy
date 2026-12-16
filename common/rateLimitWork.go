@@ -24,13 +24,78 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
 	rateLimitWorkHistorySeconds = 32
 	maxRateLimitWorkStreams     = maxRateLimitEvidenceStreams
+	rateLimitGoodputLogInterval = 30 * time.Second
 )
+
+type rateLimitGoodputKey struct {
+	endpoint string
+	side     RateLimitSide
+	provider RateLimitProvider
+	path     RateLimitPath
+	unit     string
+	proxy    bool
+}
+
+// These diagnostic counters are separate from controller work: source-proxy
+// bytes must not be added to the bandwidth controller's target-byte goodput.
+func (a *RateLimitAccounting) recordRateLimitGoodput(metadata RateLimitAttemptMetadata, classification RateLimitClassificationContext, outcome RateLimitOutcome) {
+	if outcome != RateLimitOutcomeSuccess || metadata.TrafficClass != RateLimitCopy || classification.Provider == RateLimitProviderAzureFiles {
+		return
+	}
+	key := rateLimitGoodputKey{
+		endpoint: metadata.Endpoint, side: metadata.Side,
+		provider: classification.Provider, path: metadata.Path, unit: "B/s",
+	}
+	var units uint64
+	switch {
+	case metadata.Side == RateLimitSource && classification.Provider == RateLimitProviderS3 && metadata.Operation == "GetObject":
+		// A GET response does not imply its streaming body was fully consumed.
+		key.unit = "requests/s"
+		units = 1
+	case metadata.Side == RateLimitTarget && metadata.Bytes > 0:
+		units = uint64(metadata.Bytes)
+	default:
+		return
+	}
+	a.goodput.get(key).Add(units)
+	if metadata.Side == RateLimitTarget && metadata.Path == RateLimitServerSideCopy && metadata.SourceEndpoint != "" {
+		key.endpoint, key.side, key.proxy = metadata.SourceEndpoint, RateLimitSource, true
+		if classification.SourceProvider != "" {
+			key.provider = classification.SourceProvider
+		}
+		a.goodput.get(key).Add(units)
+	}
+}
+
+func (a *RateLimitAccounting) logRateLimitGoodput(start, end time.Time, previous map[rateLimitGoodputKey]uint64) {
+	logger := AzcopyCurrentJobLogger
+	debug := logger != nil && logger.ShouldLog(LogDebug)
+	seconds := end.Sub(start).Seconds()
+	a.goodput.each(func(key rateLimitGoodputKey, total *atomic.Uint64) {
+		current := total.Load()
+		delta := current - previous[key]
+		previous[key] = current
+		if !debug || delta == 0 {
+			return
+		}
+		direction, measurement := "ingress", "response"
+		if key.side == RateLimitSource {
+			direction = "egress"
+		}
+		if key.proxy {
+			measurement = "server_side_proxy"
+		}
+		logger.Log(LogDebug, fmt.Sprintf("[ratelimit] goodput endpoint=%s side=%s direction=%s provider=%s path=%s measurement=%s interval=%.3fs goodput=%.3f unit=%s",
+			key.endpoint, key.side, direction, key.provider, key.path, measurement, seconds, float64(delta)/seconds, key.unit))
+	})
+}
 
 type rateLimitWorkSlot struct {
 	second int64

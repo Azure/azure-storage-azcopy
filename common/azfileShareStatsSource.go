@@ -83,6 +83,7 @@ func (s *azfileShareStatsSource) PollStats() (ResourceStats, error) {
 		startTime:                 ts.StartTime,
 		endTime:                   ts.EndTime,
 		totalEgressBytes:          ts.TotalEgressBytes,
+		totalIngressBytes:         ts.TotalIngressBytes,
 		egressThrottledBytes:      ts.EgressThrottledBytes,
 		ingressThrottledBytes:     ts.IngressThrottledBytes,
 		iopsThrottledRequestCount: ts.IopsThrottledRequestCount,
@@ -124,6 +125,7 @@ func (s *azfileShareStatsSource) PollStats() (ResourceStats, error) {
 		LogToJobLogWithPrefix(fmt.Sprintf("[sharestats] current  %s", sample), LogDebug)
 		LogToJobLogWithPrefix(fmt.Sprintf("[sharestats] previous %s", prev), LogDebug)
 	}
+	s.traceGoodput(sample, prev)
 	s.prevSample = sample
 
 	return ResourceStats{
@@ -132,6 +134,23 @@ func (s *azfileShareStatsSource) PollStats() (ResourceStats, error) {
 		IopsThrottleCount:         s.iopsThrottle,
 		BandwidthThrottleCount:    s.bandwidthThrottle,
 	}, nil
+}
+
+func (s *azfileShareStatsSource) traceGoodput(sample, prev *shareStatsSample) {
+	logger := AzcopyCurrentJobLogger
+	if logger == nil || !logger.ShouldLog(LogDebug) || prev == nil ||
+		sample.startTime.IsZero() || prev.endTime.IsZero() ||
+		!sample.startTime.Equal(prev.startTime) || !sample.endTime.After(prev.endTime) {
+		return
+	}
+	ingress := sample.totalIngressBytes - prev.totalIngressBytes
+	egress := sample.totalEgressBytes - prev.totalEgressBytes
+	if ingress < 0 || egress < 0 || (ingress == 0 && egress == 0) {
+		return
+	}
+	seconds := sample.endTime.Sub(prev.endTime).Seconds()
+	logger.Log(LogDebug, fmt.Sprintf("[ratelimit] goodput provider=%s share=%s measurement=share_stats scope=share interval=%.3fs ingress_Bps=%.3f egress_Bps=%.3f",
+		RateLimitProviderAzureFiles, ShareKeyFromRawURL(s.provider.shareURL), seconds, float64(ingress)/seconds, float64(egress)/seconds))
 }
 
 // ShareStatsSourceFactory returns a factory function suitable for registration

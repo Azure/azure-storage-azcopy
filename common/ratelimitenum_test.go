@@ -1311,6 +1311,83 @@ func TestRateLimitObservationActivationIsOncePerAccounting(t *testing.T) {
 	}
 }
 
+func TestRateLimitGoodputTracesKeepDirectionsAndUnitsSeparate(t *testing.T) {
+	oldLogger := AzcopyCurrentJobLogger
+	logger := &rateLimitTraceTestLogger{level: LogInfo}
+	AzcopyCurrentJobLogger = logger
+	t.Cleanup(func() { AzcopyCurrentJobLogger = oldLogger })
+
+	accounting := NewRateLimitAccounting()
+	metadata := RateLimitAttemptMetadata{
+		Endpoint: "target.blob.core.windows.net", Side: RateLimitTarget,
+		TrafficClass: RateLimitCopy, Path: RateLimitServerSideCopy,
+		Operation: "PutBlockFromURL", SourceEndpoint: "source.blob.core.windows.net",
+		Bytes: 6000, Ops: 1,
+	}
+	classification := RateLimitClassificationContext{
+		Side: RateLimitTarget, Provider: RateLimitProviderAzureBlob, SourceProvider: RateLimitProviderAzureBlob,
+	}
+	observe := func(metadata RateLimitAttemptMetadata, classification RateLimitClassificationContext, status int) {
+		t.Helper()
+		err := ObserveRateLimitHTTPResponse(accounting, metadata, classification, &http.Response{
+			StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe(metadata, classification, http.StatusCreated)
+	observe(metadata, classification, http.StatusInternalServerError)
+	observe(RateLimitAttemptMetadata{
+		Endpoint: "s3.amazonaws.com/bucket", Side: RateLimitSource,
+		TrafficClass: RateLimitCopy, Path: RateLimitClientSideCopy, Operation: "GetObject", Bytes: 9000, Ops: 1,
+	}, RateLimitClassificationContext{Side: RateLimitSource, Provider: RateLimitProviderS3}, http.StatusOK)
+	observe(RateLimitAttemptMetadata{
+		Endpoint: "s3.amazonaws.com/bucket", Side: RateLimitSource,
+		TrafficClass: RateLimitCopy, Path: RateLimitClientSideCopy, Operation: "StatObject", Ops: 1,
+	}, RateLimitClassificationContext{Side: RateLimitSource, Provider: RateLimitProviderS3}, http.StatusOK)
+	enumeration := metadata
+	enumeration.TrafficClass, enumeration.Bytes = RateLimitEnumeration, 0
+	observe(enumeration, classification, http.StatusOK)
+
+	start := time.Now()
+	accounting.logRateLimitGoodput(start, start.Add(30*time.Second), make(map[rateLimitGoodputKey]uint64))
+	if len(logger.messages) != 0 {
+		t.Fatalf("unexpected goodput traces at Info level: %v", logger.messages)
+	}
+	logger.ChangeLogLevel(LogDebug)
+	previous := make(map[rateLimitGoodputKey]uint64)
+	accounting.logRateLimitGoodput(start, start.Add(30*time.Second), previous)
+	if len(logger.messages) != 3 {
+		t.Fatalf("want target bytes, source-proxy bytes, and source requests; got %v", logger.messages)
+	}
+	for _, message := range logger.messages {
+		switch {
+		case strings.Contains(message, "endpoint=target.blob.core.windows.net"):
+			if !strings.Contains(message, "side=dst direction=ingress") || !strings.Contains(message, "measurement=response") ||
+				!strings.Contains(message, "goodput=200.000 unit=B/s") {
+				t.Errorf("incorrect target trace: %s", message)
+			}
+		case strings.Contains(message, "endpoint=source.blob.core.windows.net"):
+			if !strings.Contains(message, "side=src direction=egress") || !strings.Contains(message, "measurement=server_side_proxy") ||
+				!strings.Contains(message, "goodput=200.000 unit=B/s") {
+				t.Errorf("incorrect source-proxy trace: %s", message)
+			}
+		case strings.Contains(message, "endpoint=s3.amazonaws.com/bucket"):
+			if !strings.Contains(message, "side=src direction=egress") ||
+				!strings.Contains(message, "goodput=0.033 unit=requests/s") {
+				t.Errorf("incorrect S3 trace: %s", message)
+			}
+		default:
+			t.Errorf("unexpected trace: %s", message)
+		}
+	}
+	accounting.logRateLimitGoodput(start.Add(30*time.Second), start.Add(60*time.Second), previous)
+	if len(logger.messages) != 3 {
+		t.Fatalf("unexpected goodput traces for idle interval: %v", logger.messages[3:])
+	}
+}
+
 func TestParseRateLimitHTTPResponseExtractsS3ErrorCode(t *testing.T) {
 	response := &http.Response{
 		StatusCode: http.StatusServiceUnavailable,

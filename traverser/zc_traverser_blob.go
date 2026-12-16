@@ -142,6 +142,10 @@ func (t *BlobTraverser) destIsBlobFS() bool {
 
 var NonErrorDirectoryStubOverlappable = errors.New("The directory stub exists, and can overlap.")
 
+// errSyncDestinationNotFound marks the "destination prefix is empty or absent" signal a sync
+// destination traverser returns. It carries no SDK error, so callers match it with errors.Is.
+var errSyncDestinationNotFound = errors.New("not found in destination")
+
 func (t *BlobTraverser) IsDirectory(isSource bool) (isDirectory bool, err error) {
 	isDirDirect := UrlIsContainerOrVirtualDirectory(t.RawURL)
 
@@ -310,7 +314,7 @@ func (t *BlobTraverser) Traverse(preprocessor objectMorpher, processor ObjectPro
 			// If this is a sync destination traversal and we get a 404, it means the blob doesn't exist
 			// in the destination. We need to explicitly return the error so the sync orchestrator
 			// can handle it gracefully (e.g. set isDestinationPresent = false).
-			return fmt.Errorf("blob %s not found in destination. Err %s", blobName, respErr)
+			return fmt.Errorf("blob %s %w. Err %s", blobName, errSyncDestinationNotFound, respErr)
 		}
 	}
 
@@ -698,7 +702,7 @@ func (t *BlobTraverser) ParallelList(containerClient *container.Client, containe
 		// In case of sync destination traversal, we want to let the orchestrator know that the prefix was not found
 		// for a flat blob destination. This will help in optimizing the sync process by avoiding redundant
 		// target traversals.
-		return fmt.Errorf("blob %s not found in destination. Err %s", t.RawURL, bloberror.BlobNotFound)
+		return fmt.Errorf("blob %s %w. Err %s", t.RawURL, errSyncDestinationNotFound, bloberror.BlobNotFound)
 	}
 
 	return nil

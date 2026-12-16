@@ -108,7 +108,7 @@ func TestJobEnumerationScopeAccountsAzureBlobRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A sync destination traverser marks its side, which wins over the container.
-	if _, err := src.GetProperties(withEnumerationRateLimitSide(ctx, common.RateLimitTarget), nil); err != nil {
+	if _, err := src.GetProperties(common.WithEnumerationRateLimitSide(ctx, common.RateLimitTarget), nil); err != nil {
 		t.Fatal(err)
 	}
 	// Explicit annotations keep priority and are charged once.

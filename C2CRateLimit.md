@@ -991,6 +991,13 @@ V4 §13 (Appendix A.7) is retained. Additions:
 
 Throttle events (V4 §4.2) add `side`, `dimension`, `prefix`, `op`, and `code`.
 
+### Goodput traces
+
+The job log emits `[ratelimit] goodput` at Debug level only. Idle intervals are omitted.
+
+- **Blob/S3:** every 30 seconds, at most one line per active endpoint, side, and copy path. Target ingress uses successful copy bytes (`B/s`); S3 source egress uses successful GET requests (`requests/s`), since receiving a response does not prove its streaming body was fully consumed. Server-side source egress is inferred from successful target copy bytes and labeled `measurement=server_side_proxy`. These diagnostics do not alter controller work accounting.
+- **Azure Files:** one line per supported share-stats poll with measurable traffic, reporting `ingress_Bps` and `egress_Bps` from consecutive service counter samples. `scope=share` means the rates include all share traffic, not just this job. Baselines, counter resets/decreases, and invalid intervals are skipped.
+
 ---
 
 ## 15. Configuration Reference
