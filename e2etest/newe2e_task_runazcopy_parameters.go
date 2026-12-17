@@ -309,6 +309,7 @@ type CopySyncCommonFlags struct {
 	FollowSymlinks          *bool                        `flag:"follow-symlinks"`
 	HardlinkType            *common.HardlinkHandlingType `flag:"hardlinks"`
 	ExcludeBlobTier         []common.BlockBlobTier       `flag:"exclude-blob-tier,serializer:SerializeBlobTiers"`
+	IncludeBlobTier         []common.BlockBlobTier       `flag:"include-blob-tier,serializer:SerializeBlobTiers"`
 }
 
 func (CopySyncCommonFlags) SerializeBlobTiers(list any, a ScenarioAsserter, ctx context.Context) string {

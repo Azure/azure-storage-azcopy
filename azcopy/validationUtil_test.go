@@ -159,16 +159,19 @@ func TestValidateProtocolCompatibility_ConditionalLogic(t *testing.T) {
 	a.NoError(err, "Local->Blob should skip validation and not panic with nil service clients")
 }
 
-func TestValidateExcludeBlobTiers(t *testing.T) {
+func TestValidateBlobTierFilters(t *testing.T) {
 	a := assert.New(t)
 	archive := []blob.AccessTier{blob.AccessTierArchive}
+	hot := []blob.AccessTier{blob.AccessTierHot}
 
-	a.NoError(ValidateExcludeBlobTiers(nil, common.EFromTo.LocalBlob()))
+	a.NoError(ValidateBlobTierFilters(nil, nil, common.EFromTo.LocalBlob()))
 	for _, fromTo := range []common.FromTo{common.EFromTo.BlobLocal(), common.EFromTo.BlobBlob(), common.EFromTo.BlobFSBlobFS()} {
-		a.NoError(ValidateExcludeBlobTiers(archive, fromTo), fromTo.String())
+		a.NoError(ValidateBlobTierFilters(hot, archive, fromTo), fromTo.String())
 	}
 	for _, fromTo := range []common.FromTo{common.EFromTo.LocalBlob(), common.EFromTo.FileBlob(), common.EFromTo.S3Blob()} {
-		a.Error(ValidateExcludeBlobTiers(archive, fromTo), fromTo.String())
+		a.ErrorContains(ValidateBlobTierFilters(nil, archive, fromTo), "--exclude-blob-tier only applies", fromTo.String())
+		a.ErrorContains(ValidateBlobTierFilters(hot, nil, fromTo), "--include-blob-tier only applies", fromTo.String())
+		a.ErrorContains(ValidateBlobTierFilters(hot, archive, fromTo), "--include-blob-tier and --exclude-blob-tier only apply", fromTo.String())
 	}
 }
 
@@ -201,34 +204,48 @@ func TestArchivedSourceWarner(t *testing.T) {
 	warner.report()
 	a.Len(warnings, 2)
 	a.Contains(warnings[1], "2 scheduled source blob(s) are in the Archive tier")
+
+	// --include-blob-tier with Archive warns up front, and not again with the --exclude-blob-tier suggestion.
+	warnings = nil
+	newArchivedSourceWarner([]blob.AccessTier{blob.AccessTierHot})
+	a.Empty(warnings, "no warning until an archived blob is seen")
+	warner = newArchivedSourceWarner([]blob.AccessTier{blob.AccessTierHot, "archive"})
+	a.Equal([]string{archiveIncludedWarning}, warnings)
+	a.NoError(warner.wrap(func(traverser.StoredObject) error { return nil })(
+		traverser.StoredObject{EntityType: common.EEntityType.File(), BlobAccessTier: blob.AccessTierArchive}))
+	a.Len(warnings, 1)
 }
 
-func TestKeepDestinationOfExcludedTiers(t *testing.T) {
+func TestKeepDestinationOfFilteredTiers(t *testing.T) {
 	a := assert.New(t)
-	tierFilter := traverser.NewExcludeBlobTierFilter([]blob.AccessTier{blob.AccessTierArchive})
 	file := func(path string, tier blob.AccessTier) traverser.StoredObject {
 		return traverser.StoredObject{RelativePath: path, EntityType: common.EEntityType.File(), BlobAccessTier: tier}
 	}
 
-	for _, caseInsensitive := range []bool{false, true} {
-		// The destination has an earlier copy of a now-archived blob (a local file, so no tier) and a real extra.
-		index := traverser.NewObjectIndexer()
-		index.IsDestinationCaseInsensitive = caseInsensitive
-		a.NoError(index.Store(file("dir/archived.txt", "")))
-		a.NoError(index.Store(file("extra.txt", "")))
+	for _, tierFilter := range []*traverser.BlobTierFilter{
+		traverser.NewBlobTierFilter(nil, []blob.AccessTier{blob.AccessTierArchive}),
+		traverser.NewBlobTierFilter([]blob.AccessTier{blob.AccessTierHot}, nil),
+	} {
+		for _, caseInsensitive := range []bool{false, true} {
+			// The destination has an earlier copy of a now-archived blob (a local file, so no tier) and a real extra.
+			index := traverser.NewObjectIndexer()
+			index.IsDestinationCaseInsensitive = caseInsensitive
+			a.NoError(index.Store(file("dir/archived.txt", "")))
+			a.NoError(index.Store(file("extra.txt", "")))
 
-		var compared []string
-		process := keepDestinationOfExcludedTiers(tierFilter, index, func(object traverser.StoredObject) error {
-			compared = append(compared, object.RelativePath)
-			return nil
-		})
+			var compared []string
+			process := keepDestinationOfFilteredTiers(tierFilter, index, func(object traverser.StoredObject) error {
+				compared = append(compared, object.RelativePath)
+				return nil
+			})
 
-		a.NoError(process(file(common.Iff(caseInsensitive, "DIR/Archived.txt", "dir/archived.txt"), blob.AccessTierArchive)))
-		a.NoError(process(file("hot.txt", blob.AccessTierHot)))
+			a.NoError(process(file(common.Iff(caseInsensitive, "DIR/Archived.txt", "dir/archived.txt"), blob.AccessTierArchive)))
+			a.NoError(process(file("hot.txt", blob.AccessTierHot)))
 
-		a.Equal([]string{"hot.txt"}, compared)
-		// Whatever is left in the index is deleted by --delete-destination.
-		a.NotContains(index.IndexMap, "dir/archived.txt")
-		a.Contains(index.IndexMap, "extra.txt")
+			a.Equal([]string{"hot.txt"}, compared)
+			// Whatever is left in the index is deleted by --delete-destination.
+			a.NotContains(index.IndexMap, "dir/archived.txt")
+			a.Contains(index.IndexMap, "extra.txt")
+		}
 	}
 }

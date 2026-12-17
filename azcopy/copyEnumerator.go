@@ -316,7 +316,7 @@ func (t *transferExecutor) initCopyEnumerator(ctx context.Context, logLevel comm
 	common.LogToJobLogWithPrefix(folderMessage, common.LogInfo)
 
 	transferScheduler := t.newCopyTransferProcessor(NumOfFilesPerDispatchJobPart, jobPartOrder)
-	archivedSources := &archivedSourceWarner{}
+	archivedSources := newArchivedSourceWarner(t.opts.filterOptions.IncludeBlobTiers)
 
 	processor := func(object traverser.StoredObject) error {
 		if err := t.tpt.shapeTracker.recordScanned(object); err != nil {

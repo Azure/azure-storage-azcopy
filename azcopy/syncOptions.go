@@ -45,7 +45,8 @@ type cookedSyncOptions struct {
 	blockSize               int64
 	putBlobSize             int64
 	filterOptions           traverser.FilterOptions
-	excludeBlobTiers        []blob.AccessTier // source only; see keepDestinationOfExcludedTiers
+	includeBlobTiers        []blob.AccessTier // source only; see keepDestinationOfFilteredTiers
+	excludeBlobTiers        []blob.AccessTier // source only; see keepDestinationOfFilteredTiers
 	deleteDestination       common.DeleteDestination
 	putMd5                  bool                        // TODO: (gapra) Should we make this an enum called PutHash for None/MD5? So user can set the HashType?
 	checkMd5                common.HashValidationOption // TODO (gapra) Same comment as above
@@ -177,6 +178,7 @@ func (s *cookedSyncOptions) applyDefaultsAndInferOptions(opts SyncOptions) (err 
 		IncludeRegex:      opts.IncludeRegex,
 		ExcludeRegex:      opts.ExcludeRegex,
 	}
+	s.includeBlobTiers = opts.IncludeBlobTiers
 	s.excludeBlobTiers = opts.ExcludeBlobTiers
 	s.deleteDestination = opts.DeleteDestination
 	s.putMd5 = opts.PutHash
@@ -326,7 +328,7 @@ func (s *cookedSyncOptions) validateOptions() (err error) {
 		return err
 	}
 
-	if err = ValidateExcludeBlobTiers(s.excludeBlobTiers, s.fromTo); err != nil {
+	if err = ValidateBlobTierFilters(s.includeBlobTiers, s.excludeBlobTiers, s.fromTo); err != nil {
 		return err
 	}
 

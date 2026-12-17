@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -112,6 +113,7 @@ type rawCopyCmdArgs struct {
 	excludeBlobType string
 	// list of source blob access tiers to exclude while enumerating the transfer, e.g. "Archive"
 	excludeBlobTier string
+	includeBlobTier string
 	// Opt-in flag to persist SMB ACLs to Azure Files.
 	preserveSMBPermissions bool
 	preservePermissions    bool // Separate flag so that we don't get funkiness with two "flags" targeting the same boolean
@@ -304,7 +306,10 @@ func (raw *rawCopyCmdArgs) toCopyOptions(cmd *cobra.Command) (opts azcopy.CopyOp
 		opts.ExcludeBlobTypes = excludeBlobTypes
 	}
 
-	if opts.ExcludeBlobTiers, err = parseExcludeBlobTiers(raw.excludeBlobTier); err != nil {
+	if opts.IncludeBlobTiers, err = parseBlobTiers("include-blob-tier", raw.includeBlobTier); err != nil {
+		return opts, err
+	}
+	if opts.ExcludeBlobTiers, err = parseBlobTiers("exclude-blob-tier", raw.excludeBlobTier); err != nil {
 		return opts, err
 	}
 
@@ -361,19 +366,25 @@ func getMetadata(metadataString string) (metadata map[string]string, err error) 
 	return meta, nil
 }
 
-// parseExcludeBlobTiers parses the ';'-separated --exclude-blob-tier value.
-func parseExcludeBlobTiers(value string) ([]blob.AccessTier, error) {
+// blobTierFilterValues are the access tiers --include-blob-tier and --exclude-blob-tier accept: the standard tiers
+// a block blob can report. Smart is listed because blobs in an account using smart tier report it instead of Hot, Cool
+// or Cold.
+var blobTierFilterValues = []blob.AccessTier{blob.AccessTierHot, blob.AccessTierCool, blob.AccessTierCold, blob.AccessTierSmart, blob.AccessTierArchive}
+
+// parseBlobTiers parses the ';'-separated value of --include-blob-tier or --exclude-blob-tier.
+func parseBlobTiers(flag, value string) ([]blob.AccessTier, error) {
 	if strings.TrimSpace(value) == "" {
 		return nil, nil
 	}
 
 	var tiers []blob.AccessTier
 	for _, name := range strings.Split(value, ";") {
-		var tier common.BlockBlobTier
-		if err := tier.Parse(strings.TrimSpace(name)); err != nil || tier == common.EBlockBlobTier.None() {
-			return nil, fmt.Errorf("invalid access tier '%s' in --exclude-blob-tier. Use one or more of Hot, Cool, Cold and Archive, separated by ';'", name)
+		name = strings.TrimSpace(name)
+		index := slices.IndexFunc(blobTierFilterValues, func(tier blob.AccessTier) bool { return strings.EqualFold(string(tier), name) })
+		if index < 0 {
+			return nil, fmt.Errorf("invalid access tier '%s' in --%s. Use one or more of Hot, Cool, Cold, Smart and Archive, separated by ';'", name, flag)
 		}
-		tiers = append(tiers, tier.ToAccessTierType())
+		tiers = append(tiers, blobTierFilterValues[index])
 	}
 	return tiers, nil
 }
@@ -1553,8 +1564,16 @@ func init() {
 			"or the account. \n Use of this flag is not applicable for copying data from non azure-service to service. "+
 			"\n More than one blob should be separated by ';'. ")
 
+	cpCmd.PersistentFlags().StringVar(&raw.includeBlobTier, "include-blob-tier", "",
+		"Optionally transfers only source blobs in the specified access tiers (Hot, Cool, Cold, Smart, Archive). "+
+			"\n For example, use 'Hot;Cool' to copy only Hot and Cool blobs. Other blobs are not transferred and are not counted as failed; "+
+			"AzCopy reports how many it skipped. Blobs without an access tier (page and append blobs, and blobs in premium accounts) are skipped too. "+
+			"\n Don't include Archive unless the blobs have been rehydrated: archived blobs can't be read until they're rehydrated, "+
+			"so their transfers fail (blobs still being rehydrated report Archive). "+
+			"\n Only applies when the source is Blob Storage. Separate multiple tiers with ';'.")
+
 	cpCmd.PersistentFlags().StringVar(&raw.excludeBlobTier, "exclude-blob-tier", "",
-		"Optionally excludes source blobs in the specified access tiers (Hot, Cool, Cold, Archive). "+
+		"Optionally excludes source blobs in the specified access tiers (Hot, Cool, Cold, Smart, Archive). "+
 			"\n For example, use Archive to skip archived blobs, which can't be read until they are rehydrated. "+
 			"\n Excluded blobs are not transferred and are not counted as failed; AzCopy reports how many it excluded. "+
 			"\n Only applies when the source is Blob Storage. Separate multiple tiers with ';'.")

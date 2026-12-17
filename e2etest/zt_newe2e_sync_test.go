@@ -986,10 +986,11 @@ func (s *SyncTestSuite) Scenario_TestFileLocalIncludeRootMetadata(svm *ScenarioV
 	})
 }
 
-// Scenario_SyncExcludeBlobTierKeepsDestination checks that sync --delete-destination keeps the destination's copy of a
-// source blob excluded by --exclude-blob-tier (that copy has a different tier, or none, so it isn't filtered itself),
-// while still deleting real extras.
-func (s *SyncTestSuite) Scenario_SyncExcludeBlobTierKeepsDestination(svm *ScenarioVariationManager) {
+// Scenario_SyncBlobTierFilterKeepsDestination checks that sync --delete-destination keeps the destination's copy of a
+// source blob skipped by --exclude-blob-tier or --include-blob-tier (that copy has a different tier, or none, so it
+// isn't filtered itself), while still deleting real extras.
+func (s *SyncTestSuite) Scenario_SyncBlobTierFilterKeepsDestination(svm *ScenarioVariationManager) {
+	include := ResolveVariation(svm, []bool{false, true})
 	dstLoc := ResolveVariation(svm, []common.Location{common.ELocation.Local(), common.ELocation.Blob()})
 
 	hotBody := NewRandomObjectContentContainer(512)
@@ -1011,19 +1012,27 @@ func (s *SyncTestSuite) Scenario_SyncExcludeBlobTierKeepsDestination(svm *Scenar
 		},
 	})
 
+	var excludeTiers, includeTiers []common.BlockBlobTier
+	if include {
+		includeTiers = []common.BlockBlobTier{common.EBlockBlobTier.Hot()}
+	} else {
+		excludeTiers = []common.BlockBlobTier{common.EBlockBlobTier.Archive()}
+	}
+
 	stdout, _ := RunAzCopy(svm, AzCopyCommand{
 		Verb:    AzCopyVerbSync,
 		Targets: []ResourceManager{src, dst},
 		Flags: SyncFlags{
 			CopySyncCommonFlags: CopySyncCommonFlags{
 				Recursive:       pointerTo(true),
-				ExcludeBlobTier: []common.BlockBlobTier{common.EBlockBlobTier.Archive()},
+				ExcludeBlobTier: excludeTiers,
+				IncludeBlobTier: includeTiers,
 			},
 			DeleteDestination: pointerTo(true),
 		},
 	})
 
-	ValidateMessageOutput(svm, stdout, "Excluded 1 source blob(s)", true)
+	ValidateMessageOutput(svm, stdout, common.Iff(include, "Skipped 1 source blob(s)", "Excluded 1 source blob(s)"), true)
 	ValidateMessageOutput(svm, stdout, "are in the Archive tier", false)
 	if !svm.Dryrun() {
 		summary := stdout.(*AzCopyParsedCopySyncRemoveStdout).FinalStatus

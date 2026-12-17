@@ -36,11 +36,31 @@ const archivedSourceWarning = "Some source blobs are in the Archive tier. Archiv
 	"for example with 'azcopy set-properties <blob-url> --block-blob-tier=hot --rehydrate-priority=standard', " +
 	"and run this command again when rehydration has finished."
 
+const archiveIncludedWarning = "--include-blob-tier includes Archive, but archived blobs can't be read until they're rehydrated, " +
+	"so their transfers will fail. Rehydrate them first, for example with " +
+	"'azcopy set-properties <blob-url> --block-blob-tier=hot --rehydrate-priority=standard', and copy them once rehydration " +
+	"has finished; standard priority can take up to 15 hours, and until then the blobs still report the Archive tier."
+
 // archivedSourceWarner warns when a transfer is scheduled for a source blob in the Archive tier, since that transfer
 // will fail with 409 BlobArchived. It warns as soon as it sees the first one, then reports the total after enumeration.
 type archivedSourceWarner struct {
 	once  sync.Once
 	count atomic.Int64
+}
+
+// newArchivedSourceWarner returns a warner for a job with these --include-blob-tier tiers. When they include Archive,
+// it warns right away, since the user asked for blobs that can't be read, and doesn't suggest --exclude-blob-tier later.
+func newArchivedSourceWarner(includeTiers []blob.AccessTier) *archivedSourceWarner {
+	w := &archivedSourceWarner{}
+	for _, tier := range includeTiers {
+		if strings.EqualFold(string(tier), string(blob.AccessTierArchive)) {
+			w.once.Do(func() {
+				common.GetLifecycleMgr().Warn(archiveIncludedWarning)
+				common.LogToJobLogWithPrefix(archiveIncludedWarning, common.LogWarning)
+			})
+		}
+	}
+	return w
 }
 
 func (w *archivedSourceWarner) observe(object traverser.StoredObject) {

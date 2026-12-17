@@ -56,6 +56,7 @@ type rawSyncCmdArgs struct {
 	legacyExclude         string // for warning messages only
 	includeRegex          string
 	excludeRegex          string
+	includeBlobTier       string
 	excludeBlobTier       string
 	compareHash           string
 	localHashStorageMode  string
@@ -136,7 +137,10 @@ func (raw rawSyncCmdArgs) toOptions(cmd *cobra.Command) (opts azcopy.SyncOptions
 	opts.ExcludeAttributes = parsePatterns(raw.excludeFileAttributes)
 	opts.IncludeRegex = parsePatterns(raw.includeRegex)
 	opts.ExcludeRegex = parsePatterns(raw.excludeRegex)
-	if opts.ExcludeBlobTiers, err = parseExcludeBlobTiers(raw.excludeBlobTier); err != nil {
+	if opts.IncludeBlobTiers, err = parseBlobTiers("include-blob-tier", raw.includeBlobTier); err != nil {
+		return opts, err
+	}
+	if opts.ExcludeBlobTiers, err = parseBlobTiers("exclude-blob-tier", raw.excludeBlobTier); err != nil {
 		return opts, err
 	}
 	err = opts.DeleteDestination.Parse(raw.deleteDestination)
@@ -439,8 +443,17 @@ func init() {
 		"Exclude the relative path of the files that match with the regular expressions. "+
 			"\n Separate regular expressions with ';'.")
 
+	syncCmd.PersistentFlags().StringVar(&raw.includeBlobTier, "include-blob-tier", "",
+		"Optionally syncs only source blobs in the specified access tiers (Hot, Cool, Cold, Smart, Archive). "+
+			"\n For example, use 'Hot;Cool' to sync only Hot and Cool blobs. Other blobs are not transferred and are not counted as failed; "+
+			"AzCopy reports how many it skipped. Blobs without an access tier (page and append blobs, and blobs in premium accounts) are skipped too. "+
+			"\n With --delete-destination, the destination's copies of skipped blobs are kept. "+
+			"\n Don't include Archive unless the blobs have been rehydrated: archived blobs can't be read until they're rehydrated, "+
+			"so their transfers fail (blobs still being rehydrated report Archive). "+
+			"\n Only applies when the source is Blob Storage. Separate multiple tiers with ';'.")
+
 	syncCmd.PersistentFlags().StringVar(&raw.excludeBlobTier, "exclude-blob-tier", "",
-		"Optionally excludes source blobs in the specified access tiers (Hot, Cool, Cold, Archive). "+
+		"Optionally excludes source blobs in the specified access tiers (Hot, Cool, Cold, Smart, Archive). "+
 			"\n For example, use Archive to skip archived blobs, which can't be read until they are rehydrated. "+
 			"\n Excluded blobs are not transferred and are not counted as failed; AzCopy reports how many it excluded. "+
 			"\n With --delete-destination, the destination's copies of excluded blobs are kept. "+

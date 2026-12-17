@@ -553,11 +553,12 @@ func (s *BlobTestSuite) Scenario_ListOfFilesIncludePattern(svm *ScenarioVariatio
 	})
 }
 
-// Scenario_CopyExcludeBlobTier copies a container holding a Hot and an Archive blob. Without --exclude-blob-tier the
-// archived blob fails, because it can't be read until it's rehydrated. With --exclude-blob-tier=Archive it's skipped,
-// reported, and not counted as failed.
-func (s *BlobTestSuite) Scenario_CopyExcludeBlobTier(svm *ScenarioVariationManager) {
-	excludeArchive := ResolveVariation(svm, []bool{true, false})
+// Scenario_CopyBlobTierFilters copies a container holding a Hot and an Archive blob. Without a tier filter the archived
+// blob fails, because it can't be read until it's rehydrated. With --exclude-blob-tier=Archive or
+// --include-blob-tier=Hot it's skipped, reported, and not counted as failed.
+func (s *BlobTestSuite) Scenario_CopyBlobTierFilters(svm *ScenarioVariationManager) {
+	tierFilter := ResolveVariation(svm, []string{"exclude-archive", "include-hot", "none"})
+	filtered := tierFilter != "none"
 	dstLoc := ResolveVariation(svm, []common.Location{common.ELocation.Local(), common.ELocation.Blob()})
 
 	hotBody := NewRandomObjectContentContainer(SizeFromString("1K"))
@@ -571,9 +572,12 @@ func (s *BlobTestSuite) Scenario_CopyExcludeBlobTier(svm *ScenarioVariationManag
 	})
 	dst := CreateResource[ContainerResourceManager](svm, GetRootResource(svm, dstLoc), ResourceDefinitionContainer{})
 
-	var excludeTiers []common.BlockBlobTier
-	if excludeArchive {
+	var excludeTiers, includeTiers []common.BlockBlobTier
+	switch tierFilter {
+	case "exclude-archive":
 		excludeTiers = []common.BlockBlobTier{common.EBlockBlobTier.Archive()}
+	case "include-hot":
+		includeTiers = []common.BlockBlobTier{common.EBlockBlobTier.Hot()}
 	}
 
 	stdout, _ := RunAzCopy(svm, AzCopyCommand{
@@ -583,24 +587,26 @@ func (s *BlobTestSuite) Scenario_CopyExcludeBlobTier(svm *ScenarioVariationManag
 			CopySyncCommonFlags: CopySyncCommonFlags{
 				Recursive:       pointerTo(true),
 				ExcludeBlobTier: excludeTiers,
+				IncludeBlobTier: includeTiers,
 			},
 			AsSubdir: pointerTo(false),
 		},
-		ShouldFail: !excludeArchive,
+		ShouldFail: !filtered,
 	})
 
-	ValidateMessageOutput(svm, stdout, "Excluded 1 source blob(s)", excludeArchive)
-	ValidateMessageOutput(svm, stdout, "1 scheduled source blob(s) are in the Archive tier", !excludeArchive)
+	ValidateMessageOutput(svm, stdout, "Excluded 1 source blob(s)", tierFilter == "exclude-archive")
+	ValidateMessageOutput(svm, stdout, "Skipped 1 source blob(s) that aren't in the Hot access tier(s)", tierFilter == "include-hot")
+	ValidateMessageOutput(svm, stdout, "1 scheduled source blob(s) are in the Archive tier", !filtered)
 	if !svm.Dryrun() {
 		summary := stdout.(*AzCopyParsedCopySyncRemoveStdout).FinalStatus
 		svm.Assert("completed transfers", Equal{}, summary.TransfersCompleted, uint32(1))
-		svm.Assert("failed transfers", Equal{}, summary.TransfersFailed, uint32(common.Iff(excludeArchive, 0, 1)))
+		svm.Assert("failed transfers", Equal{}, summary.TransfersFailed, uint32(common.Iff(filtered, 0, 1)))
 		svm.Assert("job status", Equal{}, summary.JobStatus,
-			common.Iff(excludeArchive, common.EJobStatus.Completed(), common.EJobStatus.CompletedWithErrors()))
+			common.Iff(filtered, common.EJobStatus.Completed(), common.EJobStatus.CompletedWithErrors()))
 	}
 
 	expected := ObjectResourceMappingFlat{"hot.txt": ResourceDefinitionObject{Body: hotBody}}
-	if excludeArchive {
+	if filtered {
 		expected["archived.txt"] = ResourceDefinitionObject{ObjectShouldExist: pointerTo(false)}
 	}
 	ValidateResource[ContainerResourceManager](svm, dst, ResourceDefinitionContainer{Objects: expected}, ValidateResourceOptions{

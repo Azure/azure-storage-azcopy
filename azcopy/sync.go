@@ -55,6 +55,7 @@ type SyncOptions struct {
 	ExcludeAttributes       []string
 	IncludeRegex            []string
 	ExcludeRegex            []string
+	IncludeBlobTiers        []blob.AccessTier // If set, only source blobs in these access tiers are synced; destination copies of the others are kept.
 	ExcludeBlobTiers        []blob.AccessTier // Source blobs in these access tiers are skipped; their destination copies are kept.
 	DeleteDestination       common.DeleteDestination
 	PutHash                 bool

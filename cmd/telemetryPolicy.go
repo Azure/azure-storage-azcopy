@@ -63,7 +63,7 @@ var telemetryFlagAllowlist = map[string]struct{}{
 	"exclude-pattern": {}, "exclude-regex": {}, "file-count": {}, "flush-threshold": {},
 	"follow-symlinks": {}, "force-if-read-only": {}, "format": {}, "from-to": {}, "hardlinks": {},
 	"identity": {}, "ignore-error-if-completed": {}, "include": {}, "include-after": {},
-	"include-attributes": {}, "include-before": {},
+	"include-attributes": {}, "include-before": {}, "include-blob-tier": {},
 	"include-directory-stub": {}, "include-path": {}, "include-pattern": {}, "include-regex": {},
 	"include-root": {}, "local-hash-storage-mode": {}, "location": {}, "log-level": {},
 	"login-type": {}, "machine-readable": {}, "mega-units": {}, "metadata": {},
@@ -105,6 +105,7 @@ var telemetryFlagValuePolicies = map[string]telemetryValuePolicy{
 	"disable-auto-decoding":         {"OptDisableAutoDecoding", normalizeTelemetryBool},
 	"dry-run":                       {"OptDryRun", normalizeTelemetryBool},
 	"exclude-blob-tier":             {"OptExcludeBlobTiers", normalizeTelemetryCategoryList},
+	"include-blob-tier":             {"OptIncludeBlobTiers", normalizeTelemetryCategoryList},
 	"exclude-blob-type":             {"OptExcludeBlobTypes", normalizeTelemetryCategoryList},
 	"file-count":                    {"OptBenchmarkFileCount", normalizeTelemetryInt},
 	"follow-symlinks":               {"OptFollowSymlinks", normalizeTelemetryBool},
@@ -212,7 +213,8 @@ var telemetryCategoryValues = map[string]string{
 	"compare-hash":                "none md5",
 	"delete-destination":          "true false prompt",
 	"delete-snapshots":            "none include only",
-	"exclude-blob-tier":           "hot cool cold archive",
+	"exclude-blob-tier":           "hot cool cold smart archive",
+	"include-blob-tier":           "hot cool cold smart archive",
 	"exclude-blob-type":           "blockblob pageblob appendblob",
 	"from-to":                     "localblob localfile bloblocal filelocal blobpipe pipeblob filepipe filesmbpipe pipefile pipefilesmb blobtrash filetrash filesmbtrash blobfstrash localblobfs blobfslocal blobfsblobfs blobfsblob blobfsfile blobfsfilesmb blobblobfs fileblobfs filesmbblobfs blobblob fileblob filesmbblob blobfile blobfilesmb filefile s3blob gcpblob blobnone blobfsnone filenone localfilenfs filenfslocal filenfsfilenfs localfilesmb filesmblocal filesmbfilesmb filesmbfilenfs filenfsfilesmb benchmarkblob benchmarkfile benchmarkfilenfs benchmarkblobfs",
 	"hardlinks":                   "follow preserve skip",
@@ -229,7 +231,7 @@ var telemetryCategoryValues = map[string]string{
 }
 
 // telemetryCategoryListFlags take several category values, which normalizeTelemetryCategoryList joins with ','.
-var telemetryCategoryListFlags = map[string]bool{"exclude-blob-tier": true, "exclude-blob-type": true}
+var telemetryCategoryListFlags = map[string]bool{"exclude-blob-tier": true, "exclude-blob-type": true, "include-blob-tier": true}
 
 func telemetryCategoryAllowed(flag, value string) bool {
 	allowed, category := telemetryCategoryValues[flag]

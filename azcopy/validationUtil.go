@@ -253,13 +253,21 @@ func ValidateMd5Option(option common.HashValidationOption, fromTo common.FromTo)
 	return nil
 }
 
-// ValidateExcludeBlobTiers rejects a tier filter on non-Blob sources, where it would silently do nothing.
-func ValidateExcludeBlobTiers(tiers []blob.AccessTier, fromTo common.FromTo) error {
-	if len(tiers) == 0 {
+// ValidateBlobTierFilters rejects tier filters on non-Blob sources, where they would silently do nothing.
+func ValidateBlobTierFilters(include, exclude []blob.AccessTier, fromTo common.FromTo) error {
+	var flags []string
+	if len(include) > 0 {
+		flags = append(flags, "--include-blob-tier")
+	}
+	if len(exclude) > 0 {
+		flags = append(flags, "--exclude-blob-tier")
+	}
+	if len(flags) == 0 {
 		return nil
 	}
 	if from := fromTo.From(); from != common.ELocation.Blob() && from != common.ELocation.BlobFS() {
-		return fmt.Errorf("exclude-blob-tier only applies when the source is Blob Storage, but the source is %s", fromTo.From())
+		return fmt.Errorf("%s only %s when the source is Blob Storage, but the source is %s",
+			strings.Join(flags, " and "), common.Iff(len(flags) == 1, "applies", "apply"), fromTo.From())
 	}
 	return nil
 }
