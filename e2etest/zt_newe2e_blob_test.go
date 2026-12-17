@@ -590,6 +590,7 @@ func (s *BlobTestSuite) Scenario_CopyExcludeBlobTier(svm *ScenarioVariationManag
 	})
 
 	ValidateMessageOutput(svm, stdout, "Excluded 1 source blob(s)", excludeArchive)
+	ValidateMessageOutput(svm, stdout, "1 scheduled source blob(s) are in the Archive tier", !excludeArchive)
 	if !svm.Dryrun() {
 		summary := stdout.(*AzCopyParsedCopySyncRemoveStdout).FinalStatus
 		svm.Assert("completed transfers", Equal{}, summary.TransfersCompleted, uint32(1))

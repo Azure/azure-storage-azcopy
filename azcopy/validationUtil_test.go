@@ -172,6 +172,37 @@ func TestValidateExcludeBlobTiers(t *testing.T) {
 	}
 }
 
+func TestArchivedSourceWarner(t *testing.T) {
+	a := assert.New(t)
+	var warnings []string
+	hooks := common.NewJobUIHooks()
+	hooks.Warn = func(msg string) { warnings = append(warnings, msg) }
+	previous := common.GetLifecycleMgr()
+	common.SetUIHooks(hooks)
+	t.Cleanup(func() { common.SetUIHooks(previous) })
+
+	(&archivedSourceWarner{}).report()
+	a.Empty(warnings, "no archived blobs, no warning")
+
+	warner := &archivedSourceWarner{}
+	processed := 0
+	process := warner.wrap(func(traverser.StoredObject) error { processed++; return nil })
+	for _, object := range []traverser.StoredObject{
+		{EntityType: common.EEntityType.File(), BlobAccessTier: blob.AccessTierHot},
+		{EntityType: common.EEntityType.File(), BlobAccessTier: blob.AccessTierArchive},
+		{EntityType: common.EEntityType.File(), BlobAccessTier: "archive"},
+		{EntityType: common.EEntityType.Folder(), BlobAccessTier: blob.AccessTierArchive},
+	} {
+		a.NoError(process(object))
+	}
+
+	a.Equal(4, processed, "every object is still scheduled")
+	a.Equal([]string{archivedSourceWarning}, warnings, "warns once, on the first archived blob")
+	warner.report()
+	a.Len(warnings, 2)
+	a.Contains(warnings[1], "2 scheduled source blob(s) are in the Archive tier")
+}
+
 func TestKeepDestinationOfExcludedTiers(t *testing.T) {
 	a := assert.New(t)
 	tierFilter := traverser.NewExcludeBlobTierFilter([]blob.AccessTier{blob.AccessTierArchive})

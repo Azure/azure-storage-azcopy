@@ -1024,6 +1024,7 @@ func (s *SyncTestSuite) Scenario_SyncExcludeBlobTierKeepsDestination(svm *Scenar
 	})
 
 	ValidateMessageOutput(svm, stdout, "Excluded 1 source blob(s)", true)
+	ValidateMessageOutput(svm, stdout, "are in the Archive tier", false)
 	if !svm.Dryrun() {
 		summary := stdout.(*AzCopyParsedCopySyncRemoveStdout).FinalStatus
 		svm.Assert("failed transfers", Equal{}, summary.TransfersFailed, uint32(0))

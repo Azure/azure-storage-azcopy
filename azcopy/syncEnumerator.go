@@ -329,7 +329,8 @@ func (s *syncer) initEnumerator(ctx context.Context, logLevel common.LogLevel, m
 			// can cause stale comparisons.
 			preferSMBTime = false
 		}
-		comparatorInstance := NewSyncSourceComparator(indexer, transferScheduler.ScheduleSyncRemoveSetPropertiesTransfer, deleteScheduler, hardlinkDeleteScheduler, s.opts.compareHash, preferSMBTime, s.opts.mirrorMode, s.inodeStore)
+		archivedSources := &archivedSourceWarner{}
+		comparatorInstance := NewSyncSourceComparator(indexer, archivedSources.wrap(transferScheduler.ScheduleSyncRemoveSetPropertiesTransfer), deleteScheduler, hardlinkDeleteScheduler, s.opts.compareHash, preferSMBTime, s.opts.mirrorMode, s.inodeStore)
 		comparator = comparatorInstance.ProcessIfNecessary
 		// Validation limits the tier filter to Blob sources. Those are download or S2S jobs, which take this branch and enumerate the source second.
 		tierFilter := traverser.NewExcludeBlobTierFilter(s.opts.excludeBlobTiers)
@@ -339,6 +340,7 @@ func (s *syncer) initEnumerator(ctx context.Context, logLevel common.LogLevel, m
 
 		finalize = func() error {
 			tierFilter.ReportExclusions()
+			archivedSources.report()
 
 			err = comparatorInstance.ProcessPendingHardlinks()
 			if err != nil {
