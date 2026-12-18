@@ -141,19 +141,18 @@ func TestRedaction(t *testing.T) {
 	}
 }
 
-
 func TestBlockblobBlockIDGeneration(t *testing.T) {
 	a := assert.New(t)
 	// Make sure that for a given JobID, jobPart, an index in job part and a block index,
 	// the blockID generated is consistent.
-	numOfFilesPerDispatchJobPart :=int32(10000) // == cmd.NumOfFilesPerDispatchJobPart
+	numOfFilesPerDispatchJobPart := int32(10000) // == cmd.NumOfFilesPerDispatchJobPart
 	azCopyBlockLength := AZCOPY_BLOCKNAME_LENGTH
 
-	placeHolder := "00000" // 5B placeholder
+	placeHolder := "00" // 2B placeholder
 	jobId := NewUUID()
 	jobIdStr := string((*[16]byte)(unsafe.Pointer(&jobId))[:]) // 16Byte jobID
-	fileIndex  := rand.Int31n(numOfFilesPerDispatchJobPart) // 5Byte TransferIndex (index of the file within the job part)
-	blockIndex := rand.Int31n(blockblob.MaxBlocks) // 5B blockIndex
+	fileIndex := rand.Int31n(numOfFilesPerDispatchJobPart)     // 5Byte TransferIndex (index of the file within the job part)
+	blockIndex := rand.Int31n(blockblob.MaxBlocks)             // 5B blockIndex
 
 	// The block ID length must not change with the part number (e.g. 5 digits vs 6 digits)
 	var blockName string

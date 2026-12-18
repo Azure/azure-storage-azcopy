@@ -184,9 +184,10 @@ func FlatBlobObjectPath(root, key string) string {
 
 // All block IDs of a blob must have the same length, so the width of every field must be fixed.
 // PartNum is 8 digits so that jobs with more than 99,999 parts (>1B files) keep the same ID length.
-// Block Names of blobs are of format noted below (39B, base64-encoded to 52B).
-// <5B empty placeholder> <16B GUID of AzCopy re-interpreted as string><8B PartNum><5B TransferIndex (index of the file within the job part)><5B blockNum>
-const AZCOPY_BLOCKNAME_LENGTH = 52
+// Reclaim three placeholder bytes to retain compatibility with existing 48-character block IDs.
+// Block Names of blobs are of format noted below (36B, base64-encoded to 48B).
+// <2B empty placeholder> <16B GUID of AzCopy re-interpreted as string><8B PartNum><5B TransferIndex (index of the file within the job part)><5B blockNum>
+const AZCOPY_BLOCKNAME_LENGTH = 48
 
 func GenerateBlockBlobBlockID(blockNamePrefix string, index int32) string {
 	blockID := []byte(fmt.Sprintf("%s%05d", blockNamePrefix, index))
