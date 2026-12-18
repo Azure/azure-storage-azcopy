@@ -23,13 +23,12 @@ func init() {
 }
 
 func (s *SyncTestSuite) Scenario_SyncFilePreserveInfoRetriesIncompleteDestination(svm *ScenarioVariationManager) {
-	if svm.Dryrun() {
-		return
-	}
-
 	sourceLocation := ResolveVariation(svm, []common.Location{common.ELocation.File(), common.ELocation.Local()})
 	if sourceLocation == common.ELocation.Local() && runtime.GOOS != "windows" {
 		svm.InvalidateScenario()
+		return
+	}
+	if svm.Dryrun() {
 		return
 	}
 
@@ -60,7 +59,11 @@ func (s *SyncTestSuite) Scenario_SyncFilePreserveInfoRetriesIncompleteDestinatio
 			ObjectProperties: sourceProperties,
 		},
 	)
-	sourceObject.SetObjectProperties(svm, sourceProperties)
+	if sourceLocation == common.ELocation.Local() {
+		sourceObject.(*LocalObjectResourceManager).PutSMBProperties(svm, sourceProperties.FileProperties)
+	} else {
+		sourceObject.SetObjectProperties(svm, sourceProperties)
+	}
 
 	destination := CreateResource[ContainerResourceManager](
 		svm,
