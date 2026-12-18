@@ -7,10 +7,12 @@ on:
     branches:
       - dev
       - main
+      - mover/c2c-stage
   pull_request:
     branches:
       - dev
       - main
+      - mover/c2c-stage
 jobs:
   codespell:
     name: Check for spelling errors

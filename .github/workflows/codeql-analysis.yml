@@ -13,9 +13,9 @@ name: "CodeQL"
 
 on:
   pull_request:
-    branches: [ main, dev ]
+    branches: [ main, dev, mover/c2c-stage ]
   push:
-    branches: [ main, dev ]
+    branches: [ main, dev, mover/c2c-stage ]
 
 jobs:
   analyze:
