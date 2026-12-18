@@ -211,6 +211,10 @@ func (*TokenPersistenceSuite) Scenario_DeviceCode_Persist(a *ScenarioVariationMa
 		a.Skip("device code disabled")
 	}
 
+	if !a.Dryrun() {
+		a.Log("debug statement")
+	}
+
 	env := &AzCopyEnvironment{
 		LoginCacheName: pointerTo("AzCopyDeviceCodeTest"),
 		ManualLogin:    true,
@@ -247,7 +251,7 @@ func (*TokenPersistenceSuite) Scenario_DeviceCode_Persist(a *ScenarioVariationMa
 		identity, ok := parsedStdout.status.Identities[cred.DefaultNickname]
 		a.AssertNow("default identity not returned", Equal{}, ok, true)
 		a.Assert("Login check failed", Equal{}, true, identity.Valid)
-
+		a.Assert("Error must be empty: "+identity.Error.Error(), Empty{}, identity.Error)
 		a.Assert("Tenant not returned", Empty{Invert: true}, identity.TenantID) // Let's just do a little extra testing while we're at it, kill two birds with one stone.
 		if cfgTenantID != "" {
 			a.Assert("Tenant does not match", Equal{}, cfgTenantID, identity.TenantID)

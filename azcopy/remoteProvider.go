@@ -68,11 +68,12 @@ func newRemoteProvider(ctx context.Context, manager cred.Manager, src, dst commo
 	if fromTo.IsS2S() && (sourceCred.CredentialType == enum.ECredentialType.SharedKey() || destinationCred.CredentialType == enum.ECredentialType.SharedKey()) {
 		return nil, errors.New("shared key auth is not supported for S2S operations")
 	}
-	for _, target := range []struct {
+	for idx, target := range []struct {
 		resource common.ResourceString
 		location common.Location
 		info     cred.CredentialInfo
 	}{{src, fromTo.From(), sourceCred}, {dst, fromTo.To(), destinationCred}} {
+		LogAuthType(target.info.CredentialType, target.location, idx == 0)
 		if target.info.CredentialType == enum.ECredentialType.Unknown() && target.location.IsRemote() {
 			return nil, fmt.Errorf("no credential is available for %s", target.location)
 		}

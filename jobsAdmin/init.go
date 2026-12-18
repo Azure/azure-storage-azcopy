@@ -54,8 +54,8 @@ type azCopyConfig struct {
 func MainSTE(concurrency ste.ConcurrencySettings, targetRateInMegaBitsPerSec float64) error {
 	// TODO: We may want to list listen first and terminate if there is already an instance listening
 	file2FileCopy := enum.EEnvironmentVariable.EnableAzFilesProactiveStats().Get()
-	common.LogToJobLogWithPrefix(fmt.Sprintf("file2FileCopy=%s", file2FileCopy), common.LogInfo)
-	common.GetLifecycleMgr().Info(fmt.Sprintf("file2FileCopy=%s", file2FileCopy))
+	//common.LogToJobLogWithPrefix(fmt.Sprintf("file2FileCopy=%s", file2FileCopy), common.LogInfo)
+	//common.GetLifecycleMgr().Info(fmt.Sprintf("file2FileCopy=%s", file2FileCopy))
 
 	// Register the Azure Files stats source factory for Files-to-Files scenarios
 	// when proactive stats polling is enabled

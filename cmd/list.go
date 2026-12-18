@@ -75,7 +75,7 @@ const (
 	ArchiveStatus    validProperty = "ArchiveStatus"
 
 	versionIdTimeFormat    = "2006-01-02T15:04:05.9999999Z"
-	LastModifiedTimeFormat = "2006-01-02 15:04:05 +0000 GMT"
+	LastModifiedTimeFormat = "2006-01-02 15:04:05 +0000 MST"
 )
 
 // containsProperty checks if the property array contains a valid property

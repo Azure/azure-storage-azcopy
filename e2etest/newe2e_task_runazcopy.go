@@ -98,7 +98,7 @@ type AzCopyTarget interface {
 
 type azcopyTargetImpl struct {
 	ResourceManager
-	authType ExplicitCredentialTypes // Expects *one* credential type that the Resource supports. Assumes SAS (or GCP/S3) if not present.
+	authType ExplicitCredentialTypes // Expects *one* credential type that the Resource supports, or Ignore. Assumes SAS (or GCP/S3) if not present.
 	opts     CreateAzCopyTargetOptions
 
 	// todo: SAS permissions
@@ -118,17 +118,24 @@ type CreateAzCopyTargetOptions struct {
 	Wildcard string
 }
 
+// CreateAzCopyTarget wraps a ResourceManager with the credential behavior a command should use.
+// Passing Ignore skips the auth-type validation entirely and appends no credential; use it when the
+// scenario expects an auth failure or supplies auth out-of-band.
 func CreateAzCopyTarget(rm ResourceManager, authType ExplicitCredentialTypes, a Asserter, opts ...CreateAzCopyTargetOptions) AzCopyTarget {
 	var validTypes ExplicitCredentialTypes
 	if rrm, ok := rm.(RemoteResourceManager); ok {
 		validTypes = rrm.ValidAuthTypes()
 	}
 
-	if validTypes != EExplicitCredentialType.None() {
-		a.AssertNow(fmt.Sprintf("expected only one auth type, got %s", authType), Equal{}, authType.Count(), 1)
-		a.AssertNow(fmt.Sprintf("expected authType to be contained within valid types (got %s, needed %s)", authType, validTypes), Equal{}, validTypes.Includes(authType), true)
+	if rm.Location().IsLocal() || authType == EExplicitCredentialType.Ignore() {
+		// No-op the check; local never requires special auth, and Ignore intentionally opts out.
 	} else {
-		a.AssertNow("Expected no auth types", Equal{}, authType, EExplicitCredentialType.None())
+		if validTypes != EExplicitCredentialType.None() {
+			a.AssertNow(fmt.Sprintf("expected only one auth type, got %s (location %s)", authType, rm.Location().String()), Equal{}, authType.Count(), 1)
+			a.AssertNow(fmt.Sprintf("expected authType to be contained within valid types (got %s, needed %s, location %s)", authType, validTypes, rm.Location().String()), Equal{}, validTypes.Includes(authType), true)
+		} else {
+			a.AssertNow(fmt.Sprintf("Expected no auth types (location %s)", rm.Location().String()), Equal{}, authType, EExplicitCredentialType.None())
+		}
 	}
 
 	return &azcopyTargetImpl{ResourceManager: rm, authType: authType, opts: FirstOrZero(opts)}
@@ -321,7 +328,7 @@ func (c *AzCopyCommand) applyTargetAuth(a Asserter, target ResourceManager) stri
 	}
 
 	switch intendedAuthType {
-	case EExplicitCredentialType.PublicAuth(), EExplicitCredentialType.None():
+	case EExplicitCredentialType.PublicAuth(), EExplicitCredentialType.None(), EExplicitCredentialType.Ignore():
 		return target.URI(opts) // no SAS, no nothing.
 	case EExplicitCredentialType.SASToken():
 		opts.AzureOpts.WithSAS = true
