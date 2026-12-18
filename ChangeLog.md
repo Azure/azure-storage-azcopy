@@ -1,6 +1,12 @@
 
 # Change Log
 
+## Version 10.34.4
+
+### Bug Fixes
+
+1.  Lazily create inode stores so jobs that never use an inode leave no file behind, and delete inode stores during `azcopy jobs clean`. ([#3730](https://github.com/Azure/azure-storage-azcopy/pull/3730))
+
 ## Version 10.34.3
 
 ### Bug Fixes
