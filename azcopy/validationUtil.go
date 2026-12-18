@@ -33,6 +33,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/file"
 	"github.com/Azure/azure-storage-azcopy/v10/common"
 	"github.com/Azure/azure-storage-azcopy/v10/traverser"
@@ -248,6 +249,25 @@ func ValidateMd5Option(option common.HashValidationOption, fromTo common.FromTo)
 	hasMd5Validation := option != common.DefaultHashValidationOption
 	if hasMd5Validation && !fromTo.IsDownload() {
 		return fmt.Errorf("check-md5 is set but the job is not a download")
+	}
+	return nil
+}
+
+// ValidateBlobTierFilters rejects tier filters on non-Blob sources, where they would silently do nothing.
+func ValidateBlobTierFilters(include, exclude []blob.AccessTier, fromTo common.FromTo) error {
+	var flags []string
+	if len(include) > 0 {
+		flags = append(flags, "--include-blob-tier")
+	}
+	if len(exclude) > 0 {
+		flags = append(flags, "--exclude-blob-tier")
+	}
+	if len(flags) == 0 {
+		return nil
+	}
+	if from := fromTo.From(); from != common.ELocation.Blob() && from != common.ELocation.BlobFS() {
+		return fmt.Errorf("%s only %s when the source is Blob Storage, but the source is %s",
+			strings.Join(flags, " and "), common.Iff(len(flags) == 1, "applies", "apply"), fromTo.From())
 	}
 	return nil
 }

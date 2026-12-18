@@ -27,6 +27,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-storage-azcopy/v10/common"
 	"github.com/Azure/azure-storage-azcopy/v10/jobsAdmin"
 	"github.com/Azure/azure-storage-azcopy/v10/ste"
@@ -54,6 +55,8 @@ type SyncOptions struct {
 	ExcludeAttributes       []string
 	IncludeRegex            []string
 	ExcludeRegex            []string
+	IncludeBlobTiers        []blob.AccessTier // If set, only source blobs in these access tiers are synced; destination copies of the others are kept.
+	ExcludeBlobTiers        []blob.AccessTier // Source blobs in these access tiers are skipped; their destination copies are kept.
 	DeleteDestination       common.DeleteDestination
 	PutHash                 bool
 	CheckHash               common.HashValidationOption

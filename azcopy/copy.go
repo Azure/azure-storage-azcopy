@@ -51,6 +51,8 @@ type CopyOptions struct {
 	Recursive                   bool
 	FromTo                      common.FromTo
 	ExcludeBlobTypes            []blob.BlobType
+	IncludeBlobTiers            []blob.AccessTier // If set, only source blobs in these access tiers are transferred.
+	ExcludeBlobTiers            []blob.AccessTier // Source blobs in these access tiers are skipped, e.g. Archive.
 	BlockSizeMB                 float64
 	PutBlobSizeMB               float64
 	BlobType                    common.BlobType

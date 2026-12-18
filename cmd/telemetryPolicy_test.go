@@ -289,6 +289,17 @@ func TestTelemetryValuePoliciesAreReviewed(t *testing.T) {
 	}
 }
 
+func TestTelemetryRecordsBlobTierLists(t *testing.T) {
+	command := &cobra.Command{Use: "copy"}
+	command.Flags().String("exclude-blob-tier", "", "")
+	command.Flags().String("include-blob-tier", "", "")
+	assert.NoError(t, command.Flags().Set("exclude-blob-tier", "Cool;archive"))
+	assert.NoError(t, command.Flags().Set("include-blob-tier", "Smart;hot"))
+	values := telemetryOptions(command).Values
+	assert.Equal(t, "archive,cool", values["OptExcludeBlobTiers"])
+	assert.Equal(t, "hot,smart", values["OptIncludeBlobTiers"])
+}
+
 func TestTelemetryCategoriesRejectUnvalidatedValues(t *testing.T) {
 	for _, test := range []struct{ flag, value string }{
 		{"s2s-handle-invalid-metadata", common.EInvalidMetadataHandleOption.ExcludeIfInvalid().String()},

@@ -267,6 +267,15 @@ Copy a subset of files modified on or before the given date/time (in ISO8601 for
 
   - azcopy cp "https://[srcaccount].blob.core.windows.net/[containername]?[SAS]" 
 	"https://[dstaccount].blob.core.windows.net/[containername]?[SAS]" --include-before='2020-08-19T15:04:00Z'"
+
+Download a container except its archived blobs, which can't be read until they're rehydrated, by using the exclude-blob-tier flag.
+
+  - azcopy cp "https://[account].blob.core.windows.net/[containername]?[SAS]" "/path/to/dir" --recursive --exclude-blob-tier=Archive
+
+Copy only the Hot and Cool blobs of a container by using the include-blob-tier flag. Don't include Archive: archived blobs can't be read until they're rehydrated.
+
+  - azcopy cp "https://[srcaccount].blob.core.windows.net/[containername]?[SAS]" 
+	"https://[dstaccount].blob.core.windows.net/[containername]?[SAS]" --recursive --include-blob-tier="Hot;Cool"
 `
 
 // ===================================== ENV COMMAND ===================================== //
@@ -556,6 +565,10 @@ Sync an Azure File directory (same syntax as Blob):
 
    - azcopy sync "https://[account].file.core.windows.net/[share]/[path/to/dir]?[SAS]" 
      "https://[account].file.core.windows.net/[share]/[path/to/dir]" --recursive=true
+
+Sync a container to a local directory, skipping archived blobs, which can't be read until they're rehydrated. With --delete-destination, local copies of the skipped blobs are kept:
+
+   - azcopy sync "https://[account].blob.core.windows.net/[container]?[SAS]" "/path/to/dir" --exclude-blob-tier=Archive --delete-destination=true
 
 Note: if include and exclude flags are used together, only files matching the include patterns are used, 
 but those matching the exclude patterns are ignored.

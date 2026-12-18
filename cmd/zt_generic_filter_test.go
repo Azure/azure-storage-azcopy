@@ -27,6 +27,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
+	"github.com/Azure/azure-storage-azcopy/v10/common"
 	"github.com/Azure/azure-storage-azcopy/v10/traverser"
 	"github.com/stretchr/testify/assert"
 
@@ -80,6 +82,105 @@ func TestExcludeFilter(t *testing.T) {
 		err := traverser.ProcessIfPassedFilters(excludeFilterList, traverser.StoredObject{Name: file}, dummyProcessor.process)
 		a.Equal(traverser.ErrIgnored, err)
 		a.Zero(len(dummyProcessor.record))
+	}
+}
+
+func TestBlobTierFilter(t *testing.T) {
+	a := assert.New(t)
+	tiers, err := parseBlobTiers("exclude-blob-tier", "archive; Cool")
+	a.NoError(err)
+	a.Equal([]blob.AccessTier{blob.AccessTierArchive, blob.AccessTierCool}, tiers)
+
+	include, err := parseBlobTiers("include-blob-tier", "hot;SMART;cool")
+	a.NoError(err)
+	a.Equal([]blob.AccessTier{blob.AccessTierHot, blob.AccessTierSmart, blob.AccessTierCool}, include)
+
+	file := func(tier blob.AccessTier) traverser.StoredObject {
+		return traverser.StoredObject{Name: "f", EntityType: common.EEntityType.File(), BlobAccessTier: tier}
+	}
+	for _, tc := range []struct {
+		name     string
+		options  traverser.FilterOptions
+		passes   map[blob.AccessTier]bool
+		skipped  int64
+		messages []string
+	}{
+		{
+			name:    "exclude",
+			options: traverser.FilterOptions{ExcludeBlobTiers: tiers},
+			passes: map[blob.AccessTier]bool{
+				blob.AccessTierHot: true, blob.AccessTierCold: true, blob.AccessTierSmart: true,
+				"":                  true, // e.g. page blobs, which have no tier
+				blob.AccessTierCool: false, blob.AccessTierArchive: false,
+			},
+			skipped:  2,
+			messages: []string{"Excluded 2 source blob(s) in the Archive, Cool access tier(s) because of --exclude-blob-tier"},
+		},
+		{
+			name:    "include",
+			options: traverser.FilterOptions{IncludeBlobTiers: include},
+			passes: map[blob.AccessTier]bool{
+				blob.AccessTierHot: true, "hot": true, blob.AccessTierCool: true, blob.AccessTierSmart: true,
+				blob.AccessTierCold: false, blob.AccessTierArchive: false,
+				"": false, // a blob without a tier isn't in any listed tier
+			},
+			skipped: 3,
+			messages: []string{"Skipped 3 source blob(s) that aren't in the Hot, Smart, Cool access tier(s) because of --include-blob-tier",
+				"This includes 1 blob(s) with no access tier"},
+		},
+		{
+			name:    "include and exclude",
+			options: traverser.FilterOptions{IncludeBlobTiers: include, ExcludeBlobTiers: []blob.AccessTier{blob.AccessTierCool}},
+			passes: map[blob.AccessTier]bool{
+				blob.AccessTierHot: true, blob.AccessTierSmart: true,
+				blob.AccessTierCool: false, blob.AccessTierArchive: false,
+			},
+			skipped:  2,
+			messages: []string{"Skipped 1 source blob(s)", "Excluded 1 source blob(s) in the Cool access tier(s)"},
+		},
+	} {
+		filters := traverser.BuildFilters(common.EFromTo.BlobLocal(), common.ResourceString{}, true, tc.options)
+		a.Len(filters, 1, tc.name)
+		for tier, shouldPass := range tc.passes {
+			processor := &dummyProcessor{}
+			err := traverser.ProcessIfPassedFilters(filters, file(tier), processor.process)
+			if shouldPass {
+				a.NoError(err, "%s: %q", tc.name, tier)
+				a.Len(processor.record, 1, "%s: %q", tc.name, tier)
+			} else {
+				a.Equal(traverser.ErrIgnored, err, "%s: %q", tc.name, tier)
+				a.Empty(processor.record, "%s: %q", tc.name, tier)
+			}
+		}
+
+		// Folders aren't blobs with data, so the tier filters don't apply to them.
+		processor := &dummyProcessor{}
+		a.NoError(traverser.ProcessIfPassedFilters(filters, traverser.StoredObject{Name: "d", EntityType: common.EEntityType.Folder(), BlobAccessTier: blob.AccessTierArchive}, processor.process), tc.name)
+		a.Len(processor.record, 1, tc.name)
+
+		tierFilter := filters[0].(*traverser.BlobTierFilter)
+		a.Equal(tc.skipped, tierFilter.SkippedCount(), tc.name)
+
+		var infos []string
+		hooks := common.NewJobUIHooks()
+		hooks.Info = func(msg string) { infos = append(infos, msg) }
+		previous := common.GetLifecycleMgr()
+		common.SetUIHooks(hooks)
+		tierFilter.ReportExclusions()
+		common.SetUIHooks(previous)
+		reported := strings.Join(infos, "\n")
+		for _, msg := range tc.messages {
+			a.Contains(reported, msg, tc.name)
+		}
+	}
+}
+
+func TestParseBlobTiersRejectsInvalidTiers(t *testing.T) {
+	for _, value := range []string{"None", "Premium", "P10", "Archive;", "Hot;Warm"} {
+		_, err := parseBlobTiers("include-blob-tier", value)
+		if assert.Error(t, err, value) {
+			assert.Contains(t, err.Error(), "--include-blob-tier", value)
+		}
 	}
 }
 
