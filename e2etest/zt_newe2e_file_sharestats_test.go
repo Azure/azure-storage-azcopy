@@ -181,8 +181,8 @@ func (s *FileShareStatsTestSuite) Scenario_GetShareStatsStandardShare(svm *Scena
 	shareURL := shareRM.URI(GetURIOptions{AzureOpts: AzureURIOpts{WithSAS: true}})
 
 	status, body := getShareStatsRaw(svm, shareURL)
-	svm.AssertNow("GetShareStats should return 200 on a standard share", Equal{}, status, http.StatusOK)
 	svm.Log("raw GetShareStats response body (standard share):\n%s", body)
+	svm.AssertNow("GetShareStats should return 200 on a standard share", Equal{}, status, http.StatusOK)
 
 	src := common.NewAzfileShareStatsSource(shareURL, http.DefaultClient, shareStatsScenarioLogger{svm})
 

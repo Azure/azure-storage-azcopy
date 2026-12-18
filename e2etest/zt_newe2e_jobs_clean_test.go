@@ -112,7 +112,7 @@ func (s *JobsCleanSuite) Scenario_JobsCleanWithStatus(svm *ScenarioVariationMana
 			Verb: AzCopyVerbSync,
 			Targets: []ResourceManager{
 				srcObj,
-				CreateAzCopyTarget(dstObj, EExplicitCredentialType.PublicAuth(), svm, CreateAzCopyTargetOptions{}),
+				CreateAzCopyTarget(dstObj, EExplicitCredentialType.Ignore(), svm, CreateAzCopyTargetOptions{}),
 			},
 			Flags: CopyFlags{
 				CopySyncCommonFlags: CopySyncCommonFlags{

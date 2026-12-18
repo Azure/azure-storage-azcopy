@@ -81,7 +81,7 @@ func init() {
 						output.WriteString(fmt.Sprintf("; tenant ID: `%s` / AD endpoint: `%s` / Auth method: `%s`", ident.TenantID, ident.AADEndpoint, ident.AuthMethod))
 
 						if !ident.Valid {
-							output.WriteString(fmt.Sprintf("\nrefresh error: %s", ident.Error.Error()))
+							output.WriteString(fmt.Sprintf("\nrefresh error: %s", ident.Error))
 						}
 						output.WriteString("\n\n")
 					}

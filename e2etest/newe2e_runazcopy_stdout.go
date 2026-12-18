@@ -3,6 +3,7 @@ package e2etest
 import (
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/Azure/azure-storage-azcopy/v10/cmd"
 	"github.com/Azure/azure-storage-azcopy/v10/common"
@@ -96,7 +97,12 @@ func (a *AzCopyParsedStdout) Write(p []byte) (n int, err error) {
 		var out cmd.JsonOutputTemplate
 		err = json.Unmarshal([]byte(v), &out)
 		if err != nil {
-			return
+			out = common.JsonOutputTemplate{
+				MessageContent: v,
+				MessageType:    "Raw",
+				TimeStamp:      time.Now(),
+			}
+			err = nil
 		}
 
 		a.OnParsedLine.Message(out)
