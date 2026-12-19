@@ -833,7 +833,7 @@ func TestStaticFlatRangeSyncProducerOrdering(t *testing.T) {
 	listing, _ := newFlatTestListing(t, ctx, [][]string{{"c"}, {}, {"b"}}, "root/", nil)
 	traverser := &flatRangeTraverser{blob: listing.traverser, bounds: flatListRange{"a", "d"}}
 	sideErr := &twoWaySideErr{}
-	folderCh, fileCh := (&syncRun{}).traverserToTypedChannels(ctx, traverser, nil, "SRC[]", sideErr, false)
+	folderCh, fileCh := (&syncRun{}).traverserToTypedChannels(ctx, traverser, nil, "SRC[]", sideErr, false, compareFNSNames)
 	drainTypedChannelsForTest(folderCh, fileCh)
 	require.ErrorContains(t, sideErr.get(), "ORDER VIOLATION")
 }

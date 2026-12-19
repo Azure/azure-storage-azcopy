@@ -23,6 +23,7 @@ package traverser
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"runtime"
@@ -32,6 +33,7 @@ import (
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
@@ -157,8 +159,9 @@ func (t *BlobTraverser) IsDirectory(isSource bool) (isDirectory bool, err error)
 		if blobURLParts.ContainerName != "" && blobURLParts.BlobName == "" {
 			// If it's a container, let's ensure that container exists. Listing is a safe assumption to be valid, because how else would we enumerate?
 			containerClient := t.ServiceClient.NewContainerClient(blobURLParts.ContainerName)
-			p := containerClient.NewListBlobsFlatPager(nil)
-			_, err = p.NextPage(t.ctx)
+			_, err = listBlobsWithRetry(t.ctx, func(ctx context.Context) (container.ListBlobsFlatResponse, error) {
+				return containerClient.NewListBlobsFlatPager(nil).NextPage(ctx)
+			})
 
 			if bloberror.HasCode(err, bloberror.AuthorizationPermissionMismatch) {
 				// Maybe we don't have the ability to list? Can we get container properties as a fallback?
@@ -190,9 +193,13 @@ func (t *BlobTraverser) IsDirectory(isSource bool) (isDirectory bool, err error)
 	containerClient := t.ServiceClient.NewContainerClient(blobURLParts.ContainerName)
 	searchPrefix := strings.TrimSuffix(blobURLParts.BlobName, common.AZCOPY_PATH_SEPARATOR_STRING) + common.AZCOPY_PATH_SEPARATOR_STRING
 	maxResults := int32(1)
-	pager := containerClient.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{Prefix: &searchPrefix, MaxResults: &maxResults})
-	resp, err := pager.NextPage(t.ctx)
+	resp, err := listBlobsWithRetry(t.ctx, func(ctx context.Context) (container.ListBlobsFlatResponse, error) {
+		return containerClient.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{Prefix: &searchPrefix, MaxResults: &maxResults}).NextPage(ctx)
+	})
 	if err != nil {
+		if t.ctx.Err() != nil {
+			return false, t.ctx.Err()
+		}
 		if common.AzcopyScanningLogger != nil {
 			msg := fmt.Sprintf("Failed to check if the destination is a folder or a file (Azure Files). Assuming the destination is a file: %s", err)
 			common.AzcopyScanningLogger.Log(common.LogError, msg)
@@ -475,24 +482,29 @@ func (t *BlobTraverser) countProcessedObject(object StoredObject, entityType com
 func (t *BlobTraverser) ParallelList(containerClient *container.Client, containerName string, searchPrefix string,
 	extraSearchPrefix string, preprocessor objectMorpher, processor ObjectProcessor, filters []ObjectFilter) error {
 	emptyPrefix := true
+	workerContext, cancelWorkers := context.WithCancel(t.ctx)
+	defer cancelWorkers()
 
 	// Define how to enumerate its contents
 	// This func must be thread safe/goroutine safe
 	enumerateOneDir := func(dir parallel.Directory, enqueueDir func(parallel.Directory), enqueueOutput func(parallel.DirectoryEntry, error)) error {
 		currentDirPath := dir.(string)
 
-		pager := containerClient.NewListBlobsHierarchyPager("/", &container.ListBlobsHierarchyOptions{
+		options := &container.ListBlobsHierarchyOptions{
 			Prefix:  &currentDirPath,
 			Include: container.ListBlobsInclude{Metadata: true, Tags: t.s2sPreserveSourceTags, Deleted: t.include.Deleted(), Snapshots: t.include.Snapshots(), Versions: t.include.Versions()},
-		})
+		}
 		var marker *string
 
 		// The traverser emits objects in raw service order (files and sub-dirs as the hierarchy
 		// listing returns them) via enqueueOutput. Any ordering the streaming merge-join needs is
 		// done in its own producer (folders-only heap), so the traverser does no per-page sorting.
 
-		for pager.More() {
-			lResp, err := pager.NextPage(t.ctx)
+		for {
+			options.Marker = marker
+			lResp, err := listBlobsWithRetry(workerContext, func(ctx context.Context) (container.ListBlobsHierarchyResponse, error) {
+				return containerClient.NewListBlobsHierarchyPager("/", options).NextPage(ctx)
+			})
 			if err != nil {
 				return fmt.Errorf("cannot list files due to reason %w", err)
 			}
@@ -643,13 +655,14 @@ func (t *BlobTraverser) ParallelList(containerClient *container.Client, containe
 				common.AzcopyScanningLogger.Log(common.LogDebug, msg)
 			}
 			marker = lResp.NextMarker
+			if marker == nil || *marker == "" {
+				break
+			}
 		}
 		return nil
 	}
 
 	// initiate parallel scanning, starting at the root path
-	workerContext, cancelWorkers := context.WithCancel(t.ctx)
-	defer cancelWorkers()
 	// Random dequeue is only used for mover-high-perf Blob/BlobFS<->Blob/BlobFS transfers: it helps
 	// avoid partition hotspotting when writing to Azure Blob Storage. The source side here is always
 	// Blob or BlobFS (this is the blob traverser); check the destination side too so we don't affect
@@ -826,6 +839,91 @@ type flatListPage struct {
 	err      error
 }
 
+func isRetryableArrowReadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	// azblob v1.8.1 stringifies the I/O cause instead of wrapping it. Keep this
+	// compatibility check limited to Arrow reads, not schema/record validation.
+	message := err.Error()
+	if !strings.HasPrefix(message, "failed to parse Arrow IPC response: ") ||
+		(!strings.Contains(message, "error reading Arrow record batches: ") &&
+			!strings.Contains(message, "failed to create Arrow IPC reader: ")) {
+		return false
+	}
+	return strings.HasSuffix(message, "connection reset by peer") ||
+		strings.HasSuffix(message, "unexpected EOF") ||
+		strings.HasSuffix(message, "i/o timeout") ||
+		strings.HasSuffix(message, "An existing connection was forcibly closed by the remote host.")
+}
+
+// fetch must create a fresh pager at the same marker: SDK pagers cache failed fetches permanently.
+// Arrow read retries are bounded in both profiles; extended 503 retries remain high-perf-only.
+func listBlobsWithRetry[T any](ctx context.Context, fetch func(context.Context) (T, error)) (T, error) {
+	const maxArrowReadRetries = 5
+	var zero T
+	arrowReadRetries := 0
+	backoff := 2 * time.Second
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		// Capture headers even when the SDK fails while decoding a successful response body.
+		var httpResponse *http.Response
+		response, err := fetch(policy.WithCaptureResponse(ctx, &httpResponse))
+		if ctx.Err() != nil {
+			return zero, ctx.Err()
+		}
+		var responseErr *azcore.ResponseError
+		reason := "status=503"
+		if isRetryableArrowReadError(err) {
+			if arrowReadRetries >= maxArrowReadRetries {
+				WarnStdoutAndScanningLog(fmt.Sprintf("[ListBlobsRetry] reason=arrow-body-read retries_exhausted=%d %s; returning page error",
+					maxArrowReadRetries, listBlobsResponseDiagnostics(httpResponse)))
+				return response, err
+			}
+			arrowReadRetries++
+			reason = "reason=arrow-body-read"
+		} else if !buildmode.HighPerf() || !errors.As(err, &responseErr) || responseErr.StatusCode != http.StatusServiceUnavailable {
+			if err != nil && strings.HasPrefix(err.Error(), "failed to parse Arrow IPC response: ") {
+				WarnStdoutAndScanningLog(fmt.Sprintf("[ListBlobsFailure] reason=arrow-parse non_retryable=true attempt=%d %s; returning page error",
+					attempt, listBlobsResponseDiagnostics(httpResponse)))
+			}
+			return response, err
+		}
+		delay := backoff/2 + time.Duration(rand.Int64N(int64(backoff/2)))
+		WarnStdoutAndScanningLog(fmt.Sprintf("[ListBlobsRetry] %s retry=%d delay=%s %s; retrying the same page",
+			reason, attempt, delay, listBlobsResponseDiagnostics(httpResponse)))
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return zero, ctx.Err()
+		case <-timer.C:
+		}
+		backoff = min(2*backoff, time.Minute)
+	}
+}
+
+func listBlobsResponseDiagnostics(response *http.Response) string {
+	requestID, clientRequestID, status := "unavailable", "unavailable", 0
+	if response != nil {
+		status = response.StatusCode
+		if id := response.Header.Get("x-ms-request-id"); id != "" {
+			requestID = id
+		}
+		clientRequestID = response.Header.Get("x-ms-client-request-id")
+		if clientRequestID == "" && response.Request != nil {
+			clientRequestID = response.Request.Header.Get("x-ms-client-request-id")
+		}
+		if clientRequestID == "" {
+			clientRequestID = "unavailable"
+		}
+	}
+	return fmt.Sprintf("time=%s http_status=%d x-ms-request-id=%q x-ms-client-request-id=%q",
+		time.Now().UTC().Format(time.RFC3339Nano), status, requestID, clientRequestID)
+}
+
 func (t *BlobTraverser) serialList(containerClient *container.Client, containerName string, searchPrefix string,
 	extraSearchPrefix string, preprocessor objectMorpher, processor ObjectProcessor, filters []ObjectFilter) error {
 	if t.FlatListingEnabled {
@@ -897,13 +995,19 @@ func (t *BlobTraverser) serialListRange(containerClient *container.Client, conta
 			options.EndBefore = &end
 		}
 	}
-	pager := containerClient.NewListBlobsFlatPager(options)
+	exhausted := false
 	fetchPage := func(ctx context.Context) (flatListPage, bool) {
-		if !pager.More() {
+		if exhausted {
 			return flatListPage{}, false
 		}
 		page := flatListPage{}
-		page.response, page.err = pager.NextPage(ctx)
+		page.response, page.err = listBlobsWithRetry(ctx, func(ctx context.Context) (container.ListBlobsFlatResponse, error) {
+			return containerClient.NewListBlobsFlatPager(options).NextPage(ctx)
+		})
+		if page.err == nil {
+			options.Marker = page.response.NextMarker
+			exhausted = options.Marker == nil || *options.Marker == ""
+		}
 		return page, true
 	}
 	nextPage := func() (flatListPage, bool) { return fetchPage(listCtx) }
@@ -911,7 +1015,7 @@ func (t *BlobTraverser) serialListRange(containerClient *container.Client, conta
 		ctx, cancel := context.WithCancel(listCtx)
 		pages := make(chan flatListPage)
 		// The unbuffered handoff permits only one page ahead, including in-flight work.
-		// Only this goroutine accesses the pager; the consumer retains ordered processing.
+		// Only this goroutine advances the marker; the consumer retains ordered processing.
 		go func() {
 			defer close(pages)
 			for ctx.Err() == nil {
@@ -969,8 +1073,8 @@ func (t *BlobTraverser) serialListRange(containerClient *container.Client, conta
 				}
 				firstKey := strings.TrimPrefix(*first.Name, searchPrefix)
 				lastKey := strings.TrimPrefix(*last.Name, searchPrefix)
-				if firstKey < bounds.start || (bounds.end != "" && lastKey >= bounds.end) ||
-					firstKey > lastKey || (len(items) > 1 && firstKey == lastKey) {
+				if compareFNSNames(firstKey, bounds.start) < 0 || (bounds.end != "" && compareFNSNames(lastKey, bounds.end) >= 0) ||
+					compareFNSNames(firstKey, lastKey) > 0 || (len(items) > 1 && firstKey == lastKey) {
 					return fmt.Errorf("static range bounds/order violation: first=%q last=%q range=[%q,%q)", firstKey, lastKey, bounds.start, bounds.end)
 				}
 			}

@@ -334,7 +334,7 @@ func TestTwoWayTypedChannels_HNSFolderReorder(t *testing.T) {
 	fake := &fakeMergeJoinTraverser{objects: objs}
 	sideErr := &twoWaySideErr{}
 
-	folderCh, fileCh := (&syncRun{}).traverserToTypedChannels(context.Background(), fake, nil, "SRC[]", sideErr, false)
+	folderCh, fileCh := (&syncRun{}).traverserToTypedChannels(context.Background(), fake, nil, "SRC[]", sideErr, false, compareFNSNames)
 	folders, files := drainTypedChannelsForTest(folderCh, fileCh)
 
 	// Folders reordered to canonical "<name>/" key order (dist-info before its shorter sibling).
@@ -355,7 +355,7 @@ func TestTwoWayTypedChannels_FileOrderViolation(t *testing.T) {
 	fake := &fakeMergeJoinTraverser{objects: objs}
 	sideErr := &twoWaySideErr{}
 
-	folderCh, fileCh := (&syncRun{}).traverserToTypedChannels(context.Background(), fake, nil, "SRC[]", sideErr, false)
+	folderCh, fileCh := (&syncRun{}).traverserToTypedChannels(context.Background(), fake, nil, "SRC[]", sideErr, false, compareFNSNames)
 	drainTypedChannelsForTest(folderCh, fileCh)
 
 	a.Error(sideErr.get())
@@ -373,7 +373,7 @@ func TestTwoWayTypedChannels_TraversalErrorRecorded(t *testing.T) {
 	}
 	sideErr := &twoWaySideErr{}
 
-	folderCh, fileCh := (&syncRun{}).traverserToTypedChannels(context.Background(), fake, nil, "SRC[]", sideErr, false)
+	folderCh, fileCh := (&syncRun{}).traverserToTypedChannels(context.Background(), fake, nil, "SRC[]", sideErr, false, compareFNSNames)
 	drainTypedChannelsForTest(folderCh, fileCh)
 
 	a.ErrorIs(sideErr.get(), boom)
@@ -391,7 +391,7 @@ func TestTwoWayTypedChannels_Cancel(t *testing.T) {
 	sideErr := &twoWaySideErr{}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	folderCh, fileCh := (&syncRun{}).traverserToTypedChannels(ctx, fake, nil, "SRC[]", sideErr, false)
+	folderCh, fileCh := (&syncRun{}).traverserToTypedChannels(ctx, fake, nil, "SRC[]", sideErr, false, compareFNSNames)
 	cancel()
 	// Draining must terminate (channels close after the producer observes cancellation).
 	done := make(chan struct{})
@@ -811,7 +811,8 @@ func TestFlatSyncSourceFailureDoesNotDeleteTarget(t *testing.T) {
 					}
 					if failure == "Arrow" {
 						w.Header().Set("Content-Type", "application/vnd.apache.arrow.stream")
-						fmt.Fprint(w, "invalid Arrow stream")
+						// Missing schema, not a retryable truncated body.
+						_, _ = w.Write([]byte{0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0})
 					} else {
 						w.Header().Set("x-ms-error-code", failure)
 						w.WriteHeader(http.StatusForbidden)
