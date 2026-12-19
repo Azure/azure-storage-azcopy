@@ -733,7 +733,7 @@ func TestListBlobsArrowBodyReadRecovery(t *testing.T) {
 					}
 					page := flatTestArrowPage(t, names, "root/", next)
 					var body io.Reader = bytes.NewReader(page)
-					if marker != "" && calls[marker] <= 2 {
+					if calls[marker] <= 5 {
 						body = io.MultiReader(bytes.NewReader(page[:len(page)-32]), arrowReadFailure{readErr})
 					}
 					return &http.Response{
@@ -741,7 +741,7 @@ func TestListBlobsArrowBodyReadRecovery(t *testing.T) {
 						Body: io.NopCloser(body), Request: req,
 					}, nil
 				}))
-				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 				defer cancel()
 				traverser := &BlobTraverser{ctx: ctx, recursive: true, FlatListingEnabled: true}
 				var paths []string
@@ -751,14 +751,152 @@ func TestListBlobsArrowBodyReadRecovery(t *testing.T) {
 				}, nil, &flatListRange{start: "c", end: "d"})
 				require.NoError(t, err)
 				require.Equal(t, []string{"ca", "cb", "cc"}, paths)
-				require.Equal(t, map[string]int{"": 1, "page/2+=": 3}, calls)
+				require.Equal(t, map[string]int{"": 6, "page/2+=": 6}, calls)
 			})
+		})
+	}
+}
+
+func TestListBlobsArrowReadRequestDiagnostics(t *testing.T) {
+	for _, noFinalResponse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("noFinalResponse=%t", noFinalResponse), func(t *testing.T) {
+			logger := captureCrawlLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				client, err := container.NewClientWithNoCredential("https://example.blob.core.windows.net/c?sig=test-secret",
+					&container.ClientOptions{ClientOptions: azcore.ClientOptions{
+						Retry: policy.RetryOptions{MaxRetries: -1},
+						Transport: flatListTestTransport(func(req *http.Request) (*http.Response, error) {
+							header := http.Header{"Content-Type": {"application/vnd.apache.arrow.stream"}}
+							if calls != 2 {
+								header.Set("x-ms-request-id", fmt.Sprintf("server-%d", calls))
+								// Exercise the fallback when the service does not echo the client ID.
+								req.Header.Set("x-ms-client-request-id", fmt.Sprintf("client-%d", calls))
+							} else {
+								req.Header.Del("x-ms-client-request-id")
+							}
+							req.Header.Set("Authorization", "test-authorization")
+							page := flatTestArrowPage(t, []string{"a"}, "", "")
+							return &http.Response{
+								StatusCode: http.StatusOK, Header: header, Request: req,
+								Body: io.NopCloser(io.MultiReader(bytes.NewReader(page[:len(page)-32]), arrowReadFailure{io.ErrUnexpectedEOF})),
+							}, nil
+						}),
+					}})
+				require.NoError(t, err)
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancel()
+				_, err = listBlobsWithRetry(ctx, func(ctx context.Context) (container.ListBlobsFlatResponse, error) {
+					calls++
+					if noFinalResponse && calls == 6 {
+						return container.ListBlobsFlatResponse{}, errors.New("failed to parse Arrow IPC response: error reading Arrow record batches: unexpected EOF")
+					}
+					return client.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{
+						ResponseFormat: container.StorageResponseFormatArrow,
+					}).NextPage(ctx)
+				})
+				require.ErrorContains(t, err, "unexpected EOF")
+				require.Equal(t, 6, calls)
+				lines := strings.Split(logger.text(), "\n")
+				require.Len(t, lines, 6)
+				for i, line := range lines {
+					attempt := i + 1
+					require.Contains(t, line, "reason=arrow-body-read")
+					require.Regexp(t, `time=\d{4}-\d\d-\d\dT\S+Z`, line)
+					if attempt == 2 || (attempt == 6 && noFinalResponse) {
+						require.Contains(t, line, `x-ms-request-id="unavailable"`)
+						require.Contains(t, line, `x-ms-client-request-id="unavailable"`)
+					} else {
+						require.Contains(t, line, fmt.Sprintf(`x-ms-request-id="server-%d"`, attempt))
+						require.Contains(t, line, fmt.Sprintf(`x-ms-client-request-id="client-%d"`, attempt))
+					}
+					status := 200
+					if attempt == 6 && noFinalResponse {
+						status = 0
+					}
+					require.Contains(t, line, fmt.Sprintf("http_status=%d", status))
+				}
+				require.Contains(t, lines[5], "retries_exhausted=5")
+				for _, sensitive := range []string{"test-secret", "test-authorization", "sig=", "https://"} {
+					require.NotContains(t, logger.text(), sensitive)
+				}
+			})
+		})
+	}
+}
+
+func TestListBlobsTerminalArrowRequestDiagnostics(t *testing.T) {
+	for _, invalidRecord := range []bool{false, true} {
+		t.Run(fmt.Sprintf("invalidRecord=%t", invalidRecord), func(t *testing.T) {
+			logger := captureCrawlLogs(t)
+			calls := 0
+			client := newFlatPrefetchTestClient(t, flatListTestTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				var body io.Reader = arrowReadFailure{errors.New("invalid Arrow schema")}
+				if invalidRecord {
+					page := flatTestArrowPage(t, []string{"a"}, "", "")
+					body = io.MultiReader(bytes.NewReader(page[:len(page)-32]),
+						arrowReadFailure{errors.New("invalid record https://example.invalid/?sig=test-secret")})
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK, Request: req,
+					Header: http.Header{
+						"Content-Type":           {"application/vnd.apache.arrow.stream"},
+						"X-Ms-Request-Id":        {"terminal-server"},
+						"X-Ms-Client-Request-Id": {"terminal-client"},
+					},
+					Body: io.NopCloser(body),
+				}, nil
+			}))
+			_, err := listBlobsWithRetry(context.Background(), func(ctx context.Context) (container.ListBlobsFlatResponse, error) {
+				return client.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{
+					ResponseFormat: container.StorageResponseFormatArrow,
+				}).NextPage(ctx)
+			})
+			require.ErrorContains(t, err, "failed to parse Arrow IPC response: ")
+			require.Equal(t, 1, calls, "terminal Arrow failures must not retry")
+			require.Equal(t, 1, strings.Count(logger.text(), "[ListBlobsFailure]"))
+			require.Contains(t, logger.text(), "reason=arrow-parse non_retryable=true attempt=1")
+			require.Contains(t, logger.text(), `http_status=200 x-ms-request-id="terminal-server" x-ms-client-request-id="terminal-client"`)
+			require.Regexp(t, `time=\d{4}-\d\d-\d\dT\S+Z`, logger.text())
+			require.NotContains(t, logger.text(), "[ListBlobsRetry]")
+			require.NotContains(t, logger.text(), "test-secret")
+			require.NotContains(t, logger.text(), "https://")
 		})
 	}
 }
 
 func TestListBlobsArrowReadRetryPolicy(t *testing.T) {
 	prefix := "failed to parse Arrow IPC response: error reading Arrow record batches: "
+	for _, interleave503 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retry limit/interleave503=%t", interleave503), func(t *testing.T) {
+			if interleave503 && !buildmode.HighPerf() {
+				t.Skip("extended 503 retries are only enabled in the high-perf profile")
+			}
+			captureCrawlLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+				defer cancel()
+				expected := errors.New(prefix + "unexpected EOF")
+				calls, arrowFailures := 0, 0
+				_, err := listBlobsWithRetry(ctx, func(context.Context) (int, error) {
+					calls++
+					if interleave503 && calls%2 == 0 {
+						return 0, &azcore.ResponseError{StatusCode: http.StatusServiceUnavailable}
+					}
+					arrowFailures++
+					return 0, expected
+				})
+				require.ErrorIs(t, err, expected)
+				require.Equal(t, 6, arrowFailures)
+				wantCalls := 6
+				if interleave503 {
+					wantCalls = 11
+				}
+				require.Equal(t, wantCalls, calls)
+			})
+		})
+	}
 	for _, message := range []string{
 		"connection reset by peer",
 		"failed to parse Arrow IPC response: invalid schema",
@@ -766,14 +904,21 @@ func TestListBlobsArrowReadRetryPolicy(t *testing.T) {
 		prefix + "context canceled",
 	} {
 		t.Run(message, func(t *testing.T) {
+			logger := captureCrawlLogs(t)
 			calls := 0
 			expected := errors.New(message)
-			_, err := listBlobsWithRetry(context.Background(), func() (int, error) {
+			_, err := listBlobsWithRetry(context.Background(), func(context.Context) (int, error) {
 				calls++
 				return 0, expected
 			})
 			require.ErrorIs(t, err, expected)
 			require.Equal(t, 1, calls)
+			if strings.HasPrefix(message, "failed to parse Arrow IPC response: ") {
+				require.Contains(t, logger.text(), "[ListBlobsFailure]")
+				require.Contains(t, logger.text(), `http_status=0 x-ms-request-id="unavailable"`)
+			} else {
+				require.Empty(t, logger.text(), "unrelated errors must not be reported as Arrow failures")
+			}
 		})
 	}
 	t.Run("persistent read failure canceled during backoff", func(t *testing.T) {
@@ -782,7 +927,7 @@ func TestListBlobsArrowReadRetryPolicy(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			calls := 0
-			_, err := listBlobsWithRetry(ctx, func() (int, error) {
+			_, err := listBlobsWithRetry(ctx, func(context.Context) (int, error) {
 				calls++
 				return 0, errors.New(prefix + "read tcp: connection reset by peer")
 			})

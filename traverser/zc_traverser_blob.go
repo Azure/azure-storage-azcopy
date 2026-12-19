@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
@@ -158,8 +159,8 @@ func (t *BlobTraverser) IsDirectory(isSource bool) (isDirectory bool, err error)
 		if blobURLParts.ContainerName != "" && blobURLParts.BlobName == "" {
 			// If it's a container, let's ensure that container exists. Listing is a safe assumption to be valid, because how else would we enumerate?
 			containerClient := t.ServiceClient.NewContainerClient(blobURLParts.ContainerName)
-			_, err = listBlobsWithRetry(t.ctx, func() (container.ListBlobsFlatResponse, error) {
-				return containerClient.NewListBlobsFlatPager(nil).NextPage(t.ctx)
+			_, err = listBlobsWithRetry(t.ctx, func(ctx context.Context) (container.ListBlobsFlatResponse, error) {
+				return containerClient.NewListBlobsFlatPager(nil).NextPage(ctx)
 			})
 
 			if bloberror.HasCode(err, bloberror.AuthorizationPermissionMismatch) {
@@ -192,8 +193,8 @@ func (t *BlobTraverser) IsDirectory(isSource bool) (isDirectory bool, err error)
 	containerClient := t.ServiceClient.NewContainerClient(blobURLParts.ContainerName)
 	searchPrefix := strings.TrimSuffix(blobURLParts.BlobName, common.AZCOPY_PATH_SEPARATOR_STRING) + common.AZCOPY_PATH_SEPARATOR_STRING
 	maxResults := int32(1)
-	resp, err := listBlobsWithRetry(t.ctx, func() (container.ListBlobsFlatResponse, error) {
-		return containerClient.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{Prefix: &searchPrefix, MaxResults: &maxResults}).NextPage(t.ctx)
+	resp, err := listBlobsWithRetry(t.ctx, func(ctx context.Context) (container.ListBlobsFlatResponse, error) {
+		return containerClient.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{Prefix: &searchPrefix, MaxResults: &maxResults}).NextPage(ctx)
 	})
 	if err != nil {
 		if t.ctx.Err() != nil {
@@ -501,8 +502,8 @@ func (t *BlobTraverser) ParallelList(containerClient *container.Client, containe
 
 		for {
 			options.Marker = marker
-			lResp, err := listBlobsWithRetry(workerContext, func() (container.ListBlobsHierarchyResponse, error) {
-				return containerClient.NewListBlobsHierarchyPager("/", options).NextPage(workerContext)
+			lResp, err := listBlobsWithRetry(workerContext, func(ctx context.Context) (container.ListBlobsHierarchyResponse, error) {
+				return containerClient.NewListBlobsHierarchyPager("/", options).NextPage(ctx)
 			})
 			if err != nil {
 				return fmt.Errorf("cannot list files due to reason %w", err)
@@ -857,26 +858,42 @@ func isRetryableArrowReadError(err error) bool {
 }
 
 // fetch must create a fresh pager at the same marker: SDK pagers cache failed fetches permanently.
-func listBlobsWithRetry[T any](ctx context.Context, fetch func() (T, error)) (T, error) {
+// Arrow read retries are bounded in both profiles; extended 503 retries remain high-perf-only.
+func listBlobsWithRetry[T any](ctx context.Context, fetch func(context.Context) (T, error)) (T, error) {
+	const maxArrowReadRetries = 5
 	var zero T
+	arrowReadRetries := 0
 	backoff := 2 * time.Second
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return zero, err
 		}
-		response, err := fetch()
+		// Capture headers even when the SDK fails while decoding a successful response body.
+		var httpResponse *http.Response
+		response, err := fetch(policy.WithCaptureResponse(ctx, &httpResponse))
 		if ctx.Err() != nil {
 			return zero, ctx.Err()
 		}
 		var responseErr *azcore.ResponseError
 		reason := "status=503"
 		if isRetryableArrowReadError(err) {
+			if arrowReadRetries >= maxArrowReadRetries {
+				WarnStdoutAndScanningLog(fmt.Sprintf("[ListBlobsRetry] reason=arrow-body-read retries_exhausted=%d %s; returning page error",
+					maxArrowReadRetries, listBlobsResponseDiagnostics(httpResponse)))
+				return response, err
+			}
+			arrowReadRetries++
 			reason = "reason=arrow-body-read"
 		} else if !buildmode.HighPerf() || !errors.As(err, &responseErr) || responseErr.StatusCode != http.StatusServiceUnavailable {
+			if err != nil && strings.HasPrefix(err.Error(), "failed to parse Arrow IPC response: ") {
+				WarnStdoutAndScanningLog(fmt.Sprintf("[ListBlobsFailure] reason=arrow-parse non_retryable=true attempt=%d %s; returning page error",
+					attempt, listBlobsResponseDiagnostics(httpResponse)))
+			}
 			return response, err
 		}
 		delay := backoff/2 + time.Duration(rand.Int64N(int64(backoff/2)))
-		WarnStdoutAndScanningLog(fmt.Sprintf("[ListBlobsRetry] %s retry=%d delay=%s; retrying the same page", reason, attempt, delay))
+		WarnStdoutAndScanningLog(fmt.Sprintf("[ListBlobsRetry] %s retry=%d delay=%s %s; retrying the same page",
+			reason, attempt, delay, listBlobsResponseDiagnostics(httpResponse)))
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -886,6 +903,25 @@ func listBlobsWithRetry[T any](ctx context.Context, fetch func() (T, error)) (T,
 		}
 		backoff = min(2*backoff, time.Minute)
 	}
+}
+
+func listBlobsResponseDiagnostics(response *http.Response) string {
+	requestID, clientRequestID, status := "unavailable", "unavailable", 0
+	if response != nil {
+		status = response.StatusCode
+		if id := response.Header.Get("x-ms-request-id"); id != "" {
+			requestID = id
+		}
+		clientRequestID = response.Header.Get("x-ms-client-request-id")
+		if clientRequestID == "" && response.Request != nil {
+			clientRequestID = response.Request.Header.Get("x-ms-client-request-id")
+		}
+		if clientRequestID == "" {
+			clientRequestID = "unavailable"
+		}
+	}
+	return fmt.Sprintf("time=%s http_status=%d x-ms-request-id=%q x-ms-client-request-id=%q",
+		time.Now().UTC().Format(time.RFC3339Nano), status, requestID, clientRequestID)
 }
 
 func (t *BlobTraverser) serialList(containerClient *container.Client, containerName string, searchPrefix string,
@@ -965,7 +1001,7 @@ func (t *BlobTraverser) serialListRange(containerClient *container.Client, conta
 			return flatListPage{}, false
 		}
 		page := flatListPage{}
-		page.response, page.err = listBlobsWithRetry(ctx, func() (container.ListBlobsFlatResponse, error) {
+		page.response, page.err = listBlobsWithRetry(ctx, func(ctx context.Context) (container.ListBlobsFlatResponse, error) {
 			return containerClient.NewListBlobsFlatPager(options).NextPage(ctx)
 		})
 		if page.err == nil {
