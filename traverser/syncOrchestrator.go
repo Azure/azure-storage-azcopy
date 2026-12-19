@@ -757,12 +757,13 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 				ptt.Options)
 			if ptErr != nil {
 				dirCancel()
-				errMsg = fmt.Sprintf("Creating source traverser failed for dir %s: %s", pt_src.Value, ptErr)
+				syncErr := fmt.Errorf("Creating source traverser failed for dir %s: %w", pt_src.Value, ptErr)
+				errMsg = syncErr.Error()
 				r.syncOrchestratorLog(common.LogError, errMsg)
 				r.writeSyncErrToChannel(ptt.Options.ErrorChannel, SyncOrchErrorInfo{
 					DirPath:           pt_src.Value,
 					DirName:           dir.(minimalStoredObject).RelativePath,
-					ErrorMsg:          errors.New(errMsg),
+					ErrorMsg:          syncErr,
 					TraverserLocation: cca.FromTo.From(),
 				})
 				r.srcDirEnumerating.Add(-1)
@@ -779,12 +780,13 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 				stt.Options)
 			if stErr != nil {
 				dirCancel()
-				errMsg = fmt.Sprintf("Creating target traverser failed for dir %s: %s\n", st_src.Value, stErr)
+				syncErr := fmt.Errorf("Creating target traverser failed for dir %s: %w\n", st_src.Value, stErr)
+				errMsg = syncErr.Error()
 				r.syncOrchestratorLog(common.LogError, errMsg)
 				r.writeSyncErrToChannel(stt.Options.ErrorChannel, SyncOrchErrorInfo{
 					DirPath:           st_src.Value,
 					DirName:           dir.(minimalStoredObject).RelativePath,
-					ErrorMsg:          errors.New(errMsg),
+					ErrorMsg:          syncErr,
 					TraverserLocation: cca.FromTo.To(),
 				})
 				r.srcDirEnumerating.Add(-1)
@@ -837,12 +839,13 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 					errLocation = cca.FromTo.To()
 					errPath = st_src.Value
 				}
-				errMsg = fmt.Sprintf("Merge-join sync failed for dir %s: %s", errPath, mergeErr)
+				syncErr := fmt.Errorf("Merge-join sync failed for dir %s: %w", errPath, mergeErr)
+				errMsg = syncErr.Error()
 				r.syncOrchestratorLog(common.LogError, errMsg, true)
 				r.writeSyncErrToChannel(ptt.Options.ErrorChannel, SyncOrchErrorInfo{
 					DirPath:           errPath,
 					DirName:           dir.(minimalStoredObject).RelativePath,
-					ErrorMsg:          errors.New(errMsg),
+					ErrorMsg:          syncErr,
 					TraverserLocation: errLocation,
 				})
 				return mergeErr
@@ -867,12 +870,13 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 			r.ctx,
 			ptt.Options)
 		if err != nil {
-			errMsg = fmt.Sprintf("SyncOrchestrator: Creating source traverser failed for dir %s: %s", pt_src.Value, err)
+			syncErr := fmt.Errorf("SyncOrchestrator: Creating source traverser failed for dir %s: %w", pt_src.Value, err)
+			errMsg = syncErr.Error()
 			r.syncOrchestratorLog(common.LogError, errMsg)
 			r.writeSyncErrToChannel(ptt.Options.ErrorChannel, SyncOrchErrorInfo{
 				DirPath:           pt_src.Value,
 				DirName:           dir.(minimalStoredObject).RelativePath,
-				ErrorMsg:          errors.New(errMsg),
+				ErrorMsg:          syncErr,
 				TraverserLocation: cca.FromTo.From(),
 			})
 			r.reportSourceFailure()
@@ -886,12 +890,13 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 			r.ctx,
 			stt.Options)
 		if err != nil {
-			errMsg = fmt.Sprintf("SyncOrchestrator: Creating target traverser failed for dir %s: %s\n", st_src.Value, err)
+			syncErr := fmt.Errorf("SyncOrchestrator: Creating target traverser failed for dir %s: %w\n", st_src.Value, err)
+			errMsg = syncErr.Error()
 			r.syncOrchestratorLog(common.LogError, errMsg)
 			r.writeSyncErrToChannel(stt.Options.ErrorChannel, SyncOrchErrorInfo{
 				DirPath:           st_src.Value,
 				DirName:           dir.(minimalStoredObject).RelativePath,
-				ErrorMsg:          errors.New(errMsg),
+				ErrorMsg:          syncErr,
 				TraverserLocation: cca.FromTo.To(),
 			})
 			r.reportDestinationFailure()
@@ -910,12 +915,13 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 		}
 
 		if err != nil {
-			errMsg = fmt.Sprintf("SyncOrchestrator: primary traversal failed for dir %s : %s\n", pt_src.Value, err)
+			syncErr := fmt.Errorf("SyncOrchestrator: primary traversal failed for dir %s : %w\n", pt_src.Value, err)
+			errMsg = syncErr.Error()
 			r.syncOrchestratorLog(common.LogError, errMsg)
 			r.writeSyncErrToChannel(ptt.Options.ErrorChannel, SyncOrchErrorInfo{
 				DirPath:           pt_src.Value,
 				DirName:           dir.(minimalStoredObject).RelativePath,
-				ErrorMsg:          errors.New(errMsg),
+				ErrorMsg:          syncErr,
 				TraverserLocation: cca.FromTo.From(),
 			})
 			// Traversers count their own failures, except a root path they could not scan.
@@ -1000,7 +1006,8 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 			}
 
 			if err != nil {
-				errMsg = fmt.Sprintf("SyncOrchestrator: Secondary traversal failed for dir %s = %s\n", st_src.Value, err)
+				syncErr := fmt.Errorf("SyncOrchestrator: Secondary traversal failed for dir %s = %w\n", st_src.Value, err)
+				errMsg = syncErr.Error()
 				r.syncOrchestratorLog(common.LogError, errMsg)
 				// Only report unexpected errors (404s are normal for new files)
 				if IsDestinationNotFoundDuringSync(err) {
@@ -1009,7 +1016,7 @@ func (r *syncRun) runSyncOrchestrator(cca *SyncJob, enumerator *SyncEnumerator, 
 					r.writeSyncErrToChannel(stt.Options.ErrorChannel, SyncOrchErrorInfo{
 						DirPath:           st_src.Value,
 						DirName:           dir.(minimalStoredObject).RelativePath,
-						ErrorMsg:          errors.New(errMsg),
+						ErrorMsg:          syncErr,
 						TraverserLocation: cca.FromTo.To(),
 					})
 
