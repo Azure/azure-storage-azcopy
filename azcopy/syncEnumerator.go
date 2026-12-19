@@ -29,9 +29,10 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/file"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/fileerror"
 	"github.com/Azure/azure-storage-azcopy/v10/traverser"
-
+	"github.com/Azure/azure-storage-azcopy/v10/common/buildmode"
 	"github.com/Azure/azure-storage-azcopy/v10/common"
 )
 
@@ -165,6 +166,23 @@ func (s *syncExecutor) initSyncEnumerator(ctx context.Context, logLevel common.L
 	}
 	common.LogToJobLogWithPrefix(folderMessage, common.LogInfo)
 
+	sourceChangeValidation := true
+	if buildmode.IsMover && s.opts.fromTo.IsS2S() && s.opts.fromTo.From().IsFile() {
+		// Storage Mover for Azure Files -> Azure Files does snapshot-based transfers
+		// and files in snapshots are immutable. So we turn off source change validation for these cases.
+
+		source, err := s.opts.source.String()
+		if err != nil {
+			return nil, err
+		}
+		sourceURL, err := file.ParseURL(source)
+		if err != nil {
+			return nil, err
+		}
+
+		sourceChangeValidation = sourceURL.ShareSnapshot == ""
+	}
+
 	copyJobTemplate := &common.CopyJobPartOrderRequest{
 		JobID:               s.spt.jobID,
 		CommandString:       s.opts.commandString,
@@ -192,7 +210,7 @@ func (s *syncExecutor) initSyncEnumerator(ctx context.Context, logLevel common.L
 		PreserveInfo:                   s.opts.preserveInfo,
 		PreservePOSIXProperties:        s.opts.preservePosixProperties,
 		PosixPropertiesStyle:           s.opts.posixPropertiesStyle,
-		S2SSourceChangeValidation:      true,
+		S2SSourceChangeValidation:      sourceChangeValidation,
 		DestLengthValidation:           true,
 		S2SGetPropertiesInBackend:      true,
 		S2SInvalidMetadataHandleOption: common.EInvalidMetadataHandleOption.RenameIfInvalid(),
