@@ -246,6 +246,14 @@ func (s *syncExecutor) initSyncEnumerator(ctx context.Context, logLevel common.L
 		ScheduleTransfer:    transferScheduler.ScheduleSyncRemoveSetPropertiesTransfer,
 		OrchestratorOptions: s.opts.orchestratorOptions,
 	}
+	preserveHNSContainerRootACL := false
+	if s.opts.fromTo.From() == common.ELocation.BlobFS() && s.opts.preservePermissions.IsTruthy() {
+		level, err := DetermineLocationLevel(s.opts.source.Value, s.opts.fromTo.From(), true)
+		if err != nil {
+			return nil, fmt.Errorf("cannot determine HNS source container root: %w", err)
+		}
+		preserveHNSContainerRootACL = level == ELocationLevel.Container()
+	}
 	sourceFirst := s.opts.fromTo.IsUpload() || s.opts.useSyncOrchestrator
 
 	var comparator traverser.ObjectProcessor
@@ -262,6 +270,20 @@ func (s *syncExecutor) initSyncEnumerator(ctx context.Context, logLevel common.L
 		comparator = traverser.NewSyncDestinationComparator(indexer, transferScheduler.ScheduleSyncRemoveSetPropertiesTransfer,
 			deleteScheduler, s.opts.compareHash, s.opts.preserveInfo, s.opts.mirrorMode,
 			s.opts.deleteDestination, s.spt.incNotTransferred, s.opts.orchestratorOptions).ProcessIfNecessary
+		if preserveHNSContainerRootACL && !s.opts.mirrorMode {
+			// Container-root timestamps are synthetic and therefore we can't compare timestamps to determine whether to transfer properties (which we already don't do in mirror mode);
+			// use unconditional comparison only for the root folder itself
+			rootComparator := traverser.NewSyncDestinationComparator(indexer, transferScheduler.ScheduleSyncRemoveSetPropertiesTransfer,
+				deleteScheduler, s.opts.compareHash, s.opts.preserveInfo, true,
+				s.opts.deleteDestination, s.spt.incNotTransferred, s.opts.orchestratorOptions)
+			normalComparator := comparator
+			comparator = func(object traverser.StoredObject) error {
+				if object.IsSourceRootFolder() {
+					return rootComparator.ProcessIfNecessary(object)
+				}
+				return normalComparator(object)
+			}
+		}
 		finalize = func() error {
 			// schedule every local file that doesn't exist at the destination
 			err = indexer.Traverse(transferScheduler.ScheduleSyncRemoveSetPropertiesTransfer, filters)
@@ -284,6 +306,19 @@ func (s *syncExecutor) initSyncEnumerator(ctx context.Context, logLevel common.L
 		// then the source is scanned and filtered based on what the destination contains
 		comparator = traverser.NewSyncSourceComparator(indexer, transferScheduler.ScheduleSyncRemoveSetPropertiesTransfer,
 			s.opts.compareHash, s.opts.preserveInfo, s.opts.mirrorMode, s.spt.incNotTransferred).ProcessIfNecessary
+		if preserveHNSContainerRootACL && !s.opts.mirrorMode {
+			// Container-root timestamps are synthetic and therefore we can't compare timestamps to determine whether to transfer properties (which we already don't do in mirror mode);
+			// use unconditional comparison only for the root folder itself
+			rootComparator := traverser.NewSyncSourceComparator(indexer, transferScheduler.ScheduleSyncRemoveSetPropertiesTransfer,
+				s.opts.compareHash, s.opts.preserveInfo, true, s.spt.incNotTransferred)
+			normalComparator := comparator
+			comparator = func(object traverser.StoredObject) error {
+				if object.IsSourceRootFolder() {
+					return rootComparator.ProcessIfNecessary(object)
+				}
+				return normalComparator(object)
+			}
+		}
 
 		finalize = func() error {
 			err = indexer.Traverse(deleteScheduler, nil)
