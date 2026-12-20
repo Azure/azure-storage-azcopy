@@ -177,6 +177,7 @@ func (raw rawSyncCmdArgs) toOptions(cmd *cobra.Command) (opts azcopy.SyncOptions
 }
 
 type cliSyncHandler struct {
+	storageMover storageMoverNudge
 }
 
 func (c cliSyncHandler) OnStart(ctx azcopy.JobContext) {
@@ -247,7 +248,7 @@ func (c cliSyncHandler) OnComplete(result azcopy.SyncResult) {
 			common.PanicIfErr(err)
 			return string(jsonOutput)
 		} else {
-			return azcopy.GetSyncResult(result, false)
+			return azcopy.GetSyncResult(result, false) + c.storageMover.summarySuffix(result.TotalBytesTransferred, OutputLevel)
 		}
 	}, exitCode)
 }
@@ -309,6 +310,7 @@ func init() {
 			if opts, err = raw.toOptions(cmd); err != nil {
 				glcm.Error("error parsing the input given by the user. Failed with error " + err.Error() + getErrorCodeUrl(err))
 			}
+			opts.Handler = cliSyncHandler{storageMover: newStorageMoverNudge(cmd, userFromTo, raw.dryrun)}
 
 			if OutputLevel == EOutputVerbosity.Quiet() || OutputLevel == EOutputVerbosity.Essential() {
 				if opts.DeleteDestination == common.EDeleteDestination.Prompt() {

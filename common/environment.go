@@ -92,6 +92,7 @@ var VisibleEnvironmentVariables = []EnvironmentVariable{
 	EEnvironmentVariable.DisableSyslog(),
 	EEnvironmentVariable.MimeMapping(),
 	EEnvironmentVariable.DownloadToTempPath(),
+	EEnvironmentVariable.StorageMoverNudge(),
 }
 
 var EEnvironmentVariable = EnvironmentVariable{}
@@ -260,6 +261,16 @@ func (EnvironmentVariable) AutoTuneToCpu() EnvironmentVariable {
 	return EnvironmentVariable{
 		Name:        "AZCOPY_TUNE_TO_CPU",
 		Description: "Set to false to prevent AzCopy from taking CPU usage into account when auto-tuning its concurrency level (e.g. in the benchmark command).",
+	}
+}
+
+// StorageMoverNudge controls the note, shown after jobs that move more than 1 TB in a scenario Azure Storage Mover also
+// covers, that points users at Storage Mover's fully managed migration experience.
+func (EnvironmentVariable) StorageMoverNudge() EnvironmentVariable {
+	return EnvironmentVariable{
+		Name:         "AZCOPY_STORAGE_MOVER_NUDGE",
+		DefaultValue: "true",
+		Description:  "Set to 'false' to hide the note, shown after copy and sync jobs that move more than 1 TB in a scenario Azure Storage Mover also supports, about Storage Mover's fully managed migration experience.",
 	}
 }
 
