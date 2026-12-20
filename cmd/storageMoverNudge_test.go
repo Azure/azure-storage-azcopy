@@ -78,13 +78,24 @@ func TestEvaluateStorageMoverOpportunity(t *testing.T) {
 		{
 			name:         "covered pair, compatible flags only",
 			fromTo:       common.EFromTo.LocalBlob(),
-			setFlags:     []string{"recursive", "put-md5", "dry-run"},
+			setFlags:     []string{"recursive", "put-md5"},
 			wantEligible: true,
 		},
 		{
 			name:         "covered pair S3 to Blob",
 			fromTo:       common.EFromTo.S3Blob(),
 			wantEligible: true,
+		},
+		{
+			name:         "covered pair Blob to Blob",
+			fromTo:       common.EFromTo.BlobBlob(),
+			wantEligible: true,
+		},
+		{
+			name:         "preview-only pair (Google Cloud Storage)",
+			fromTo:       common.EFromTo.GCPBlob(),
+			wantEligible: false,
+			wantReason:   "pair-not-covered:GCPBlob",
 		},
 		{
 			name:         "covered pair, incompatible flag",
@@ -128,4 +139,31 @@ func TestIncompatibleFlagsUsed(t *testing.T) {
 	// An azcopy-only flag changed -> reported.
 	cmd = newNudgeTestCmd(t, "recursive", "blob-type")
 	a.Equal([]string{"blob-type"}, incompatibleFlagsUsed(cmd))
+}
+
+func TestStorageMoverNudgeSummarySuffix(t *testing.T) {
+	a := assert.New(t)
+	eligible := storageMoverNudge{eligible: true}
+
+	note := eligible.summarySuffix(2_345_000_000_000, EOutputVerbosity.Default())
+	a.Contains(note, "This job moved 2.3 TB.")
+	a.Contains(note, storageMoverNudgeLink)
+	a.Contains(note, "AZCOPY_STORAGE_MOVER_NUDGE=false")
+
+	a.Empty(eligible.summarySuffix(storageMoverNudgeMinBytes, EOutputVerbosity.Default()), "1 TB or less")
+	a.Empty(eligible.summarySuffix(2_000_000_000_000, EOutputVerbosity.Essential()))
+	a.Empty(eligible.summarySuffix(2_000_000_000_000, EOutputVerbosity.Quiet()))
+	a.Empty(storageMoverNudge{}.summarySuffix(2_000_000_000_000, EOutputVerbosity.Default()), "not eligible")
+}
+
+func TestNewStorageMoverNudge(t *testing.T) {
+	a := assert.New(t)
+	cmd := newNudgeTestCmd(t, "recursive")
+
+	a.True(newStorageMoverNudge(cmd, common.EFromTo.LocalBlob(), false).eligible, "on by default")
+	a.False(newStorageMoverNudge(cmd, common.EFromTo.LocalBlob(), true).eligible, "dry run")
+	a.False(newStorageMoverNudge(cmd, common.EFromTo.BlobLocal(), false).eligible, "uncovered pair")
+
+	t.Setenv(common.EEnvironmentVariable.StorageMoverNudge().Name, "false")
+	a.False(newStorageMoverNudge(cmd, common.EFromTo.LocalBlob(), false).eligible, "opted out")
 }

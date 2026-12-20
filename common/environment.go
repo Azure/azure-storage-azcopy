@@ -264,13 +264,13 @@ func (EnvironmentVariable) AutoTuneToCpu() EnvironmentVariable {
 	}
 }
 
-// StorageMoverNudge (POC) gates an informational note that points users at Azure
-// Storage Mover for migration scenarios that Storage Mover also covers.
+// StorageMoverNudge controls the note, shown after jobs that move more than 1 TB in a scenario Azure Storage Mover also
+// covers, that points users at Storage Mover's fully managed migration experience.
 func (EnvironmentVariable) StorageMoverNudge() EnvironmentVariable {
 	return EnvironmentVariable{
 		Name:         "AZCOPY_STORAGE_MOVER_NUDGE",
-		DefaultValue: "false",
-		Description:  "Set to 'true' to show an informational note suggesting Azure Storage Mover for fully managed migration when the source/destination pair and flags are covered by Storage Mover.",
+		DefaultValue: "true",
+		Description:  "Set to 'false' to hide the note, shown after copy and sync jobs that move more than 1 TB in a scenario Azure Storage Mover also supports, about Storage Mover's fully managed migration experience.",
 	}
 }
 

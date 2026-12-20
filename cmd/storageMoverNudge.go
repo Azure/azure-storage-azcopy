@@ -20,29 +20,8 @@
 
 package cmd
 
-// -----------------------------------------------------------------------------
-//
-// Goal (GTM experiment): when a customer runs `azcopy copy` for a migration
-// scenario that Azure Storage Mover *also* covers, surface a one-line, dismissible
-// note pointing them at Storage Mover's fully-managed migration experience.
-//
-// The two questions this POC answers:
-//   1. Is the chosen source -> target pair covered by Storage Mover?
-//        -> answered by storageMoverCoverage[fromTo]   (the FromTo enum azcopy
-//           already infers from the user's arguments).
-//   2. Are all the flags the customer used exposed in Storage Mover?
-//        -> answered by walking cmd.Flags().Visit (only *changed* flags) and
-//           checking each against storageMoverCompatibleFlags. If the user relies
-//           on any azcopy-only behaviour, we stay silent so we never suggest a
-//           tool that can't reproduce their command.
-//
-// This is intentionally additive and side-effect free: it only ever emits an
-// informational line, and only when explicitly enabled via the
-// AZCOPY_STORAGE_MOVER_NUDGE=true environment variable, so the experiment can be
-// rolled out / rolled back without touching transfer behaviour.
-// -----------------------------------------------------------------------------
-
 import (
+	"fmt"
 	"strings"
 
 	"github.com/Azure/azure-storage-azcopy/v10/common"
@@ -50,85 +29,102 @@ import (
 	"github.com/spf13/pflag"
 )
 
-// storageMoverLearnLink is the Learn doc comparing AzCopy and Storage Mover.
-// TODO(POC): replace with the final, tracked GTM link before any real rollout.
-const storageMoverLearnLink = "https://learn.microsoft.com/azure/storage-mover/" // #nudge-link
-
-// storageMoverCoverage maps azcopy source->target combinations onto the migration
-// paths Azure Storage Mover supports today. Keep this list conservative: only
-// pairs Storage Mover can genuinely complete should be present, otherwise the
-// nudge becomes noise.
+// storageMoverNudge tells users who move a lot of data in a scenario Azure Storage Mover also covers that Storage
+// Mover offers a fully managed migration experience. It mirrors the Storage Mover note on the AzCopy Learn page,
+// which recommends Storage Mover for migrations of more than 1 TB.
 //
-// Storage Mover supported paths (mapped to azcopy FromTo):
-//   - on-prem/agent source -> Azure Blob container  => Local* and S3 sources to Blob
-//   - on-prem/agent source -> Azure Files (SMB)      => Local source to File
-//   - on-prem/agent source -> Azure Files (NFS)      => Local source to FileNFS
-//
-// NOTE / known POC limitation: azcopy represents any local filesystem (including
-// a mounted SMB or NFS share) as ELocation.Local(), so it cannot by itself tell
-// an SMB mount from an NFS mount the way the Storage Mover agent can. For the POC
-// we treat local-source uploads to Azure storage as "potentially covered".
-var storageMoverCoverage = map[common.FromTo]bool{
-	common.EFromTo.LocalBlob():    true, // upload to Blob container
-	common.EFromTo.LocalFile():    true, // upload to Azure Files (SMB)
-	common.EFromTo.LocalFileNFS(): true, // upload to Azure Files (NFS)
-	common.EFromTo.S3Blob():       true, // Amazon S3 -> Blob container
+// The note is shown after the job summary only when all of these hold:
+//   - the source/destination pair is one Storage Mover supports (storageMoverCoverage);
+//   - every flag the user set is one Storage Mover can honour, or doesn't change what is moved
+//     (storageMoverCompatibleFlags), so we never suggest a tool that can't reproduce the command;
+//   - the job moved more than storageMoverNudgeMinBytes;
+//   - output is text at the default output level;
+//   - AZCOPY_STORAGE_MOVER_NUDGE isn't set to false.
+type storageMoverNudge struct {
+	eligible bool
 }
 
-// storageMoverCompatibleFlags is the set of azcopy flags whose intent Storage
-// Mover can reproduce (or which are migration-neutral, e.g. output/logging knobs
-// that don't change *what* gets moved). If the user changed any flag NOT in this
-// set, we assume their command depends on azcopy-specific behaviour that Storage
-// Mover does not expose, and we suppress the nudge.
+const (
+	storageMoverNudgeLink = "https://aka.ms/migratemydata"
+
+	// storageMoverNudgeMinBytes is 1 TB, the size above which the Learn page recommends Storage Mover.
+	storageMoverNudgeMinBytes = 1_000_000_000_000
+)
+
+// storageMoverCoverage lists the AzCopy source/destination pairs whose Storage Mover equivalent is generally
+// available (https://learn.microsoft.com/azure/storage-mover/service-overview#supported-sources-and-targets).
+// Preview-only paths (Google Cloud Storage, Azure Files to Azure Files) are left out.
 //
-// This deliberately errs on the side of silence: it is far better to miss a
-// genuine opportunity than to suggest Storage Mover for a command it cannot honour.
+// AzCopy represents any local path as Local, including a mounted SMB or NFS share, which is what a Storage Mover
+// agent migrates, so local uploads to Blob Storage and Azure Files count as covered.
+var storageMoverCoverage = map[common.FromTo]bool{
+	common.EFromTo.LocalBlob():    true, // SMB or NFS share to a blob container
+	common.EFromTo.LocalBlobFS():  true, // SMB or NFS share to an HNS (ADLS Gen2) container
+	common.EFromTo.LocalFile():    true, // SMB share to an SMB Azure file share
+	common.EFromTo.LocalFileNFS(): true, // NFS share to an NFS Azure file share
+	common.EFromTo.S3Blob():       true, // Amazon S3 to a blob container
+	common.EFromTo.BlobBlob():     true, // blob container to blob container, across accounts, subscriptions or tenants
+	common.EFromTo.BlobFSBlobFS(): true,
+	common.EFromTo.BlobBlobFS():   true,
+	common.EFromTo.BlobFSBlob():   true,
+}
+
+// storageMoverCompatibleFlags are the flags whose intent Storage Mover can reproduce, plus flags that only affect
+// output, logging or performance rather than which data lands at the destination. Any other flag suppresses the
+// nudge: missing an opportunity is better than suggesting a tool that can't honour the command.
 var storageMoverCompatibleFlags = map[string]bool{
-	// Core migration semantics Storage Mover supports.
-	"recursive":                true, // Storage Mover always migrates the subtree
-	"from-to":                  true, // just disambiguates the pair we already vetted
-	"overwrite":                true, // Storage Mover has mirror/merge overwrite modes
-	"put-md5":                  true, // integrity validation
+	// Migration semantics Storage Mover supports.
+	"recursive":                true, // Storage Mover always migrates the whole folder tree
+	"from-to":                  true, // only disambiguates the pair, which is already checked
+	"overwrite":                true, // Storage Mover has merge and mirror copy modes
+	"delete-destination":       true, // sync: the mirror copy mode
+	"put-md5":                  true,
 	"check-md5":                true,
-	"preserve-info":            true, // metadata/timestamp preservation
+	"preserve-info":            true, // timestamps and attributes
 	"preserve-smb-info":        true,
-	"preserve-permissions":     true, // ACL preservation
+	"preserve-permissions":     true, // ACLs
 	"preserve-smb-permissions": true,
 
-	// Migration-neutral knobs: they affect logging / presentation / throughput,
-	// not which files land at the destination, so they don't disqualify a nudge.
-	"output-type":  true,
-	"output-level": true,
-	"log-level":    true,
-	"cap-mbps":     true,
-	"dry-run":      true,
+	// Output, logging and performance only.
+	"output-type":                true,
+	"output-level":               true,
+	"log-level":                  true,
+	"cap-mbps":                   true,
+	"block-size-mb":              true,
+	"put-blob-size-mb":           true,
+	"skip-version-check":         true,
+	"check-version":              true,
+	"disable-telemetry":          true,
+	"trusted-microsoft-suffixes": true,
 }
 
-func maybeSuggestStorageMover(cmd *cobra.Command, fromTo common.FromTo) {
-	if !storageMoverNudgeEnabled() {
-		return
+// newStorageMoverNudge decides, before the job starts, whether the job is a candidate for the nudge. Dry runs aren't.
+func newStorageMoverNudge(cmd *cobra.Command, fromTo common.FromTo, dryRun bool) storageMoverNudge {
+	if dryRun || !storageMoverNudgeEnabled() {
+		return storageMoverNudge{}
 	}
-
 	eligible, reason := evaluateStorageMoverOpportunity(cmd, fromTo)
-	if !eligible {
-		// Surface the reason only in the (verbose) log so we can measure the
-		// funnel during the POC without spamming the user's console.
-		common.GetLifecycleMgr().Info("[storage-mover-nudge] not shown: " + reason)
-		return
+	if !eligible && common.AzcopyCurrentJobLogger != nil {
+		common.AzcopyCurrentJobLogger.Log(common.LogDebug, "Storage Mover note not applicable: "+reason)
 	}
+	return storageMoverNudge{eligible: eligible}
+}
 
-	common.GetLifecycleMgr().Info(storageMoverNudgeMessage())
+// summarySuffix returns the note to append to the text job summary, or "" when it doesn't apply.
+func (n storageMoverNudge) summarySuffix(bytesTransferred uint64, level OutputVerbosity) string {
+	if !n.eligible || bytesTransferred <= storageMoverNudgeMinBytes || level != EOutputVerbosity.Default() {
+		return ""
+	}
+	return "\n" + storageMoverNudgeMessage(bytesTransferred) + "\n"
 }
 
 func evaluateStorageMoverOpportunity(cmd *cobra.Command, fromTo common.FromTo) (eligible bool, reason string) {
 	if !storageMoverCoverage[fromTo] {
 		return false, "pair-not-covered:" + fromTo.String()
 	}
-
 	if incompatible := incompatibleFlagsUsed(cmd); len(incompatible) > 0 {
 		return false, "incompatible-flags:" + strings.Join(incompatible, ",")
 	}
-
 	return true, ""
 }
 
@@ -144,10 +140,12 @@ func incompatibleFlagsUsed(cmd *cobra.Command) []string {
 
 func storageMoverNudgeEnabled() bool {
 	v := strings.TrimSpace(common.GetEnvironmentVariable(common.EEnvironmentVariable.StorageMoverNudge()))
-	return strings.EqualFold(v, "true") || v == "1"
+	return !(strings.EqualFold(v, "false") || v == "0")
 }
 
-func storageMoverNudgeMessage() string {
-	return "Tip: You can now use Azure Storage Mover for a fully managed migration " +
-		"experience to move this data. Learn more: " + storageMoverLearnLink
+func storageMoverNudgeMessage(bytesTransferred uint64) string {
+	return fmt.Sprintf("INFO: This job moved %.1f TB. For migrations of more than 1 TB, Azure Storage Mover provides a "+
+		"fully managed experience with planning, scheduling, incremental copies and monitoring: %s\n"+
+		"INFO: To hide this note, set %s=false.",
+		float64(bytesTransferred)/storageMoverNudgeMinBytes, storageMoverNudgeLink, common.EEnvironmentVariable.StorageMoverNudge().Name)
 }

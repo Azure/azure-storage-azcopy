@@ -1284,6 +1284,7 @@ func isStdinPipeIn() (bool, error) {
 var cpCmd *cobra.Command
 
 type cliCopyHandler struct {
+	storageMover storageMoverNudge
 }
 
 func (c cliCopyHandler) OnStart(ctx azcopy.JobContext) {
@@ -1317,7 +1318,7 @@ func (c cliCopyHandler) OnComplete(result azcopy.CopyResult) {
 			common.PanicIfErr(err)
 			return string(jsonOutput)
 		} else {
-			return azcopy.GetCopyResult(result, false)
+			return azcopy.GetCopyResult(result, false) + c.storageMover.summarySuffix(result.TotalBytesTransferred, OutputLevel)
 		}
 	}
 
@@ -1387,10 +1388,6 @@ func init() {
 				glcm.Error("failed to parse --from-to user input due to error: " + err.Error())
 			}
 
-			// POC: surface an Azure Storage Mover awareness note for migration
-			// scenarios Storage Mover also covers (opt-in via AZCOPY_STORAGE_MOVER_NUDGE).
-			maybeSuggestStorageMover(cmd, userFromTo)
-
 			if azcopy.AreBothLocationsNFSAware(userFromTo) {
 				if (raw.preserveSMBInfo && runtime.GOOS == "linux") || raw.preserveSMBPermissions {
 					glcm.Error(InvalidFlagsForNFSMsg)
@@ -1430,6 +1427,7 @@ func init() {
 			if opts, err = raw.toCopyOptions(cmd); err != nil {
 				glcm.Error("error parsing the input given by the user. Failed with error " + err.Error() + getErrorCodeUrl(err))
 			}
+			opts.Handler = cliCopyHandler{storageMover: newStorageMoverNudge(cmd, userFromTo, raw.dryrun)}
 			// Create a context that can be canceled by Ctrl-C
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
