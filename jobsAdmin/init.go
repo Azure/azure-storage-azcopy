@@ -146,7 +146,7 @@ func(order common.CopyJobPartOrderRequest) (response common.CopyJobPartOrderResp
 	if planOnly != nil {
 		planErr = createErr
 		if planErr == nil && planOnly.OnPartCreated != nil {
-			planErr = planOnly.OnPartCreated(order.Transfers)
+			planErr = planOnly.OnPartCreated(order.PartNum, order.Transfers)
 		}
 		if planErr == nil {
 			planErr = context.Cause(planOnly.Context)
