@@ -605,8 +605,12 @@ func (r *syncRun) syncOrchestratorHandler(cca *SyncJob, enumerator *SyncEnumerat
 	// passed to azcopy as the single cca.useStreamingMergeJoin flag. This makes it easy to confirm
 	// the gating in production logs.
 	if useStreamingMergeJoin(cca) {
+		nameOrder := "UTF-16 ordinal"
+		if cca.FromTo == common.EFromTo.BlobFSBlobFS() {
+			nameOrder = "UTF-8, slash-lowest"
+		}
 		r.syncOrchestratorLog(common.LogInfo, fmt.Sprintf(
-			"Streaming merge-join ENABLED (mover flag) for %s->%s", cca.FromTo.From(), cca.FromTo.To()), true)
+			"Streaming merge-join ENABLED (mover flag) for %s->%s; name ordering: %s", cca.FromTo.From(), cca.FromTo.To(), nameOrder), true)
 
 		// Flat sync needs only the root crawl task; its range scheduler controls concurrency.
 		// Directory-based merge-join uses MOVER_SYNC_MJ_TRAV instead of the indexMap setting.
