@@ -50,12 +50,17 @@ type SyncOptions struct {
 	// ErrorChannel is required in Mover builds and optional otherwise. It receives enumeration errors.
 	// Sends wait for the reader, so it must be drained to avoid blocking.
 	// The Azure CLI has no reader, so the channel is set to nil by default.
-	ErrorChannel   chan<- traverser.TraverserErrorItemInfo
-	BlobType       common.BlobType
-	BlockBlobTier  common.BlockBlobTier
-	BackupMode     bool
-	PreserveOwner  *bool
-	RetainJobState bool
+	ErrorChannel chan<- traverser.TraverserErrorItemInfo
+	// BeforeFinalPart, if set, runs before the final job part is dispatched.
+	// If it returns an error, the final part is not dispatched, so the job
+	// cannot complete. A caller that decides from ErrorChannel whether a job
+	// may complete uses it to wait until it has handled every error sent.
+	BeforeFinalPart func() error
+	BlobType        common.BlobType
+	BlockBlobTier   common.BlockBlobTier
+	BackupMode      bool
+	PreserveOwner   *bool
+	RetainJobState  bool
 
 	FromTo                  common.FromTo
 	Recursive               *bool // Default true
