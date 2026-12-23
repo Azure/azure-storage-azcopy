@@ -858,21 +858,46 @@ func isRetryableArrowReadError(err error) bool {
 }
 
 // fetch must create a fresh pager at the same marker: SDK pagers cache failed fetches permanently.
-// Arrow read retries are bounded in both profiles; extended 503 retries remain high-perf-only.
+// Arrow read retries are bounded in both profiles; high-perf page fetches have a 30-minute budget.
 func listBlobsWithRetry[T any](ctx context.Context, fetch func(context.Context) (T, error)) (T, error) {
 	const maxArrowReadRetries = 5
+	const pageRetryBudget = 30 * time.Minute
+	pageCtx := ctx
+	if buildmode.HighPerf() {
+		var cancel context.CancelFunc
+		pageCtx, cancel = context.WithTimeout(ctx, pageRetryBudget)
+		defer cancel()
+	}
+	started := time.Now()
+	attempt := 0
+	var lastHTTPResponse *http.Response
+	contextError := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := pageCtx.Err(); err != nil {
+			WarnStdoutAndScanningLog(fmt.Sprintf("[ListBlobsFailure] reason=page-retry-budget-exhausted budget=%s elapsed=%s attempts=%d %s; returning page error",
+				pageRetryBudget, time.Since(started), attempt, listBlobsResponseDiagnostics(lastHTTPResponse)))
+			return fmt.Errorf("listing page retry budget exhausted after %s: %w", pageRetryBudget, err)
+		}
+		return nil
+	}
 	var zero T
 	arrowReadRetries := 0
 	backoff := 2 * time.Second
-	for attempt := 1; ; attempt++ {
-		if err := ctx.Err(); err != nil {
+	for {
+		if err := contextError(); err != nil {
 			return zero, err
 		}
+		attempt++
 		// Capture headers even when the SDK fails while decoding a successful response body.
 		var httpResponse *http.Response
-		response, err := fetch(policy.WithCaptureResponse(ctx, &httpResponse))
-		if ctx.Err() != nil {
-			return zero, ctx.Err()
+		response, err := fetch(policy.WithCaptureResponse(pageCtx, &httpResponse))
+		if httpResponse != nil {
+			lastHTTPResponse = httpResponse
+		}
+		if ctxErr := contextError(); ctxErr != nil {
+			return zero, ctxErr
 		}
 		var responseErr *azcore.ResponseError
 		reason := "status=503"
@@ -896,9 +921,9 @@ func listBlobsWithRetry[T any](ctx context.Context, fetch func(context.Context) 
 			reason, attempt, delay, listBlobsResponseDiagnostics(httpResponse)))
 		timer := time.NewTimer(delay)
 		select {
-		case <-ctx.Done():
+		case <-pageCtx.Done():
 			timer.Stop()
-			return zero, ctx.Err()
+			return zero, contextError()
 		case <-timer.C:
 		}
 		backoff = min(2*backoff, time.Minute)

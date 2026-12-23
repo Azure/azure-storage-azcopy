@@ -938,6 +938,101 @@ func TestListBlobsArrowReadRetryPolicy(t *testing.T) {
 	})
 }
 
+func TestListBlobsPageRetryBudget(t *testing.T) {
+	if !buildmode.HighPerf() {
+		t.Run("standard profile unchanged", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				value, err := listBlobsWithRetry(context.Background(), func(ctx context.Context) (int, error) {
+					_, hasDeadline := ctx.Deadline()
+					require.False(t, hasDeadline)
+					time.Sleep(31 * time.Minute)
+					return 1, nil
+				})
+				require.NoError(t, err)
+				require.Equal(t, 1, value)
+			})
+		})
+		return
+	}
+	t.Run("sustained 503 stops during backoff", func(t *testing.T) {
+		logger := captureCrawlLogs(t)
+		synctest.Test(t, func(t *testing.T) {
+			started := time.Now()
+			calls := 0
+			value, err := listBlobsWithRetry(context.Background(), func(context.Context) (int, error) {
+				calls++
+				return 123, &azcore.ResponseError{StatusCode: http.StatusServiceUnavailable}
+			})
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorContains(t, err, "listing page retry budget exhausted")
+			require.Zero(t, value, "an exhausted page must not return partial results")
+			require.Equal(t, 30*time.Minute, time.Since(started))
+			require.Greater(t, calls, 1)
+			require.Contains(t, logger.text(), "reason=page-retry-budget-exhausted budget=30m0s")
+			require.Contains(t, logger.text(), fmt.Sprintf("attempts=%d", calls))
+		})
+	})
+	t.Run("request time and in-flight retry share budget", func(t *testing.T) {
+		captureCrawlLogs(t)
+		synctest.Test(t, func(t *testing.T) {
+			started := time.Now()
+			parent := context.Background()
+			calls := 0
+			_, err := listBlobsWithRetry(parent, func(ctx context.Context) (int, error) {
+				calls++
+				if calls == 1 {
+					time.Sleep(29 * time.Minute)
+					return 0, &azcore.ResponseError{StatusCode: http.StatusServiceUnavailable}
+				}
+				<-ctx.Done()
+				return 0, ctx.Err()
+			})
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorContains(t, err, "listing page retry budget exhausted")
+			require.Equal(t, 30*time.Minute, time.Since(started))
+			require.Equal(t, 2, calls)
+			require.NoError(t, parent.Err())
+		})
+	})
+	t.Run("successful pages each get a fresh budget", func(t *testing.T) {
+		logger := captureCrawlLogs(t)
+		synctest.Test(t, func(t *testing.T) {
+			started := time.Now()
+			for page := 1; page <= 2; page++ {
+				calls := 0
+				value, err := listBlobsWithRetry(context.Background(), func(context.Context) (int, error) {
+					calls++
+					if calls == 1 {
+						time.Sleep(20 * time.Minute)
+						return 0, &azcore.ResponseError{StatusCode: http.StatusServiceUnavailable}
+					}
+					return page, nil
+				})
+				require.NoError(t, err)
+				require.Equal(t, page, value)
+				require.Equal(t, 2, calls)
+			}
+			require.Greater(t, time.Since(started), 40*time.Minute)
+			require.NotContains(t, logger.text(), "page-retry-budget-exhausted")
+		})
+	})
+	t.Run("parent cancellation wins", func(t *testing.T) {
+		logger := captureCrawlLogs(t)
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			time.AfterFunc(10*time.Second, cancel)
+			started := time.Now()
+			_, err := listBlobsWithRetry(ctx, func(context.Context) (int, error) {
+				return 0, &azcore.ResponseError{StatusCode: http.StatusServiceUnavailable}
+			})
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, 10*time.Second, time.Since(started))
+			require.NotContains(t, logger.text(), "page-retry-budget-exhausted")
+		})
+	})
+}
+
 func TestListBlobsRetryStopsOnOtherErrors(t *testing.T) {
 	for _, status := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests, http.StatusInternalServerError} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
