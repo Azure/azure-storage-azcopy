@@ -165,7 +165,7 @@ func (s *JobsListSuite) Scenario_JobsListWithStatus(svm *ScenarioVariationManage
 			Verb: AzCopyVerbCopy,
 			Targets: []ResourceManager{
 				srcObj,
-				CreateAzCopyTarget(dstObj, EExplicitCredentialType.PublicAuth(), svm, CreateAzCopyTargetOptions{}),
+				CreateAzCopyTarget(dstObj, EExplicitCredentialType.Ignore(), svm, CreateAzCopyTargetOptions{}),
 			},
 			Flags: CopyFlags{
 				CopySyncCommonFlags: CopySyncCommonFlags{

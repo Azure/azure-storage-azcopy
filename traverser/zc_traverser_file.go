@@ -240,8 +240,10 @@ func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor ObjectPro
 	checkAllDots := func(path string) bool {
 		return path != "" && strings.Trim(path, ".") == ""
 	}
-	// if not pointing to a share, check if we are pointing to a single file
-	if !UseSyncOrchestrator && targetURLParts.DirectoryOrFilePath != "" {
+	// if not pointing to a share, check if we are pointing to a single file.
+	// Only mover builds route single files through directory-level orchestration; every other build
+	// (including plain smslidingwindow builds) keeps the nominal single-file detection.
+	if (!buildmode.IsMover || !UseSyncOrchestrator) && targetURLParts.DirectoryOrFilePath != "" {
 		if invalidBlobOrWindowsName(targetURLParts.DirectoryOrFilePath) {
 			countScanErrorAndSendToErrorChannel(t.ctx, t.errorChannel, t.incrementEnumerationFailure, ErrorAzFileInfo{
 				FilePath: targetURLParts.DirectoryOrFilePath,
@@ -703,7 +705,9 @@ func NewFileTraverser(rawURL string, serviceClient *service.Client, ctx context.
 		t.scanPacer = common.GetShareScanPacer(rawURL)
 	}
 
-	t.skipRootProperties = UseSyncOrchestrator && !t.recursive
+	// Only mover builds skip the root properties on non-recursive traversal. Non-mover builds keep
+	// emitting the root; the sync orchestrator's self-entry handling prevents it from re-enqueueing.
+	t.skipRootProperties = buildmode.IsMover && UseSyncOrchestrator && !t.recursive
 
 	// Set this to true if we are using SyncOrchestrator and getProperties is true
 	// We are disabling it for NFS copy as it needs few properties like LinkCount, FileID
