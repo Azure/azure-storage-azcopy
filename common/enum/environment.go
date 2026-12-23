@@ -1,6 +1,7 @@
 package enum
 
 import (
+	"fmt"
 	"iter"
 	"os"
 	"path/filepath"
@@ -173,6 +174,32 @@ func (eEnvironmentVariable) MoverSyncMergeJoinTraversers() EnvironmentVariable {
 	}
 }
 
+const (
+	// FlatListRangeBoundaries contains ordered ASCII split points; unbounded tails cover all other names.
+	FlatListRangeBoundaries = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	// MinFlatListParallelism selects one unbounded serial listing.
+	MinFlatListParallelism = 1
+	// MaxFlatListParallelism allows one task per range, including the final unbounded range.
+	MaxFlatListParallelism = len(FlatListRangeBoundaries) + 1
+)
+
+func (eEnvironmentVariable) MoverFlatListParallelism() EnvironmentVariable {
+	return EnvironmentVariable{
+		Name:            "MOVER_FLAT_LIST_PARALLELISM",
+		DefaultValue:    "16",
+		Description:     fmt.Sprintf("Eligible FNS flat listing: maximum concurrent range tasks. Defaults to 16; integer from %d to %d. Set %d for serial listing; higher values process %d static ranges with bounded concurrency.", MinFlatListParallelism, MaxFlatListParallelism, MinFlatListParallelism, MaxFlatListParallelism),
+		DeveloperOption: true,
+	}
+}
+
+func (eEnvironmentVariable) HighPerfMaxQueuedDirs() EnvironmentVariable {
+	return EnvironmentVariable{
+		Name:            "MOVER_HIGH_PERF_MAX_QUEUED_DIRS",
+		Description:     "High-perf Blob parallel enumeration (including copy) and streaming merge-join: queued-directory threshold above which the crawler begins shedding workers. Positive integer; defaults to 50000000. Not a hard queue or memory cap. Ignored outside high-perf mode.",
+		DeveloperOption: true,
+	}
+}
+
 const azCopyConcurrentScan = "AZCOPY_CONCURRENT_SCAN"
 
 func (eEnvironmentVariable) EnumerationPoolSize() EnvironmentVariable {
@@ -333,7 +360,7 @@ func (eEnvironmentVariable) GoogleCloudProject() EnvironmentVariable {
 func (eEnvironmentVariable) DefaultServiceApiVersion() EnvironmentVariable {
 	return EnvironmentVariable{
 		Name:         "AZCOPY_DEFAULT_SERVICE_API_VERSION",
-		DefaultValue: "2025-05-05",
+		DefaultValue: "2025-07-05",
 		Description:  "Overrides the service API version so that AzCopy could accommodate custom environments such as Azure Stack.",
 	}
 }
@@ -454,7 +481,6 @@ func (eEnvironmentVariable) AppDir() EnvironmentVariable {
 		DeveloperOption: true,
 	}
 }
-
 
 // Lookup returns the value of the environment variable and whether it was set.
 // If not set, the default value and false are returned.

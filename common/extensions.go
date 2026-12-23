@@ -56,9 +56,14 @@ func (u URLExtension) RedactSecretQueryParamForLogging() string {
 		u.RawQuery = rawQuery
 	}
 
-	// rediact x-amx-signature in S3
+	// redact x-amz-signature in S3
 	if ok, rawQuery := RedactSecretQueryParam(u.RawQuery, SigXAmzForAws); ok {
 		u.RawQuery = rawQuery
+	}
+
+	// redact x-amz-credential in S3
+	if ok, rawquery := RedactSecretQueryParam(u.RawQuery, CredXAmzForAws); ok {
+		u.RawQuery = rawquery
 	}
 
 	return u.String()
@@ -66,6 +71,7 @@ func (u URLExtension) RedactSecretQueryParamForLogging() string {
 
 const SigAzure = "sig"
 const SigXAmzForAws = "x-amz-signature"
+const CredXAmzForAws = "x-amz-credential"
 
 func RedactSecretQueryParam(rawQuery, queryKeyNeedRedact string) (bool, string) {
 	values, _ := url.ParseQuery(rawQuery)
@@ -142,9 +148,10 @@ func GenerateFullPath(rootPath, childPath string) string {
 	}
 
 	// if the childPath is empty, it means the rootPath already points to the desired entity
-	if childPath == "" {
+	switch childPath {
+	case "":
 		return rootPath
-	} else if childPath == "\x00" { // The enumerator has asked us to target with a / at the end of our root path. This is a massive hack. When the footgun happens later, ping Adele!
+	case "\x00": // The enumerator has asked us to target with a / at the end of our root path. This is a massive hack. When the footgun happens later, ping Adele!
 		return rootPath + rootSeparator
 	}
 
@@ -163,11 +170,23 @@ func GenerateFullPathWithQuery(rootPath, childPath, extraQuery string) string {
 	}
 }
 
-// Current size of block names in AzCopy is 48B. To be consistent with this,
-// we have to generate a 36B string and then base64-encode this to retain the
-// same size.
-// Block Names of blobs are of format noted below.
-// <5B empty placeholder> <16B GUID of AzCopy re-interpreted as string><5B PartNum><5B Index in the jobPart><5B blockNum>
+// FlatBlobObjectPath joins a root and key without normalizing the blob name.
+// Leading/repeated separators and dot segments must remain literal.
+func FlatBlobObjectPath(root, key string) string {
+	if key == "" {
+		return root
+	}
+	if root == "" || strings.HasSuffix(root, "/") {
+		return root + key
+	}
+	return root + "/" + key
+}
+
+// All block IDs of a blob must have the same length, so the width of every field must be fixed.
+// PartNum is 8 digits so that jobs with more than 99,999 parts (>1B files) keep the same ID length.
+// Reclaim three placeholder bytes to retain compatibility with existing 48-character block IDs.
+// Block Names of blobs are of format noted below (36B, base64-encoded to 48B).
+// <2B empty placeholder> <16B GUID of AzCopy re-interpreted as string><8B PartNum><5B TransferIndex (index of the file within the job part)><5B blockNum>
 const AZCOPY_BLOCKNAME_LENGTH = 48
 
 func GenerateBlockBlobBlockID(blockNamePrefix string, index int32) string {

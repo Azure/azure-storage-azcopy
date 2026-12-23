@@ -18,10 +18,11 @@ func newAccountingTestManager(t *testing.T, session *jobSessionState) *jobMgr {
 		listReq: make(chan listRequest), respChan: make(chan common.ListJobSummaryResponse),
 		xferDoneDrained: make(chan struct{}), statusMgrDone: make(chan struct{}),
 	}}
+	jm.partCreatedInput, jm.xferDoneInput = jm.jstm.partCreated, jm.jstm.xferDone
 	go jm.handleStatusUpdateMessage()
 	t.Cleanup(func() {
-		close(jm.jstm.partCreated)
-		close(jm.jstm.xferDone)
+		jm.partCreatedCloseOnce.Do(func() { close(jm.partCreatedInput) })
+		jm.closeXferDone()
 		jm.waitToDrainXferDone()
 		jm.ListJobSummary()
 		<-jm.jstm.statusMgrDone
@@ -64,6 +65,7 @@ func TestLegacySummaryCollectorAndListReset(t *testing.T) {
 		xferDoneDrained: make(chan struct{}), statusMgrDone: make(chan struct{}),
 	}
 	jm := &jobMgr{jstm: jstm}
+	jm.partCreatedInput, jm.xferDoneInput = jstm.partCreated, jstm.xferDone
 	done := make(chan struct{})
 	go func() { defer close(done); jm.handleStatusUpdateMessage() }()
 	jm.SendJobPartCreatedMsg(JobPartCreatedMsg{TotalTransfers: 2, FileTransfers: 2, TotalBytesEnumerated: 12, IsFinalPart: true})

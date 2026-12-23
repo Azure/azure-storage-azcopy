@@ -22,7 +22,9 @@ package common
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	gcpUtils "cloud.google.com/go/storage"
@@ -85,7 +87,7 @@ func getS3BucketLookup(endpoint string) minio.BucketLookupType {
 		return minio.BucketLookupPath
 	default:
 		// Default behavior for AWS S3 endpoints.
-		return minio.BucketLookupDNS
+		return minio.BucketLookupAuto
 	}
 }
 
@@ -124,8 +126,14 @@ func createS3ClientForPrivateNetwork(credInfo CredentialInfo, cred *credentials.
 			minioEndpoint = s3Host
 		}
 	} else {
-		// AWS S3 uses virtual-hosted style: "<bucketname>.s3.<region>.amazonaws.com"
-		s3Host = privateNetworkArgs.BucketName + "." + credInfo.S3CredentialInfo.Endpoint
+		if strings.Contains(privateNetworkArgs.BucketName, ".") {
+			// A dotted bucket name adds extra labels that the *.s3.<region>.amazonaws.com wildcard
+			// cert cannot match, so address the bucket through the path instead of the hostname.
+			s3Host = credInfo.S3CredentialInfo.Endpoint
+		} else {
+			// AWS S3 uses virtual-hosted style: "<bucketname>.s3.<region>.amazonaws.com"
+			s3Host = privateNetworkArgs.BucketName + "." + credInfo.S3CredentialInfo.Endpoint
+		}
 		// AWS certs support *.s3.<region>.amazonaws.com, so use s3Host for TLS
 		tlsHost = s3Host
 	}
@@ -297,9 +305,9 @@ func (f *GCPClientFactory) GetGCPClient(ctx context.Context, credInfo Credential
 	}
 }
 
-func GetCpkInfo(cpkInfo bool) *blob.CPKInfo {
+func GetCpkInfo(cpkInfo bool) (*blob.CPKInfo, error) {
 	if !cpkInfo {
-		return nil
+		return nil, nil
 	}
 
 	// fetch EncryptionKey and EncryptionKeySHA256 from the environment variables
@@ -307,9 +315,8 @@ func GetCpkInfo(cpkInfo bool) *blob.CPKInfo {
 	encryptionKeySHA256 := enum.EEnvironmentVariable.CPKEncryptionKeySHA256().Get()
 	encryptionAlgorithmAES256 := blob.EncryptionAlgorithmTypeAES256
 
-	glcm := GetLifecycleMgr()
 	if encryptionKey == "" || encryptionKeySHA256 == "" {
-		glcm.Error("fatal: failed to fetch cpk encryption key (" + enum.EEnvironmentVariable.CPKEncryptionKey().Name +
+		return nil, errors.New("fatal: failed to fetch cpk encryption key (" + enum.EEnvironmentVariable.CPKEncryptionKey().Name +
 			") or hash (" + enum.EEnvironmentVariable.CPKEncryptionKeySHA256().Name + ") from environment variables")
 	}
 
@@ -317,7 +324,7 @@ func GetCpkInfo(cpkInfo bool) *blob.CPKInfo {
 		EncryptionKey:       &encryptionKey,
 		EncryptionKeySHA256: &encryptionKeySHA256,
 		EncryptionAlgorithm: &encryptionAlgorithmAES256,
-	}
+	}, nil
 }
 
 func GetCpkScopeInfo(cpkScopeInfo string) *blob.CPKScopeInfo {

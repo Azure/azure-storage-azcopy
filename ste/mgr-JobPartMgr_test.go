@@ -81,13 +81,17 @@ func TestInferContentType(t *testing.T) {
 
 func runSummaryUpdates(t *testing.T, initial common.ListJobSummaryResponse, parts []JobPartCreatedMsg, transfers []xferDoneMsg) common.ListJobSummaryResponse {
 	t.Helper()
+	partCreatedChannel := make(chan JobPartCreatedMsg)
+	xferDoneChannel := make(chan xferDoneMsg)
 	jm := &jobMgr{
-		jobID: common.NewJobID(),
+		jobID:            common.NewJobID(),
+		partCreatedInput: partCreatedChannel,
+		xferDoneInput:    xferDoneChannel,
 		jstm: &jobStatusManager{
 			respChan:        make(chan common.ListJobSummaryResponse),
 			listReq:         make(chan listRequest),
-			partCreated:     make(chan JobPartCreatedMsg),
-			xferDone:        make(chan xferDoneMsg),
+			partCreated:     partCreatedChannel,
+			xferDone:        xferDoneChannel,
 			xferDoneDrained: make(chan struct{}),
 			statusMgrDone:   make(chan struct{}),
 		},
@@ -95,10 +99,12 @@ func runSummaryUpdates(t *testing.T, initial common.ListJobSummaryResponse, part
 	// Resurrection is a request to the session-aware status handler, not a direct assignment.
 	go jm.handleStatusUpdateMessage()
 	jm.ResurrectSummary(initial)
+	jm.drainTracker.add(uint64(len(parts))) // the handler calls done(1) per part message, and the test panics if we call done() more than add()
 
 	for _, part := range parts {
-		jm.jstm.partCreated <- part
+		partCreatedChannel <- part
 	}
+	close(partCreatedChannel)
 	for _, transfer := range transfers {
 		jm.SendXferDoneMsg(transfer)
 	}

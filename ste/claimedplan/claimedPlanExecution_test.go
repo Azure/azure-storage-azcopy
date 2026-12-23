@@ -63,7 +63,6 @@ func TestClaimedPartExecutesOriginalNativePlan(t *testing.T) {
 	}
 	c.SourceClient = common.NewServiceClient(client, nil, nil)
 	c.DestinationClient = c.SourceClient
-	common.GetLifecycleMgr().E2EEnableAwaitAllowOpenFiles(false)
 	s, err := ste.NewJobExecutionSession(context.Background(), c)
 	if err != nil {
 		t.Fatal(err)
