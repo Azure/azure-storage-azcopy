@@ -481,7 +481,7 @@ func (t *BlobTraverser) countProcessedObject(object StoredObject, entityType com
 
 func (t *BlobTraverser) ParallelList(containerClient *container.Client, containerName string, searchPrefix string,
 	extraSearchPrefix string, preprocessor objectMorpher, processor ObjectProcessor, filters []ObjectFilter) error {
-	emptyPrefix := true
+	var nonemptyPrefix atomic.Bool
 	workerContext, cancelWorkers := context.WithCancel(t.ctx)
 	defer cancelWorkers()
 
@@ -508,7 +508,9 @@ func (t *BlobTraverser) ParallelList(containerClient *container.Client, containe
 			if err != nil {
 				return fmt.Errorf("cannot list files due to reason %w", err)
 			}
-			emptyPrefix = emptyPrefix && len(lResp.Segment.BlobPrefixes) == 0 && len(lResp.Segment.BlobItems) == 0
+			if len(lResp.Segment.BlobPrefixes) != 0 || len(lResp.Segment.BlobItems) != 0 {
+				nonemptyPrefix.Store(true)
+			}
 			// queue up the sub virtual directories if recursive is true or if enqueueDirorPrefix is true
 			if t.recursive || t.includeDirectoryOrPrefix {
 				for _, virtualDir := range lResp.Segment.BlobPrefixes {
@@ -527,7 +529,7 @@ func (t *BlobTraverser) ParallelList(containerClient *container.Client, containe
 						dName := strings.TrimSuffix(*virtualDir.Name, common.AZCOPY_PATH_SEPARATOR_STRING)
 						blobClient := containerClient.NewBlobClient(dName)
 					altNameCheck:
-						pResp, err := blobClient.GetProperties(t.ctx, nil)
+						pResp, err := blobClient.GetProperties(workerContext, nil)
 						if err == nil {
 							if !DoesBlobRepresentAFolder(pResp.Metadata) { // We've picked up on a file *named* the folder, not the folder itself. Does folder/ exist?
 								if !strings.HasSuffix(dName, "/") {
@@ -557,7 +559,7 @@ func (t *BlobTraverser) ParallelList(containerClient *container.Client, containe
 							storedObject.tryUpdateTimestampsFromMetadata(pbPropAdapter.Metadata)
 
 							if t.s2sPreserveSourceTags {
-								tResp, err := blobClient.GetTags(t.ctx, nil)
+								tResp, err := blobClient.GetTags(workerContext, nil)
 
 								if err == nil {
 									blobTagsMap := common.BlobTags{}
@@ -671,6 +673,12 @@ func (t *BlobTraverser) ParallelList(containerClient *container.Client, containe
 		(*t.destResourceType == common.ELocation.Blob() || *t.destResourceType == common.ELocation.BlobFS())
 	cCrawled, crawlStats := parallel.CrawlWithStats(workerContext, searchPrefix+extraSearchPrefix, enumerateOneDir, EnumerationParallelism,
 		parallel.CrawlOptions{RandomDequeue: randomDequeue, MaxQueueDirectories: ResolveHighPerfMaxQueueDirs()})
+	defer func() {
+		cancelWorkers()
+		// Channel closure joins all workers before callers release job-scoped state.
+		for range cCrawled {
+		}
+	}()
 	if !t.suppressCrawlStats {
 		stopStats := StartBlobCrawlStats(workerContext, crawlStats, EnumerationParallelism, randomDequeue)
 		defer stopStats()
@@ -707,7 +715,7 @@ func (t *BlobTraverser) ParallelList(containerClient *container.Client, containe
 		}
 	}
 
-	if t.isSyncDestination && !t.isDFS && emptyPrefix {
+	if t.isSyncDestination && !t.isDFS && !nonemptyPrefix.Load() {
 		// In case of sync destination traversal, we want to let the orchestrator know that the prefix was not found
 		// for a flat blob destination. This will help in optimizing the sync process by avoiding redundant
 		// target traversals.

@@ -3,6 +3,7 @@ package traverser
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
 	"github.com/Azure/azure-storage-azcopy/v10/common"
@@ -244,4 +246,62 @@ func TestBlobSerialListCountsProcessorAndListingFailures(t *testing.T) {
 		require.Error(t, listing.Traverse(NoPreProccessor, func(StoredObject) error { return nil }, nil))
 		require.Equal(t, []common.EntityType{common.EEntityType.Folder()}, rec.failures)
 	})
+}
+
+func TestBlobParallelListDrainsWorkersOnProcessorFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprint(w, "<EnumerationResults><Blobs>")
+		for _, name := range []string{"first", "second"} {
+			fmt.Fprintf(w, `<Blob><Name>%s</Name><Properties><Last-Modified>Sun, 13 Sep 2020 12:26:40 GMT</Last-Modified><Etag>0x1</Etag><Content-Length>1</Content-Length><BlobType>BlockBlob</BlobType></Properties></Blob>`, name)
+		}
+		fmt.Fprint(w, "</Blobs><NextMarker/></EnumerationResults>")
+	}))
+	defer server.Close()
+	client, err := service.NewClientWithNoCredential(server.URL, nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	traversal := NewBlobTraverser(server.URL+"/c", client, ctx, InitResourceTraverserOptions{})
+	started, release, failed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	result := make(chan error, 1)
+	failure := errors.New("publication failed")
+	go func() {
+		result <- traversal.ParallelList(client.NewContainerClient("c"), "c", "", "", func(object *StoredObject) {
+			if object.Name == "second" {
+				close(started)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}
+		}, func(StoredObject) error {
+			select {
+			case <-started:
+			case <-ctx.Done():
+			}
+			close(failed)
+			return failure
+		}, nil)
+	}()
+	select {
+	case <-failed:
+	case <-ctx.Done():
+		t.Fatal("processor was not reached")
+	}
+	select {
+	case <-result:
+		t.Fatal("parallel listing returned while an enumeration worker was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, failure)
+	case <-ctx.Done():
+		t.Fatal("parallel listing did not drain after the worker exited")
+	}
 }
