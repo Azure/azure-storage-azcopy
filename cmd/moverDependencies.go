@@ -127,6 +127,11 @@ func (cooked *CookedCopyCmdArgs) SetS2sGetPropertiesInBackend(value bool) {
 	cooked.s2sGetPropertiesInBackend = value
 }
 
+// SetUseFlatListing opts an FNS-to-FNS Blob copy into flat listing. The caller must confirm both accounts are FNS.
+func (cooked *CookedCopyCmdArgs) SetUseFlatListing(value bool) {
+	cooked.useFlatListing = value
+}
+
 // ============================================================================
 // End CookedCopyCmdArgs - Property Setters
 // ============================================================================
@@ -243,6 +248,10 @@ func (raw *rawSyncCmdArgs) SetFollowSymlinks(followSymlinks bool) {
 	raw.followSymlinks = followSymlinks
 }
 
+func (raw *rawSyncCmdArgs) SetPreserveSymlinks(preserveSymlinks bool) {
+	raw.preserveSymlinks = preserveSymlinks
+}
+
 func (raw *rawSyncCmdArgs) SetMd5ValidationOption(md5ValidationOption string) {
 	raw.md5ValidationOption = md5ValidationOption
 }
@@ -331,10 +340,15 @@ type RawMoverSyncCmdArgs struct {
 	SrcCredName string
 	DstCredName string
 
-	FromTo                  string
-	Recursive               bool
-	ExcludeRegex            string
+	FromTo       string
+	Recursive    bool
+	ExcludeRegex string
+	// FollowSymlinks and PreserveSymlinks mirror the two bools on the internal
+	// rawSyncCmdArgs. They are mutually exclusive: setting both to true is rejected
+	// by the underlying cook() -> SymlinkHandlingType.Determine path. Leave both
+	// false to skip symlinks entirely.
 	FollowSymlinks          bool
+	PreserveSymlinks        bool
 	DeleteDestination       string
 	PreservePOSIXProperties bool
 	PreservePermissions     bool
@@ -353,35 +367,10 @@ type RawMoverSyncCmdArgs struct {
 	BlockSizeMB             float64
 	BlockBlobTier           string
 	UseStreamingMergeJoin   bool
+	UseFlatListing          bool
 }
 
-type SyncCmdArgsInput struct {
-	Src string
-	Dst string
-
-	// named credentials (bound to --src-cred / --dst-cred flags)
-	SrcCredName string
-	DstCredName string
-
-	FromTo                  string
-	Recursive               bool
-	ExcludeRegex            string
-	FollowSymlinks          bool
-	DeleteDestination       string
-	PreservePOSIXProperties bool
-	PreservePermissions     bool
-	PreserveSMBInfo         bool
-	ForceIfReadOnly         bool
-	Md5ValidationOption     string
-	PutMd5                  bool
-	CompareHash             string
-	LocalHashStorageMode    string
-	Hardlinks               string
-	S2sPreserveAccessTier   bool
-	S2sPreserveBlobTags     bool
-}
-
-func CookRawSyncCmdArgs(args RawMoverSyncCmdArgs) (cookedSyncCmdArgs, error) {
+func CookRawSyncCmdArgs(args RawMoverSyncCmdArgs) (*cookedSyncCmdArgs, error) {
 	raw := rawSyncCmdArgs{
 		src:                     args.Src,
 		dst:                     args.Dst,
@@ -391,6 +380,7 @@ func CookRawSyncCmdArgs(args RawMoverSyncCmdArgs) (cookedSyncCmdArgs, error) {
 		recursive:               args.Recursive,
 		excludeRegex:            args.ExcludeRegex,
 		followSymlinks:          args.FollowSymlinks,
+		preserveSymlinks:        args.PreserveSymlinks,
 		deleteDestination:       args.DeleteDestination,
 		preservePOSIXProperties: args.PreservePOSIXProperties,
 		preservePermissions:     args.PreservePermissions,
@@ -409,6 +399,7 @@ func CookRawSyncCmdArgs(args RawMoverSyncCmdArgs) (cookedSyncCmdArgs, error) {
 		blockSizeMB:             args.BlockSizeMB,
 		blockBlobTier:           args.BlockBlobTier,
 		useStreamingMergeJoin:   args.UseStreamingMergeJoin,
+		useFlatListing:          args.UseFlatListing,
 	}
 	return raw.cook()
 }
@@ -419,6 +410,7 @@ func (cooked *cookedSyncCmdArgs) ToStringMap() map[string]string {
 	if cooked == nil {
 		return map[string]string{"<nil>": ""}
 	}
+	cooked.refreshPreparedStats()
 
 	result := make(map[string]string)
 
@@ -913,14 +905,14 @@ func (cooked *CookedCopyCmdArgs) ToString() string {
 
 func OpenScanningLogger() {
 	// set up the front end scanning logger
-	azcopyScanningLogger = common.NewJobLogger(Client.CurrentJobID, LogLevel, common.LogPathFolder, "-scanning")
-	azcopyScanningLogger.OpenLog()
+	common.AzcopyScanningLogger = common.NewJobLogger(Client.CurrentJobID, LogLevel, common.LogPathFolder, "-scanning")
+	common.AzcopyScanningLogger.OpenLog()
 }
 
 func CloseScanningLogger() {
-	if azcopyScanningLogger != nil {
-		azcopyScanningLogger.CloseLog()
-		azcopyScanningLogger = nil
+	if common.AzcopyScanningLogger != nil {
+		common.AzcopyScanningLogger.CloseLog()
+		common.AzcopyScanningLogger = nil
 	}
 }
 

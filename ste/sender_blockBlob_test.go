@@ -21,6 +21,7 @@
 package ste
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -31,8 +32,26 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestBlockIDLengthMatchesLegacyUploads(t *testing.T) {
+	jobID := common.NewJobID()
+	legacyPrefix := "00000" + strings.Repeat("x", 16) + "9999909999"
+	legacyID := common.GenerateBlockBlobBlockID(legacyPrefix, blockblob.MaxBlocks-1)
+	seen := make(map[string]bool)
+	for _, partNum := range []uint32{0, 1, 99999, 100000, 590000, 99999999} {
+		t.Run(fmt.Sprint(partNum), func(t *testing.T) {
+			sender := blockBlobSenderBase{blockNamePrefix: getBlockNamePrefix(jobID, partNum, 9999)}
+			id := sender.generateEncodedBlockID(blockblob.MaxBlocks - 1)
+			assert.Len(t, id, len(legacyID), "new blocks must match the length of existing uncommitted blocks")
+			assert.Len(t, id, common.AZCOPY_BLOCKNAME_LENGTH)
+			assert.NotContains(t, seen, id, "different part numbers must not share block IDs")
+			seen[id] = true
+		})
+	}
+}
+
 func TestGetVerifiedChunkParams(t *testing.T) {
 	a := assert.New(t)
+	common.SetUIHooks(common.NewJobUIHooks())
 	// Mock required params
 	transferInfo := &TransferInfo{
 		BlockSize:  4195352576, // 4001MiB

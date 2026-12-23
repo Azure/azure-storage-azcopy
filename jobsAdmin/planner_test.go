@@ -137,7 +137,7 @@ type fusedEntryProbe struct {
 	entered bool
 }
 
-func (p *fusedEntryProbe) JobMgrEnsureExists(common.JobID, common.LogLevel, string) ste.IJobMgr {
+func (p *fusedEntryProbe) JobMgrEnsureExists(common.JobID, common.LogLevel, string, ...common.JobErrorHandler) ste.IJobMgr {
 	p.entered = true
 	panic("fused-jobmgr-probe")
 }
