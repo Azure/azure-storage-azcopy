@@ -27,7 +27,7 @@ func TestManifestOrchestratorFailureDoesNotFinalize(t *testing.T) {
 	require.False(t, finalized)
 }
 
-func TestSelectionDiscoversDestinationOnlyDirectoriesWithoutDeletingThem(t *testing.T) {
+func TestSelectionDestinationOnlyDirectoriesRequireDeletion(t *testing.T) {
 	filter, err := NewSelectionFilter(func(string) bool { return true })
 	require.NoError(t, err)
 	indexer := newObjectIndexer()
@@ -35,10 +35,20 @@ func TestSelectionDiscoversDestinationOnlyDirectoriesWithoutDeletingThem(t *test
 	enumerator := &syncEnumerator{selection: state, objectIndexer: indexer}
 	stra := newSyncTraverser(enumerator, "parent", func(StoredObject) error { return nil })
 	require.NoError(t, stra.customComparator(StoredObject{name: "extra", relativePath: "extra", entityType: common.EEntityType.Folder()}))
+	require.Empty(t, stra.sub_dirs)
+	state.deletes, err = os.CreateTemp(t.TempDir(), "delete-journal")
+	require.NoError(t, err)
+	defer state.deletes.Close()
+	require.NoError(t, stra.customComparator(StoredObject{name: "extra", relativePath: "extra", entityType: common.EEntityType.Folder()}))
 	require.Len(t, stra.sub_dirs, 1)
 	require.Equal(t, "parent/extra", stra.sub_dirs[0].relativePath)
 	require.True(t, stra.sub_dirs[0].sourceAbsent)
 	require.True(t, stra.sub_dirs[0].isPresentAtDestination)
+	for _, directory := range []string{"", "parent"} {
+		root := newSyncTraverser(enumerator, directory, func(StoredObject) error { return nil })
+		require.NoError(t, root.customComparator(StoredObject{entityType: common.EEntityType.Folder()}))
+		require.Empty(t, root.sub_dirs, "a destination root must not requeue itself")
+	}
 	require.NoError(t, indexer.store(StoredObject{relativePath: "conflict", entityType: common.EEntityType.File()}))
 	compare := state.wrapComparator(indexer, func(StoredObject) error { return nil })
 	require.Error(t, compare(StoredObject{relativePath: "conflict", entityType: common.EEntityType.Folder()}))

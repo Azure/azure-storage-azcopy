@@ -43,10 +43,16 @@ type listRequest struct {
 	resetLists bool
 }
 
+type restoreSummaryRequest struct {
+	summary common.ListJobSummaryResponse
+	done    chan struct{}
+}
+
 type jobStatusManager struct {
 	js              common.ListJobSummaryResponse
 	respChan        chan common.ListJobSummaryResponse
 	listReq         chan struct{}
+	restoreReq      chan restoreSummaryRequest
 	partCreated     chan JobPartCreatedMsg
 	xferDone        chan xferDoneMsg
 	xferDoneDrained chan struct{} // To signal that all xferDone have been processed
@@ -118,7 +124,13 @@ func (jm *jobMgr) ListJobSummary(reset ...bool) common.ListJobSummaryResponse {
 }
 
 func (jm *jobMgr) ResurrectSummary(js common.ListJobSummaryResponse) {
-	jm.jstm.js = js
+	request := restoreSummaryRequest{summary: js, done: make(chan struct{})}
+	select {
+	case jm.jstm.restoreReq <- request:
+		<-request.done
+	case <-jm.jstm.statusMgrDone:
+		jm.jstm.js = js
+	}
 }
 
 func (jm *jobMgr) handleStatusUpdateMessage() {
@@ -131,6 +143,9 @@ func (jm *jobMgr) handleStatusUpdateMessage() {
 
 	for {
 		select {
+		case restore := <-jstm.restoreReq:
+			*js = restore.summary
+			close(restore.done)
 		case msg, ok := <-jstm.partCreated:
 			if !ok {
 				jstm.partCreated = nil

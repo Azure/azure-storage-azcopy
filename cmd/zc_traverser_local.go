@@ -280,6 +280,7 @@ func writeToErrorChannel(errorChannel chan<- TraverserErrorItemInfo, err ErrorFi
 
 type WalkWithSymlinksOptions struct {
 	manifest                           *manifestTraversalState
+	drainOnStop                        bool
 	SymlinkHandling                    common.SymlinkHandlingType
 	HardlinkHandling                   common.HardlinkHandlingType
 	ErrorChannel                       chan<- TraverserErrorItemInfo
@@ -367,11 +368,17 @@ func WalkWithSymlinks(
 		// walk contents of this queueItem in parallel
 		// (for simplicity of coding, we don't parallelize across multiple queueItems)
 		parallelism := EnumerationParallelism
+		walk := parallel.Walk
 		if options.manifest != nil {
 			parallelism = 1
 		}
-		parallel.Walk(appCtx, queueItem.fullPath, parallelism, EnumerationParallelStatFiles, func(filePath string, fileInfo os.FileInfo, fileError error) error {
-			if options.manifest != nil {
+		if options.manifest != nil || options.drainOnStop {
+			walk = func(ctx context.Context, root string, n int, stat bool, visit filepath.WalkFunc) {
+				err = walkSelectedDirectory(ctx, root, n, stat, visit)
+			}
+		}
+		walk(appCtx, queueItem.fullPath, parallelism, EnumerationParallelStatFiles, func(filePath string, fileInfo os.FileInfo, fileError error) error {
+			if options.manifest != nil || options.drainOnStop {
 				if err := appCtx.Err(); err != nil {
 					return err
 				}
@@ -687,6 +694,9 @@ func WalkWithSymlinks(
 				}
 			}
 		})
+		if err != nil {
+			return err
+		}
 	}
 
 	return
@@ -1177,6 +1187,7 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 				processFile,
 				WalkWithSymlinksOptions{
 					manifest:                           t.manifest,
+					drainOnStop:                        hasSelectionFilter(filters) || t.sourceSelection != nil,
 					SymlinkHandling:                    t.symlinkHandling,
 					ErrorChannel:                       t.errorChannel,
 					HardlinkHandling:                   t.hardlinkHandling,

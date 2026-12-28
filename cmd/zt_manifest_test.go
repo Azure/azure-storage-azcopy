@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -25,6 +26,35 @@ import (
 	"github.com/minio/minio-go"
 	"github.com/stretchr/testify/require"
 )
+
+func TestManifestParallelStatCancellationDrainsCrawl(t *testing.T) {
+	if root := os.Getenv("AZCOPY_MANIFEST_CANCEL_ROOT"); root != "" {
+		EnumerationParallelism, EnumerationParallelStatFiles = 1, true
+		for range 5 {
+			ctx, cancel := context.WithCancel(context.Background())
+			canceled := false
+			require.ErrorIs(t, WalkWithSymlinks(ctx, root, func(name string, _ os.FileInfo, err error) error {
+				if err == nil && name != root {
+					require.False(t, canceled, "processing continued after cancellation")
+					canceled = true
+					cancel()
+				}
+				return nil
+			}, WalkWithSymlinksOptions{Recursive: true, manifest: &manifestTraversalState{kind: ManifestSubtree}}), context.Canceled)
+			require.True(t, canceled)
+			cancel()
+		}
+		return
+	}
+	root := t.TempDir()
+	for i := range 25000 {
+		require.NoError(t, os.WriteFile(filepath.Join(root, fmt.Sprintf("file-%05d", i)), nil, 0600))
+	}
+	command := exec.Command(os.Args[0], "-test.run=^TestManifestParallelStatCancellationDrainsCrawl$", "-test.timeout=45s")
+	command.Env = append(os.Environ(), "AZCOPY_MANIFEST_CANCEL_ROOT="+root)
+	output, err := command.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+}
 
 func TestManifestLocalExactAndSubtree(t *testing.T) {
 	root := t.TempDir()

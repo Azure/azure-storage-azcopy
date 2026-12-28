@@ -20,6 +20,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/file"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/fileerror"
 	"github.com/Azure/azure-storage-azcopy/v10/common"
+	"github.com/Azure/azure-storage-azcopy/v10/common/parallel"
 )
 
 type ManifestEntryKind uint8
@@ -409,6 +410,27 @@ func manifestFileMD5(ctx context.Context, name string) (digest []byte, err error
 type manifestContextReader struct {
 	ctx   context.Context
 	input io.Reader
+}
+
+// Returning nil while draining keeps parallel.Walk's reader alive until its crawl joins.
+func walkSelectedDirectory(ctx context.Context, root string, parallelism int, parallelStat bool, visit filepath.WalkFunc) error {
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var firstErr error
+	parallel.Walk(workCtx, root, parallelism, parallelStat, func(name string, info os.FileInfo, walkErr error) error {
+		if firstErr != nil {
+			return nil
+		}
+		if err := visit(name, info, walkErr); err != nil {
+			firstErr = err
+			cancel()
+		}
+		return nil
+	})
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 func (r manifestContextReader) Read(p []byte) (int, error) {

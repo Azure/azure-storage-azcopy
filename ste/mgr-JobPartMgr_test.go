@@ -146,6 +146,58 @@ func TestSelectionCancellationDoesNotCompleteAPartOrCloseTransferReports(t *test
 	}, time.Second, time.Millisecond, "incomplete enumeration must still accept transfer epilogs")
 }
 
+type selectionFlushedLogger struct {
+	selectionQuietChunkLogger
+	done chan struct{}
+	once sync.Once
+}
+
+func (l *selectionFlushedLogger) FlushLog() { l.once.Do(func() { close(l.done) }) }
+
+func TestSelectionDrainedFinalCancellationAndReporterRetirement(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "part")
+	require.NoError(t, err)
+	defer file.Close()
+	size := int64(unsafe.Sizeof(JobPartPlanHeader{}))
+	require.NoError(t, file.Truncate(size))
+	mapped, err := common.NewMMF(file, true, 0, size)
+	require.NoError(t, err)
+	defer mapped.Unmap()
+	part := &jobPartMgr{planMMF: (*JobPartPlanMMF)(mapped)}
+	part.Plan().SetJobStatus(common.EJobStatus.Paused())
+	atomic.StoreUint32(&part.atomicSchedulingDone, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	flushed := &selectionFlushedLogger{done: make(chan struct{})}
+	manager := &jobMgr{ctx: ctx, cancel: cancel, jobPartMgrs: newJobPartToJobPartMgr(),
+		jobPartProgress: make(chan jobPartProgressInfo), reportCancelCh: make(chan struct{}, 1), partReporterDone: make(chan struct{}),
+		logger: selectionQuietLogger{}, chunkStatusLogger: flushed,
+		jstm: &jobStatusManager{xferDone: make(chan xferDoneMsg, 1), xferDoneDrained: make(chan struct{}),
+			statusMgrDone: make(chan struct{}), listReq: make(chan struct{}), respChan: make(chan common.ListJobSummaryResponse)},
+	}
+	manager.jobPartMgrs.Set(0, part)
+	atomic.StoreInt32(&manager.atomicFinalPartOrderedIndicator, 1)
+	go manager.handleStatusUpdateMessage()
+	go manager.reportJobPartDoneHandler()
+	manager.ReportJobPartDone(jobPartProgressInfo{})
+	<-flushed.done
+	part.Plan().SetJobStatus(common.EJobStatus.Cancelling())
+	manager.Cancel()
+	require.Eventually(t, func() bool { return part.Plan().JobStatus() == common.EJobStatus.Cancelled() },
+		time.Second, time.Millisecond)
+	interrupted, stop := context.WithCancel(context.Background())
+	stop()
+	require.ErrorIs(t, manager.StopTransferReporting(interrupted), context.Canceled)
+	require.NoError(t, manager.StopTransferReporting(context.Background()))
+	finished := make(chan struct{})
+	go func() { manager.Cancel(); close(finished) }()
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("cancel sent to a stopped reporter")
+	}
+}
+
 func TestInferContentType(t *testing.T) {
 	a := assert.New(t)
 	// Arrange

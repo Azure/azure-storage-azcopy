@@ -161,7 +161,10 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 	// GetProperties is enabled by default as sync supports both upload and download.
 	// This property only supports Files and S3 at the moment, but provided that Files sync is coming soon, enable to avoid stepping on Files sync work
 	dest := cca.fromTo.To()
-	cca.sourceSelection = NewSourceSelection(cca.lastModifiedTimeFilter, cca.source.ValueLocal())
+	cca.sourceSelection = nil
+	if cca.lastModifiedTimeFilter != nil {
+		cca.sourceSelection = NewSourceSelection(cca.lastModifiedTimeFilter, cca.source.ValueLocal())
+	}
 	sourceTraverserOptions := InitResourceTraverserOptions{
 		SourceSelection:  cca.sourceSelection,
 		DestResourceType: &dest,
@@ -492,8 +495,10 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 	// set up the comparator so that the source/destination can be compared
 	indexer := newObjectIndexer()
 
-	switch cca.fromTo {
-	case common.EFromTo.LocalBlob(), common.EFromTo.LocalFile(), common.EFromTo.LocalFileNFS():
+	switch {
+	case cca.fromTo == common.EFromTo.LocalBlob() || cca.fromTo == common.EFromTo.LocalFile() ||
+		cca.fromTo == common.EFromTo.LocalFileNFS() ||
+		(cca.fromTo == common.EFromTo.LocalBlobFS() && enumeratorOptions.Selection != nil):
 		// Upload implies transferring from a local disk to a remote resource.
 		// In this scenario, the local disk (source) is scanned/indexed first because it is assumed that local file systems will be faster to enumerate than remote resources
 		// Then the destination is scanned and filtered based on what the destination contains

@@ -307,7 +307,10 @@ func (st *SyncTraverser) processor(so StoredObject) error {
 func (st *SyncTraverser) customComparator(so StoredObject) error {
 	// Build full path for destination object
 	so.relativePath = buildChildPath(st.dir, so.relativePath)
-	if st.enumerator.selection != nil && so.entityType == common.EEntityType.Folder() {
+	selected := st.enumerator.selection
+	strictDescendant := so.relativePath != "" && so.relativePath != st.dir &&
+		(st.dir == "" || strings.HasPrefix(so.relativePath, st.dir+"/"))
+	if selected != nil && selected.deletes != nil && strictDescendant && so.entityType == common.EEntityType.Folder() {
 		st.enumerator.objectIndexer.rwMutex.RLock()
 		_, exists := st.enumerator.objectIndexer.indexMap[so.relativePath]
 		st.enumerator.objectIndexer.rwMutex.RUnlock()

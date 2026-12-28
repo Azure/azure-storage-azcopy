@@ -710,12 +710,16 @@ func (t *blobTraverser) serialList(containerClient *container.Client, containerN
 		}
 		// process the blobs returned in this result segment
 		for _, blobInfo := range resp.Segment.BlobItems {
-			// if the blob represents a hdi folder, then skip it
-			if t.doesBlobRepresentAFolder(blobInfo.Metadata) {
+			// Manifest flat listings have no hierarchy pass to recover directory stubs.
+			isFolder := t.doesBlobRepresentAFolder(blobInfo.Metadata)
+			if isFolder && (t.manifest == nil || !t.include.DirStubs()) {
 				continue
 			}
 
 			relativePath := strings.TrimPrefix(*blobInfo.Name, searchPrefix)
+			if t.manifest != nil && isFolder && relativePath == "" {
+				continue // The selected subtree root was already emitted by its property lookup.
+			}
 			// if recursive
 			if !t.recursive && strings.Contains(relativePath, common.AZCOPY_PATH_SEPARATOR_STRING) {
 				continue
@@ -738,7 +742,11 @@ func (t *blobTraverser) serialList(containerClient *container.Client, containerN
 			}
 
 			if t.incrementEnumerationCounter != nil {
-				t.incrementEnumerationCounter(common.EEntityType.File())
+				if t.manifest != nil {
+					t.incrementEnumerationCounter(storedObject.entityType)
+				} else {
+					t.incrementEnumerationCounter(common.EEntityType.File())
+				}
 			}
 
 			processErr := processIfPassedFilters(filters, storedObject, processor)

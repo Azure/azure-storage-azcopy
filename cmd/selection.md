@@ -56,6 +56,11 @@ traversed to find selected files within them. A failed/canceled scan cannot repl
 its deletion journal. A crash discards the journal and the host must replan an
 incomplete attempt; it is not an enumeration checkpoint.
 
+Destination-only directory descent is needed only for deletion-enabled scans.
+Each queued directory must be a strict descendant of the current traversal root;
+an HNS root object must never enqueue itself. Default selected Local-to-BlobFS
+sync uses the same source-first accounting and ancestor path as other uploads.
+
 No source-listing pushdown, provider-specific matching or standalone manifest
 feature is added. Native CLI jobs without the opt-in policy retain their paths.
 
@@ -66,6 +71,19 @@ than `AllTransfersScheduled`, which depends on a nonempty final part.
 Empty parts report their completion too. Cleanup closes and joins the remaining
 status reporter before unmapping plans; it does not send another cancellation
 notification to a part reporter that has already exited.
+
+For immediate selected-run resume, a host can join the stopped manager's
+reporters with `StopTransferReporting` before retiring it through JobsAdmin.
+Enumeration and runtime transfers must already be stopped. Keep completed plan
+files and let resume recreate a fresh manager; `Reset` alone does not recreate
+drained reporting channels. Summary restoration is serialized through the
+status reporter so recreation cannot race its initialization.
+
+Manifest, rule and time-selected local-directory cancellation drains the existing
+walker before closing its parallel-stat reader and retains the first callback
+error. The ordinary unselected walker path is unchanged. Remote Blob
+manifest flat listings honor included nested directory stubs even when the
+subtree has no data blobs.
 
 ## Verification
 
