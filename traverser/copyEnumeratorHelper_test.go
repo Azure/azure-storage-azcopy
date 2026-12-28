@@ -603,6 +603,611 @@ func newFlatPrefetchTestClient(t *testing.T, transport policy.Transporter) *cont
 	return client
 }
 
+func TestListBlobsRetries503PreservePage(t *testing.T) {
+	for _, mode := range []string{"xml", "arrow", "hierarchy"} {
+		t.Run(mode, func(t *testing.T) {
+			captureCrawlLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+				defer cancel()
+				failures := map[string]int{"": 2, "resume/+=": 25, "last/=+": 1}
+				calls := make(map[string]int)
+				lastAttempt := make(map[string]time.Time)
+				client, err := container.NewClientWithNoCredential("https://example.blob.core.windows.net/c", &container.ClientOptions{
+					ClientOptions: azcore.ClientOptions{
+						Retry: policy.RetryOptions{MaxRetries: -1},
+						Transport: flatListTestTransport(func(req *http.Request) (*http.Response, error) {
+							q := req.URL.Query()
+							assert.Equal(t, "root/", q.Get("prefix"))
+							assert.Contains(t, q.Get("include"), "metadata")
+							assert.Contains(t, q.Get("include"), "tags")
+							if mode == "arrow" {
+								assert.Equal(t, "root/m", q.Get("startFrom"))
+								assert.Equal(t, "root/n", q.Get("endBefore"))
+								assert.Contains(t, strings.Join(req.Header["accept"], ","), "application/vnd.apache.arrow.stream")
+							}
+							if mode == "hierarchy" {
+								assert.Equal(t, "/", q.Get("delimiter"))
+							}
+							marker := q.Get("marker")
+							if previous, ok := lastAttempt[marker]; ok {
+								assert.GreaterOrEqual(t, time.Since(previous), time.Second)
+								assert.LessOrEqual(t, time.Since(previous), time.Minute)
+							}
+							lastAttempt[marker] = time.Now()
+							calls[marker]++
+							if calls[marker] <= failures[marker] {
+								return &http.Response{
+									StatusCode: http.StatusServiceUnavailable,
+									Header:     http.Header{"X-Ms-Error-Code": {"ServerBusy"}},
+									Body:       io.NopCloser(strings.NewReader("<Error><Code>ServerBusy</Code></Error>")),
+									Request:    req,
+								}, nil
+							}
+							var names []string
+							var next string
+							switch marker {
+							case "":
+								names, next = []string{"ma"}, "resume/+="
+							case "resume/+=":
+								next = "last/=+"
+							case "last/=+":
+								names = []string{"mb"}
+							default:
+								return nil, fmt.Errorf("unexpected marker %q", marker)
+							}
+							contentType := "application/xml"
+							var body []byte
+							if mode == "arrow" {
+								contentType = "application/vnd.apache.arrow.stream"
+								body = flatTestArrowPage(t, names, "root/", next)
+							} else {
+								var xml strings.Builder
+								xml.WriteString("<EnumerationResults><Blobs>")
+								for _, name := range names {
+									fmt.Fprintf(&xml, "<Blob><Name>root/%s</Name><Properties><Last-Modified>Sun, 13 Sep 2020 12:26:40 GMT</Last-Modified><Etag>etag</Etag><Content-Length>1</Content-Length><BlobType>BlockBlob</BlobType></Properties></Blob>", name)
+								}
+								fmt.Fprintf(&xml, "</Blobs><NextMarker>%s</NextMarker></EnumerationResults>", next)
+								body = []byte(xml.String())
+							}
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Header:     http.Header{"Content-Type": {contentType}},
+								Body:       io.NopCloser(bytes.NewReader(body)),
+								Request:    req,
+							}, nil
+						}),
+					},
+				})
+				require.NoError(t, err)
+				traverser := &BlobTraverser{ctx: ctx, recursive: true, FlatListingEnabled: mode == "arrow", s2sPreserveSourceTags: true}
+				var paths []string
+				process := func(obj StoredObject) error {
+					paths = append(paths, obj.RelativePath)
+					return nil
+				}
+				if mode == "hierarchy" {
+					err = traverser.ParallelList(client, "c", "root/", "", NoPreProccessor, process, nil)
+				} else {
+					var bounds *flatListRange
+					if mode == "arrow" {
+						bounds = &flatListRange{start: "m", end: "n"}
+					}
+					err = traverser.serialListRange(client, "c", "root/", "", NoPreProccessor, process, nil, bounds)
+				}
+				if !buildmode.HighPerf() {
+					require.ErrorContains(t, err, "503")
+					require.Empty(t, paths)
+					require.Equal(t, map[string]int{"": 1}, calls, "standard profile must not retry after the SDK returns 503")
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, []string{"ma", "mb"}, paths)
+				require.Equal(t, map[string]int{"": 3, "resume/+=": 26, "last/=+": 2}, calls)
+			})
+		})
+	}
+}
+
+type arrowReadFailure struct{ err error }
+
+func (r arrowReadFailure) Read([]byte) (int, error) { return 0, r.err }
+
+func TestListBlobsArrowBodyReadRecovery(t *testing.T) {
+	for _, readErr := range []error{errors.New("read tcp: connection reset by peer"), io.ErrUnexpectedEOF} {
+		t.Run(readErr.Error(), func(t *testing.T) {
+			captureCrawlLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				calls := map[string]int{}
+				client := newFlatPrefetchTestClient(t, flatListTestTransport(func(req *http.Request) (*http.Response, error) {
+					q := req.URL.Query()
+					assert.Equal(t, "root/", q.Get("prefix"))
+					assert.Equal(t, "root/c", q.Get("startFrom"))
+					assert.Equal(t, "root/d", q.Get("endBefore"))
+					marker := q.Get("marker")
+					calls[marker]++
+					names, next := []string{"ca"}, "page/2+="
+					if marker != "" {
+						assert.Equal(t, "page/2+=", marker)
+						names, next = []string{"cb", "cc"}, ""
+					}
+					page := flatTestArrowPage(t, names, "root/", next)
+					var body io.Reader = bytes.NewReader(page)
+					if calls[marker] <= 5 {
+						body = io.MultiReader(bytes.NewReader(page[:len(page)-32]), arrowReadFailure{readErr})
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/vnd.apache.arrow.stream"}},
+						Body: io.NopCloser(body), Request: req,
+					}, nil
+				}))
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				defer cancel()
+				traverser := &BlobTraverser{ctx: ctx, recursive: true, FlatListingEnabled: true}
+				var paths []string
+				err := traverser.serialListRange(client, "c", "root/", "", NoPreProccessor, func(obj StoredObject) error {
+					paths = append(paths, obj.RelativePath)
+					return nil
+				}, nil, &flatListRange{start: "c", end: "d"})
+				require.NoError(t, err)
+				require.Equal(t, []string{"ca", "cb", "cc"}, paths)
+				require.Equal(t, map[string]int{"": 6, "page/2+=": 6}, calls)
+			})
+		})
+	}
+}
+
+func TestListBlobsArrowReadRequestDiagnostics(t *testing.T) {
+	for _, noFinalResponse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("noFinalResponse=%t", noFinalResponse), func(t *testing.T) {
+			logger := captureCrawlLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				client, err := container.NewClientWithNoCredential("https://example.blob.core.windows.net/c?sig=test-secret",
+					&container.ClientOptions{ClientOptions: azcore.ClientOptions{
+						Retry: policy.RetryOptions{MaxRetries: -1},
+						Transport: flatListTestTransport(func(req *http.Request) (*http.Response, error) {
+							header := http.Header{"Content-Type": {"application/vnd.apache.arrow.stream"}}
+							if calls != 2 {
+								header.Set("x-ms-request-id", fmt.Sprintf("server-%d", calls))
+								// Exercise the fallback when the service does not echo the client ID.
+								req.Header.Set("x-ms-client-request-id", fmt.Sprintf("client-%d", calls))
+							} else {
+								req.Header.Del("x-ms-client-request-id")
+							}
+							req.Header.Set("Authorization", "test-authorization")
+							page := flatTestArrowPage(t, []string{"a"}, "", "")
+							return &http.Response{
+								StatusCode: http.StatusOK, Header: header, Request: req,
+								Body: io.NopCloser(io.MultiReader(bytes.NewReader(page[:len(page)-32]), arrowReadFailure{io.ErrUnexpectedEOF})),
+							}, nil
+						}),
+					}})
+				require.NoError(t, err)
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancel()
+				_, err = listBlobsWithRetry(ctx, func(ctx context.Context) (container.ListBlobsFlatResponse, error) {
+					calls++
+					if noFinalResponse && calls == 6 {
+						return container.ListBlobsFlatResponse{}, errors.New("failed to parse Arrow IPC response: error reading Arrow record batches: unexpected EOF")
+					}
+					return client.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{
+						ResponseFormat: container.StorageResponseFormatArrow,
+					}).NextPage(ctx)
+				})
+				require.ErrorContains(t, err, "unexpected EOF")
+				require.Equal(t, 6, calls)
+				lines := strings.Split(logger.text(), "\n")
+				require.Len(t, lines, 6)
+				for i, line := range lines {
+					attempt := i + 1
+					require.Contains(t, line, "reason=arrow-body-read")
+					require.Regexp(t, `time=\d{4}-\d\d-\d\dT\S+Z`, line)
+					if attempt == 2 || (attempt == 6 && noFinalResponse) {
+						require.Contains(t, line, `x-ms-request-id="unavailable"`)
+						require.Contains(t, line, `x-ms-client-request-id="unavailable"`)
+					} else {
+						require.Contains(t, line, fmt.Sprintf(`x-ms-request-id="server-%d"`, attempt))
+						require.Contains(t, line, fmt.Sprintf(`x-ms-client-request-id="client-%d"`, attempt))
+					}
+					status := 200
+					if attempt == 6 && noFinalResponse {
+						status = 0
+					}
+					require.Contains(t, line, fmt.Sprintf("http_status=%d", status))
+				}
+				require.Contains(t, lines[5], "retries_exhausted=5")
+				for _, sensitive := range []string{"test-secret", "test-authorization", "sig=", "https://"} {
+					require.NotContains(t, logger.text(), sensitive)
+				}
+			})
+		})
+	}
+}
+
+func TestListBlobsTerminalArrowRequestDiagnostics(t *testing.T) {
+	for _, invalidRecord := range []bool{false, true} {
+		t.Run(fmt.Sprintf("invalidRecord=%t", invalidRecord), func(t *testing.T) {
+			logger := captureCrawlLogs(t)
+			calls := 0
+			client := newFlatPrefetchTestClient(t, flatListTestTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				var body io.Reader = arrowReadFailure{errors.New("invalid Arrow schema")}
+				if invalidRecord {
+					page := flatTestArrowPage(t, []string{"a"}, "", "")
+					body = io.MultiReader(bytes.NewReader(page[:len(page)-32]),
+						arrowReadFailure{errors.New("invalid record https://example.invalid/?sig=test-secret")})
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK, Request: req,
+					Header: http.Header{
+						"Content-Type":           {"application/vnd.apache.arrow.stream"},
+						"X-Ms-Request-Id":        {"terminal-server"},
+						"X-Ms-Client-Request-Id": {"terminal-client"},
+					},
+					Body: io.NopCloser(body),
+				}, nil
+			}))
+			_, err := listBlobsWithRetry(context.Background(), func(ctx context.Context) (container.ListBlobsFlatResponse, error) {
+				return client.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{
+					ResponseFormat: container.StorageResponseFormatArrow,
+				}).NextPage(ctx)
+			})
+			require.ErrorContains(t, err, "failed to parse Arrow IPC response: ")
+			require.Equal(t, 1, calls, "terminal Arrow failures must not retry")
+			require.Equal(t, 1, strings.Count(logger.text(), "[ListBlobsFailure]"))
+			require.Contains(t, logger.text(), "reason=arrow-parse non_retryable=true attempt=1")
+			require.Contains(t, logger.text(), `http_status=200 x-ms-request-id="terminal-server" x-ms-client-request-id="terminal-client"`)
+			require.Regexp(t, `time=\d{4}-\d\d-\d\dT\S+Z`, logger.text())
+			require.NotContains(t, logger.text(), "[ListBlobsRetry]")
+			require.NotContains(t, logger.text(), "test-secret")
+			require.NotContains(t, logger.text(), "https://")
+		})
+	}
+}
+
+func TestListBlobsArrowReadRetryPolicy(t *testing.T) {
+	prefix := "failed to parse Arrow IPC response: error reading Arrow record batches: "
+	for _, interleave503 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retry limit/interleave503=%t", interleave503), func(t *testing.T) {
+			if interleave503 && !buildmode.HighPerf() {
+				t.Skip("extended 503 retries are only enabled in the high-perf profile")
+			}
+			captureCrawlLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+				defer cancel()
+				expected := errors.New(prefix + "unexpected EOF")
+				calls, arrowFailures := 0, 0
+				_, err := listBlobsWithRetry(ctx, func(context.Context) (int, error) {
+					calls++
+					if interleave503 && calls%2 == 0 {
+						return 0, &azcore.ResponseError{StatusCode: http.StatusServiceUnavailable}
+					}
+					arrowFailures++
+					return 0, expected
+				})
+				require.ErrorIs(t, err, expected)
+				require.Equal(t, 6, arrowFailures)
+				wantCalls := 6
+				if interleave503 {
+					wantCalls = 11
+				}
+				require.Equal(t, wantCalls, calls)
+			})
+		})
+	}
+	for _, message := range []string{
+		"connection reset by peer",
+		"failed to parse Arrow IPC response: invalid schema",
+		prefix + "invalid record",
+		prefix + "context canceled",
+	} {
+		t.Run(message, func(t *testing.T) {
+			logger := captureCrawlLogs(t)
+			calls := 0
+			expected := errors.New(message)
+			_, err := listBlobsWithRetry(context.Background(), func(context.Context) (int, error) {
+				calls++
+				return 0, expected
+			})
+			require.ErrorIs(t, err, expected)
+			require.Equal(t, 1, calls)
+			if strings.HasPrefix(message, "failed to parse Arrow IPC response: ") {
+				require.Contains(t, logger.text(), "[ListBlobsFailure]")
+				require.Contains(t, logger.text(), `http_status=0 x-ms-request-id="unavailable"`)
+			} else {
+				require.Empty(t, logger.text(), "unrelated errors must not be reported as Arrow failures")
+			}
+		})
+	}
+	t.Run("persistent read failure canceled during backoff", func(t *testing.T) {
+		captureCrawlLogs(t)
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			calls := 0
+			_, err := listBlobsWithRetry(ctx, func(context.Context) (int, error) {
+				calls++
+				return 0, errors.New(prefix + "read tcp: connection reset by peer")
+			})
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Greater(t, calls, 1)
+			require.Less(t, calls, 10)
+		})
+	})
+}
+
+func TestListBlobsPageRetryBudget(t *testing.T) {
+	if !buildmode.HighPerf() {
+		t.Run("standard profile unchanged", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				value, err := listBlobsWithRetry(context.Background(), func(ctx context.Context) (int, error) {
+					_, hasDeadline := ctx.Deadline()
+					require.False(t, hasDeadline)
+					time.Sleep(31 * time.Minute)
+					return 1, nil
+				})
+				require.NoError(t, err)
+				require.Equal(t, 1, value)
+			})
+		})
+		return
+	}
+	t.Run("sustained 503 stops during backoff", func(t *testing.T) {
+		logger := captureCrawlLogs(t)
+		synctest.Test(t, func(t *testing.T) {
+			started := time.Now()
+			calls := 0
+			value, err := listBlobsWithRetry(context.Background(), func(context.Context) (int, error) {
+				calls++
+				return 123, &azcore.ResponseError{StatusCode: http.StatusServiceUnavailable}
+			})
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorContains(t, err, "listing page retry budget exhausted")
+			require.Zero(t, value, "an exhausted page must not return partial results")
+			require.Equal(t, 30*time.Minute, time.Since(started))
+			require.Greater(t, calls, 1)
+			require.Contains(t, logger.text(), "reason=page-retry-budget-exhausted budget=30m0s")
+			require.Contains(t, logger.text(), fmt.Sprintf("attempts=%d", calls))
+		})
+	})
+	t.Run("request time and in-flight retry share budget", func(t *testing.T) {
+		captureCrawlLogs(t)
+		synctest.Test(t, func(t *testing.T) {
+			started := time.Now()
+			parent := context.Background()
+			calls := 0
+			_, err := listBlobsWithRetry(parent, func(ctx context.Context) (int, error) {
+				calls++
+				if calls == 1 {
+					time.Sleep(29 * time.Minute)
+					return 0, &azcore.ResponseError{StatusCode: http.StatusServiceUnavailable}
+				}
+				<-ctx.Done()
+				return 0, ctx.Err()
+			})
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorContains(t, err, "listing page retry budget exhausted")
+			require.Equal(t, 30*time.Minute, time.Since(started))
+			require.Equal(t, 2, calls)
+			require.NoError(t, parent.Err())
+		})
+	})
+	t.Run("successful pages each get a fresh budget", func(t *testing.T) {
+		logger := captureCrawlLogs(t)
+		synctest.Test(t, func(t *testing.T) {
+			started := time.Now()
+			for page := 1; page <= 2; page++ {
+				calls := 0
+				value, err := listBlobsWithRetry(context.Background(), func(context.Context) (int, error) {
+					calls++
+					if calls == 1 {
+						time.Sleep(20 * time.Minute)
+						return 0, &azcore.ResponseError{StatusCode: http.StatusServiceUnavailable}
+					}
+					return page, nil
+				})
+				require.NoError(t, err)
+				require.Equal(t, page, value)
+				require.Equal(t, 2, calls)
+			}
+			require.Greater(t, time.Since(started), 40*time.Minute)
+			require.NotContains(t, logger.text(), "page-retry-budget-exhausted")
+		})
+	})
+	t.Run("parent cancellation wins", func(t *testing.T) {
+		logger := captureCrawlLogs(t)
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			time.AfterFunc(10*time.Second, cancel)
+			started := time.Now()
+			_, err := listBlobsWithRetry(ctx, func(context.Context) (int, error) {
+				return 0, &azcore.ResponseError{StatusCode: http.StatusServiceUnavailable}
+			})
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, 10*time.Second, time.Since(started))
+			require.NotContains(t, logger.text(), "page-retry-budget-exhausted")
+		})
+	})
+}
+
+func TestListBlobsRetryStopsOnOtherErrors(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests, http.StatusInternalServerError} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			captureCrawlLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				var calls int
+				client, err := container.NewClientWithNoCredential("https://example.blob.core.windows.net/c", &container.ClientOptions{
+					ClientOptions: azcore.ClientOptions{
+						Retry: policy.RetryOptions{MaxRetries: -1},
+						Transport: flatListTestTransport(func(req *http.Request) (*http.Response, error) {
+							calls++
+							code := status
+							if buildmode.HighPerf() && calls == 1 {
+								code = http.StatusServiceUnavailable
+							}
+							return &http.Response{
+								StatusCode: code,
+								Header:     http.Header{},
+								Body:       io.NopCloser(strings.NewReader("")),
+								Request:    req,
+							}, nil
+						}),
+					},
+				})
+				require.NoError(t, err)
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				traverser := &BlobTraverser{ctx: ctx, recursive: true}
+				err = traverser.serialListRange(client, "c", "", "", NoPreProccessor, func(StoredObject) error {
+					t.Error("failed pages must not emit objects")
+					return nil
+				}, nil, nil)
+				var responseErr *azcore.ResponseError
+				require.ErrorAs(t, err, &responseErr)
+				require.Equal(t, status, responseErr.StatusCode)
+				wantCalls := 1
+				if buildmode.HighPerf() {
+					wantCalls = 2
+				}
+				require.Equal(t, wantCalls, calls)
+			})
+		})
+	}
+}
+
+func TestListBlobsDirectoryProbeRetries503(t *testing.T) {
+	for _, tc := range []struct {
+		path          string
+		cancelListing bool
+	}{{"c/", false}, {"c/dir", false}, {"c/", true}, {"c/dir", true}} {
+		t.Run(fmt.Sprintf("%s/cancel=%t", tc.path, tc.cancelListing), func(t *testing.T) {
+			captureCrawlLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				var calls int
+				client, err := service.NewClientWithNoCredential("https://example.blob.core.windows.net", &service.ClientOptions{
+					ClientOptions: azcore.ClientOptions{
+						Retry: policy.RetryOptions{MaxRetries: -1},
+						Transport: flatListTestTransport(func(req *http.Request) (*http.Response, error) {
+							response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Request: req}
+							body := "<EnumerationResults><Blobs><Blob><Name>dir/file</Name></Blob></Blobs></EnumerationResults>"
+							if req.Method == http.MethodHead {
+								response.StatusCode = http.StatusNotFound
+								body = ""
+							} else {
+								assert.Equal(t, "list", req.URL.Query().Get("comp"))
+								calls++
+								if calls <= 3 {
+									response.StatusCode = http.StatusServiceUnavailable
+									body = "<Error><Code>ServerBusy</Code></Error>"
+								}
+								if calls == 3 && tc.cancelListing {
+									cancel()
+								}
+							}
+							response.Body = io.NopCloser(strings.NewReader(body))
+							return response, nil
+						}),
+					},
+				})
+				require.NoError(t, err)
+				traverser := &BlobTraverser{ctx: ctx, ServiceClient: client, RawURL: strings.TrimSuffix(client.URL(), "/") + "/" + tc.path}
+				isDir, err := traverser.IsDirectory(true)
+				if !buildmode.HighPerf() {
+					require.Equal(t, 1, calls, "standard profile must retain its existing probe failure behavior")
+					if tc.path == "c/" {
+						require.ErrorContains(t, err, "503")
+						require.True(t, isDir)
+					} else {
+						require.NoError(t, err)
+						require.False(t, isDir)
+					}
+					return
+				}
+				if tc.cancelListing {
+					require.ErrorIs(t, err, context.Canceled)
+					require.Equal(t, 3, calls)
+					return
+				}
+				require.NoError(t, err)
+				require.True(t, isDir)
+				require.Equal(t, 4, calls)
+			})
+		})
+	}
+}
+
+func TestListBlobsRetryCancellation(t *testing.T) {
+	if !buildmode.HighPerf() {
+		t.Skip("extended 503 retries are only enabled in the high-perf profile")
+	}
+	for _, inFlight := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inFlight=%t", inFlight), func(t *testing.T) {
+			captureCrawlLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var calls int
+				started := make(chan struct{})
+				client, err := container.NewClientWithNoCredential("https://example.blob.core.windows.net/c", &container.ClientOptions{
+					ClientOptions: azcore.ClientOptions{
+						Retry: policy.RetryOptions{MaxRetries: -1},
+						Transport: flatListTestTransport(func(req *http.Request) (*http.Response, error) {
+							calls++
+							if inFlight && calls == 2 {
+								close(started)
+								<-req.Context().Done()
+								return nil, req.Context().Err()
+							}
+							if !inFlight && calls == 1 {
+								close(started)
+							}
+							return &http.Response{
+								StatusCode: http.StatusServiceUnavailable,
+								Header:     http.Header{},
+								Body:       io.NopCloser(strings.NewReader("")),
+								Request:    req,
+							}, nil
+						}),
+					},
+				})
+				require.NoError(t, err)
+				traverser := &BlobTraverser{ctx: ctx, recursive: true, FlatListingEnabled: true}
+				done := make(chan error, 1)
+				go func() {
+					done <- traverser.serialListRange(client, "c", "", "", NoPreProccessor, func(StoredObject) error {
+						t.Error("failed pages must not emit objects")
+						return nil
+					}, nil, nil)
+				}()
+				if inFlight {
+					select {
+					case <-started:
+					case err := <-done:
+						t.Fatalf("listing stopped instead of retrying: %v", err)
+					}
+				} else {
+					<-started
+				}
+				synctest.Wait()
+				start := time.Now()
+				cancel()
+				require.ErrorIs(t, <-done, context.Canceled)
+				require.Zero(t, time.Since(start), "cancellation must interrupt backoff and join prefetch")
+				wantCalls := 1
+				if inFlight {
+					wantCalls = 2
+				}
+				require.Equal(t, wantCalls, calls)
+			})
+		})
+	}
+}
+
 func TestFlatListPrefetchOverlapAndBound(t *testing.T) {
 	for _, legacyFlag := range []string{"", "false", "true"} {
 		for _, eligible := range []bool{false, true} {
@@ -809,7 +1414,9 @@ func TestFlatListingFailures(t *testing.T) {
 					}
 					if tc.decodeFail {
 						w.Header().Set("Content-Type", "application/vnd.apache.arrow.stream")
-						fmt.Fprint(w, "invalid Arrow stream")
+						// A complete end-of-stream marker without a schema is
+						// invalid, unlike a truncated body that should now retry.
+						_, _ = w.Write([]byte{0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0})
 						return false
 					}
 					w.Header().Set("x-ms-error-code", "AuthorizationPermissionMismatch")
