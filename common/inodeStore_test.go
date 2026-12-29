@@ -81,9 +81,134 @@ func TestNewInodeStore_InvalidFolder(t *testing.T) {
 	AzcopyJobPlanFolder = "/nonexistent/path/that/does/not/exist"
 	defer func() { AzcopyJobPlanFolder = origFolder }()
 
-	_, err := NewInodeStore(NewJobID())
+	// Creation is lazy, so the missing folder surfaces on the first write.
+	store, err := NewInodeStore(NewJobID())
+	assert.NoError(t, err)
+	assert.NotNil(t, store)
+
+	_, _, err = store.GetOrAdd("111", "file.txt")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to open inode store file")
+}
+
+func TestNewInodeStore_DoesNotCreateFileUntilFirstWrite(t *testing.T) {
+	// temporarily exchange azcopy's plan dir
+	tmpDir := t.TempDir()
+	origFolder := AzcopyJobPlanFolder
+	AzcopyJobPlanFolder = tmpDir
+	defer func() { AzcopyJobPlanFolder = origFolder }()
+
+	jobID := NewJobID()
+	path := InodeStoreFilePath(jobID)
+
+	store, err := NewInodeStore(jobID)
+	assert.NoError(t, err)
+
+	_, statErr := os.Stat(path)
+	assert.True(t, os.IsNotExist(statErr), "inode store file should not exist before first write")
+
+	// A read miss must not create the file either.
+	_, err = store.GetAnchor("111")
+	assert.Error(t, err)
+	_, statErr = os.Stat(path)
+	assert.True(t, os.IsNotExist(statErr), "GetAnchor miss should not create the inode store file")
+
+	// First write creates the file.
+	_, _, err = store.GetOrAdd("111", "file.txt")
+	assert.NoError(t, err)
+	_, statErr = os.Stat(path)
+	assert.NoError(t, statErr, "inode store file should exist after first write")
+	assert.NoError(t, store.Close())
+}
+
+func TestClose_NeverOpenedStore(t *testing.T) {
+	// temporarily exchange azcopy's plan dir
+	tmpDir := t.TempDir()
+	origFolder := AzcopyJobPlanFolder
+	AzcopyJobPlanFolder = tmpDir
+	defer func() { AzcopyJobPlanFolder = origFolder }()
+
+	jobID := NewJobID()
+	store, err := NewInodeStore(jobID)
+	assert.NoError(t, err)
+	assert.NoError(t, store.Close())
+	assert.NoError(t, store.Close())
+
+	_, statErr := os.Stat(InodeStoreFilePath(jobID))
+	assert.True(t, os.IsNotExist(statErr), "Close on a never-opened store should not create the file")
+}
+
+func TestClose_IdempotentAndRejectsUseAfterClose(t *testing.T) {
+	// temporarily exchange azcopy's plan dir
+	tmpDir := t.TempDir()
+	origFolder := AzcopyJobPlanFolder
+	AzcopyJobPlanFolder = tmpDir
+	defer func() { AzcopyJobPlanFolder = origFolder }()
+
+	store, err := NewInodeStore(NewJobID())
+	assert.NoError(t, err)
+
+	_, _, err = store.GetOrAdd("111", "file.txt")
+	assert.NoError(t, err)
+
+	assert.NoError(t, store.Close())
+	assert.NoError(t, store.Close(), "Close should be idempotent")
+
+	_, _, err = store.GetOrAdd("222", "file2.txt")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "closed")
+
+	_, err = store.GetAnchor("111")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "closed")
+}
+
+func TestConcurrentGetOrAdd_CreatesSingleFile(t *testing.T) {
+	// temporarily exchange azcopy's plan dir
+	tmpDir := t.TempDir()
+	origFolder := AzcopyJobPlanFolder
+	AzcopyJobPlanFolder = tmpDir
+	defer func() { AzcopyJobPlanFolder = origFolder }()
+
+	jobID := NewJobID()
+	path := InodeStoreFilePath(jobID)
+	store, err := NewInodeStore(jobID)
+	assert.NoError(t, err)
+
+	const goroutines = 50
+	errCh := make(chan error, goroutines)
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func(n int) {
+			defer wg.Done()
+			_, _, err := store.GetOrAdd(fmt.Sprintf("%d", n%10), fmt.Sprintf("dir/file_%d.txt", n))
+			if err != nil {
+				errCh <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		assert.NoError(t, err)
+	}
+
+	assert.Len(t, store.index, 10)
+	assert.NoError(t, store.Close())
+
+	fi, err := os.Stat(path)
+	assert.NoError(t, err)
+	assert.Greater(t, fi.Size(), int64(0))
+
+	reopened, err := NewInodeStore(jobID)
+	assert.NoError(t, err)
+	defer reopened.Close()
+	assert.Len(t, reopened.index, 10)
+	for i := 0; i < 10; i++ {
+		_, err := reopened.GetAnchor(fmt.Sprintf("%d", i))
+		assert.NoError(t, err)
+	}
 }
 
 // ──────────────────────────────────────────────────────────

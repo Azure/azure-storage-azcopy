@@ -72,11 +72,19 @@ func ListJobs(givenStatus common.JobStatus) common.ListJobsResponse {
 
 // TODO (gapra): Re-evaluate the need for currentJobID.
 
-// DeleteAllJobFilesExceptCurrent removes all job plan files and log files in the specified folders.
+// DeleteAllJobFilesExceptCurrent removes all job plan files, inode store files, and log files in the specified folders.
 func DeleteAllJobFilesExceptCurrent(currentJobID common.JobID) (int, error) {
-	// get rid of the job plan files
+	currentInodeStoreFile := common.InodeStoreFileName(currentJobID)
+	// get rid of the job plan files and inode store files
 	numPlanFilesRemoved, err := removeFilesWithPredicate(common.AzcopyJobPlanFolder, func(s string) bool {
-		return strings.Contains(s, ".steV")
+		if strings.Contains(s, ".steV") {
+			return true
+		}
+		if common.IsInodeStoreFileName(s) {
+			// Do not remove the current job's inode store file.
+			return s != currentInodeStoreFile
+		}
+		return false
 	})
 	if err != nil {
 		return numPlanFilesRemoved, err
@@ -96,8 +104,12 @@ func DeleteAllJobFilesExceptCurrent(currentJobID common.JobID) (int, error) {
 }
 
 func RemoveSingleJobFiles(jobID common.JobID) (int, error) {
-	// get rid of the job plan files
+	inodeStoreFile := common.InodeStoreFileName(jobID)
+	// get rid of the job plan files and inode store file
 	numPlanFileRemoved, err := removeFilesWithPredicate(common.AzcopyJobPlanFolder, func(s string) bool {
+		if s == inodeStoreFile {
+			return true
+		}
 		if strings.Contains(s, jobID.String()) && strings.Contains(s, ".steV") {
 			return true
 		}

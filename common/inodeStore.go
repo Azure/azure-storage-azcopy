@@ -21,6 +21,7 @@ package common
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -51,24 +52,57 @@ type InodeStore struct {
 	mu       sync.RWMutex
 	index    map[string]*inodeMeta // inode → file metadata
 	file     TargetedReadWriteCloser
-	fileSize int64 // current logical end of file (avoids Seek calls)
+	fileSize int64  // current logical end of file (avoids Seek calls)
+	filePath string // backing file path; empty for backend-based stores
+	closed   bool
 }
 
 // recordPadding is extra bytes reserved per record to accommodate anchor path changes.
 // If a new anchor exceeds the capacity, the record is relocated to the end of the file.
 const recordPadding = 64
 
-// NewInodeStore opens (or creates) the inode store file for the given jobID.
-// If the file already exists and is non-empty (e.g. a resumed job), it scans
-// all records and rebuilds the in-memory index so that subsequent writes
-// continue from the correct end-of-file offset rather than overwriting
-// existing data from offset 0.
+// InodeStoreFilePrefix and InodeStoreFileSuffix delimit inode store file names.
+const (
+	InodeStoreFilePrefix = "inodeStore-"
+	InodeStoreFileSuffix = ".txt"
+)
+
+var errInodeStoreClosed = errors.New("inode store is closed")
+
+// InodeStoreFileName returns the base name of the inode store file for jobID.
+func InodeStoreFileName(jobID JobID) string {
+	return fmt.Sprintf("%s%s%s", InodeStoreFilePrefix, jobID.String(), InodeStoreFileSuffix)
+}
+
+// InodeStoreFilePath returns the full path of the inode store file for jobID.
+func InodeStoreFilePath(jobID JobID) string {
+	return filepath.Join(AzcopyJobPlanFolder, InodeStoreFileName(jobID))
+}
+
+// IsInodeStoreFileName reports whether name is an inode store file name.
+func IsInodeStoreFileName(name string) bool {
+	return strings.HasPrefix(name, InodeStoreFilePrefix) && strings.HasSuffix(name, InodeStoreFileSuffix)
+}
+
+// NewInodeStore opens the inode store file for the given jobID if it already
+// exists. If the file does not exist yet, it is created lazily on the first
+// write (GetOrAdd), so jobs that never use an inode leave no file behind.
+//
+// If the file already exists and is non-empty, it scans all records and
+// rebuilds the in-memory index so that subsequent writes continue from the
+// correct end-of-file offset rather than overwriting existing data from offset 0.
 func NewInodeStore(jobID JobID) (*InodeStore, error) {
-	f, err := os.OpenFile(
-		fmt.Sprintf("%s/inodeStore-%s.txt", filepath.Join(AzcopyJobPlanFolder), jobID.String()),
-		os.O_CREATE|os.O_RDWR, 0644,
-	)
+	path := InodeStoreFilePath(jobID)
+	store := &InodeStore{
+		index:    make(map[string]*inodeMeta),
+		filePath: path,
+	}
+
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return store, nil // no file yet; created lazily on first write
+		}
 		return nil, fmt.Errorf("failed to open inode store file: %w", err)
 	}
 
@@ -79,24 +113,20 @@ func NewInodeStore(jobID JobID) (*InodeStore, error) {
 	}
 
 	fileSize := fi.Size()
-	var index map[string]*inodeMeta
 	if fileSize > 0 {
 		// Existing file: scan all records to rebuild the index.
 		// Last occurrence of each inode wins because relocated records are appended.
-		index, err = rehydrateInodeStore(f, fileSize)
+		index, err := rehydrateInodeStore(f, fileSize)
 		if err != nil {
 			_ = f.Close()
 			return nil, fmt.Errorf("failed to rehydrate inode store: %w", err)
 		}
-	} else {
-		index = make(map[string]*inodeMeta)
+		store.index = index
 	}
 
-	return &InodeStore{
-		index:    index,
-		file:     f,
-		fileSize: fileSize,
-	}, nil
+	store.file = f
+	store.fileSize = fileSize
+	return store, nil
 }
 
 // NewInodeStoreFromBackend creates an InodeStore from an existing backend.
@@ -227,6 +257,24 @@ func (s *InodeStore) readRecord(meta *inodeMeta) (firstPath, anchor string, err 
 	return parts[1], parts[2], nil
 }
 
+// ensureFileLocked creates the backing file on first use if it does not exist.
+// It is idempotent and must be called with s.mu write lock held, so concurrent
+// GetOrAdd calls cannot race to create or open the file more than once.
+func (s *InodeStore) ensureFileLocked() error {
+	if s.closed {
+		return errInodeStoreClosed
+	}
+	if s.file != nil {
+		return nil
+	}
+	f, err := os.OpenFile(s.filePath, os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
+		return fmt.Errorf("failed to open inode store file: %w", err)
+	}
+	s.file = f
+	return nil
+}
+
 // GetOrAdd registers a path for the given inode.
 // If the inode is new, writes a record to disk and returns ("", false, nil).
 // If the inode was seen before, returns (firstPath, true, nil) and
@@ -234,6 +282,10 @@ func (s *InodeStore) readRecord(meta *inodeMeta) (firstPath, anchor string, err 
 func (s *InodeStore) GetOrAdd(inode, path string) (existingPath string, exists bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if err := s.ensureFileLocked(); err != nil {
+		return "", false, err
+	}
 
 	if meta, ok := s.index[inode]; ok {
 		// Inode seen before → read current record from disk
@@ -264,8 +316,11 @@ func (s *InodeStore) GetAnchor(inode string) (string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	if s.closed {
+		return "", errInodeStoreClosed
+	}
 	meta, ok := s.index[inode]
-	if !ok {
+	if !ok || s.file == nil {
 		return "", fmt.Errorf("anchor for inode %s not found", inode)
 	}
 	_, anchor, err := s.readRecord(meta)
@@ -276,9 +331,22 @@ func (s *InodeStore) GetAnchor(inode string) (string, error) {
 }
 
 // Close releases the resources held by the InodeStore, including the backing file.
+// It is idempotent and safe to call on a store that never opened a file.
 func (s *InodeStore) Close() error {
-	if s == nil || s.file == nil {
+	if s == nil {
 		return nil
 	}
-	return s.file.Close()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	if s.file == nil {
+		return nil
+	}
+	err := s.file.Close()
+	s.file = nil
+	return err
 }
