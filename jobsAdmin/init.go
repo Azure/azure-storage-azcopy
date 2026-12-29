@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -538,60 +539,100 @@ func resurrectJobSummary(jm ste.IJobMgr) common.ListJobSummaryResponse {
 	return js
 }
 
-// ListJobTransfers api returns the list of transfer with specific status for given jobId in http response
+// ListJobTransfers lists matching transfers in part order. For saved jobs,
+// scan one plan at a time so the job manager never retains the whole job.
 func ListJobTransfers(r common.ListJobTransfersRequest) common.ListJobTransfersResponse {
-	// getJobPartInfoReferenceFromMap gives the JobPartPlanInfo Pointer for given JobId and partNumber
-	jm, found := JobsAdmin.JobMgr(r.JobID)
-	if !found {
-		// Job with JobId does not exists
-		// Search the plan files in Azcopy folder
-		// and resurrect the Job
-		if !JobsAdmin.ResurrectJob(r.JobID, nil, nil, false, warnJobErrorHandler{jobID: r.JobID}) {
-			return common.ListJobTransfersResponse{
-				ErrorMsg: fmt.Sprintf("no job with JobId %v exists", r.JobID),
-			}
-		}
-		// If the job manager was not found, then Job was resurrected
-		// Get the Job manager again for given JobId
-		jm, _ = JobsAdmin.JobMgr(r.JobID)
-	}
-
-	ljt := common.ListJobTransfersResponse{
-		JobID:   r.JobID,
-		Details: []common.TransferDetail{},
-	}
-	for partNum := ste.PartNumber(0); true; partNum++ {
-		jpm, found := jm.JobPartMgr(partNum)
-		if !found {
-			break
-		}
-		// jPartPlan represents the memory map JobPartPlanHeader for given jobid and part number
-		jpp := jpm.Plan()
-		// numTransfer := jPartPlan.NumTransfers
-		// transferStatusList represents the list containing number of transfer for given jobID and part number
-		for t := uint32(0); t < jpp.NumTransfers; t++ {
-			// getting transfer header of transfer at index index for given jobId and part number
-			transferEntry := jpp.Transfer(t)
-			// If the expected status is not to list all transfer and
-			// if the transfer status is not equal to the given status
-			// skip the transfer.
-			// If the given status is failed and the current transfer status is <= -1,
-			// it means transfer failed and could have failed because of some other reason.
-			// In this case we don't skip the transfer.
-			// For Example: In case with-status is Failed, transfers with status "BlobAlreadyExistsFailure"
-			// will also be included.
-			if r.OfStatus != common.ETransferStatus.All() &&
-				((transferEntry.TransferStatus() != r.OfStatus) &&
-					(r.OfStatus != common.ETransferStatus.Failed() || transferEntry.TransferStatus() > common.ETransferStatus.Failed())) {
+	result := common.ListJobTransfersResponse{JobID: r.JobID, Details: []common.TransferDetail{}}
+	jm, active := JobsAdmin.JobMgr(r.JobID)
+	appendTransfers := func(plan *ste.JobPartPlanHeader) {
+		for i := uint32(0); i < plan.NumTransfers; i++ {
+			entry := plan.Transfer(i)
+			status := entry.TransferStatus()
+			// Failed also includes the more specific negative transfer statuses.
+			if r.OfStatus != common.ETransferStatus.All() && status != r.OfStatus &&
+				(r.OfStatus != common.ETransferStatus.Failed() || status > common.ETransferStatus.Failed()) {
 				continue
 			}
-			// getting source and destination of a transfer at index index for given jobId and part number.
-			src, dst, isFolder := jpp.TransferSrcDstStrings(t)
-			ljt.Details = append(ljt.Details,
-				common.TransferDetail{Src: src, Dst: dst, IsFolderProperties: isFolder, TransferStatus: transferEntry.TransferStatus(), ErrorCode: transferEntry.ErrorCode()})
+
+			src, dst, isFolder := plan.TransferSrcDstStrings(i)
+			if !active {
+				// A relative path can point directly into the mapping we're about to release.
+				src, dst = strings.Clone(src), strings.Clone(dst)
+			}
+			result.Details = append(result.Details, common.TransferDetail{
+				Src: src, Dst: dst, IsFolderProperties: isFolder, TransferStatus: status, ErrorCode: entry.ErrorCode(),
+			})
 		}
 	}
-	return ljt
+
+	if active {
+		for partNum := ste.PartNumber(0); ; partNum++ {
+			jpm, found := jm.JobPartMgr(partNum)
+			if !found {
+				break
+			}
+			appendTransfers(jpm.Plan())
+		}
+		return result
+	}
+
+	var total uint64
+	var nextPart ste.PartNumber
+	for _, file := range jobPlanFiles(r.JobID) {
+		name := ste.JobPartPlanFileName(file.Name())
+		id, partNum, err := name.Parse()
+		if err != nil || id != r.JobID {
+			continue
+		}
+		err = readJobPart(name, func(plan *ste.JobPartPlanHeader) {
+			// The size warning counts every transfer, even if none match the filter.
+			total += uint64(plan.NumTransfers)
+			if total > common.RECOMMENDED_OBJECTS_COUNT {
+				if hooks := common.GetLifecycleMgr(); hooks != nil && hooks.Warn != nil {
+					common.WarnIfTooManyObjects()
+				}
+			}
+			// Like JobPartMgr above, list only contiguous parts starting at zero.
+			if partNum == nextPart {
+				appendTransfers(plan)
+				nextPart++
+			}
+		})
+		if err != nil {
+			return common.ListJobTransfersResponse{ErrorMsg: err.Error()}
+		}
+	}
+	if nextPart == 0 {
+		return common.ListJobTransfersResponse{ErrorMsg: fmt.Sprintf("no job with JobId %v exists", r.JobID)}
+	}
+	return result
+}
+
+// readJobPart keeps the plan valid only for the duration of visit. A file
+// removed or emptied since discovery leaves a gap in the listing.
+func readJobPart(name ste.JobPartPlanFileName, visit func(*ste.JobPartPlanHeader)) error {
+	// Use the same mapping mode as ste.JobPartPlanFileName.Map. Open once
+	// so the size check and mapping refer to the same file.
+	file, err := os.OpenFile(name.GetJobPartPlanPath(), os.O_RDWR, common.DEFAULT_FILE_PERM)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || info.Size() == 0 {
+		return err
+	}
+
+	mmf, err := common.NewMMF(file, true, 0, info.Size())
+	if err != nil {
+		return err
+	}
+	defer mmf.Unmap()
+	visit((*ste.JobPartPlanMMF)(mmf).Plan())
+	return nil
 }
 
 // GetJobDetails api returns the job FromTo info.

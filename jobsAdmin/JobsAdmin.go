@@ -330,29 +330,29 @@ func (ja *jobsAdmin) SuccessfulBytesInActiveFiles() uint64 {
 }
 */
 
+// jobPlanFiles takes the same ordered snapshot for a listing and for job resurrection.
+func jobPlanFiles(jobID common.JobID) []os.FileInfo {
+	prefix := jobID.String()
+	ext := fmt.Sprintf(".steV%d", ste.DataSchemaVersion)
+	var files []os.FileInfo
+	_ = filepath.Walk(common.AzcopyJobPlanFolder, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() && info.Size() != 0 && strings.HasPrefix(info.Name(), prefix) && strings.HasSuffix(info.Name(), ext) {
+			files = append(files, info)
+		}
+		return nil
+	})
+	sort.Sort(sortPlanFiles{Files: files})
+	return files
+}
+
 func (ja *jobsAdmin) ResurrectJob(jobId common.JobID,
 	srcServiceClient *common.ServiceClient,
 	dstServiceClient *common.ServiceClient,
 	srcIsOAuth bool, jobErrorHandler common.JobErrorHandler) bool {
-	// Search the existing plan files for the PartPlans for the given jobId
-	// only the files which are not empty and have JobId has prefix and DataSchemaVersion as Suffix
-	// are include in the result
-	files := func(prefix, ext string) []os.FileInfo {
-		var files []os.FileInfo
-		_ = filepath.Walk(common.AzcopyJobPlanFolder, func(path string, fileInfo os.FileInfo, _ error) error {
-			if !fileInfo.IsDir() && fileInfo.Size() != 0 && strings.HasPrefix(fileInfo.Name(), prefix) && strings.HasSuffix(fileInfo.Name(), ext) {
-				files = append(files, fileInfo)
-			}
-			return nil
-		})
-		return files
-	}(jobId.String(), fmt.Sprintf(".steV%d", ste.DataSchemaVersion))
-	// If no files with JobId exists then return false
+	files := jobPlanFiles(jobId)
 	if len(files) == 0 {
 		return false
 	}
-	// sort the JobPartPlan files with respect to Part Number
-	sort.Sort(sortPlanFiles{Files: files})
 	for f := 0; f < len(files); f++ {
 		planFile := ste.JobPartPlanFileName(files[f].Name())
 		jobID, partNum, err := planFile.Parse()
