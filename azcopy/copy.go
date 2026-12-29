@@ -216,10 +216,8 @@ func (c *Client) Copy(ctx context.Context, src, dest string, opts CopyOptions) (
 		return CopyResult{}, err
 	} else {
 
-		// Make AUTO default for Azure Files since Azure Files throttles too easily unless user specified concurrency value
 		if jobsAdmin.JobsAdmin != nil &&
-			(t.opts.fromTo.From().IsFile() || (t.opts.fromTo.To().IsFile() &&
-				common.GetEnvironmentVariable(common.EEnvironmentVariable.ConcurrencyValue()) == "")) {
+			shouldAutoTuneForAzureFiles(t.opts.fromTo, common.GetEnvironmentVariable(common.EEnvironmentVariable.ConcurrencyValue())) {
 			jobsAdmin.JobsAdmin.SetConcurrencySettingsToAuto()
 		}
 
@@ -339,4 +337,11 @@ func newCopyTransferExecutor(jobID common.JobID, cookedOpts *CookedTransferOptio
 	}
 
 	return &transferExecutor{opts: cookedOpts, trp: copyRemote, tpt: progressTracker, inodeStore: store}, nil
+}
+
+// shouldAutoTuneForAzureFiles reports whether concurrency should default to AUTO.
+// Azure Files throttles too easily, so AUTO is the default when either end is Azure Files,
+// unless the user specified a concurrency value via AZCOPY_CONCURRENCY_VALUE.
+func shouldAutoTuneForAzureFiles(fromTo common.FromTo, concurrencyEnvValue string) bool {
+	return (fromTo.From().IsFile() || fromTo.To().IsFile()) && concurrencyEnvValue == ""
 }
