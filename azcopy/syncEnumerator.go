@@ -329,10 +329,18 @@ func (s *syncer) initEnumerator(ctx context.Context, logLevel common.LogLevel, m
 			// can cause stale comparisons.
 			preferSMBTime = false
 		}
-		comparatorInstance := NewSyncSourceComparator(indexer, transferScheduler.ScheduleSyncRemoveSetPropertiesTransfer, deleteScheduler, hardlinkDeleteScheduler, s.opts.compareHash, preferSMBTime, s.opts.mirrorMode, s.inodeStore)
+		archivedSources := newArchivedSourceWarner(s.opts.includeBlobTiers)
+		comparatorInstance := NewSyncSourceComparator(indexer, archivedSources.wrap(transferScheduler.ScheduleSyncRemoveSetPropertiesTransfer), deleteScheduler, hardlinkDeleteScheduler, s.opts.compareHash, preferSMBTime, s.opts.mirrorMode, s.inodeStore)
 		comparator = comparatorInstance.ProcessIfNecessary
+		// Validation limits the tier filters to Blob sources. Those are download or S2S jobs, which take this branch and enumerate the source second.
+		tierFilter := traverser.NewBlobTierFilter(s.opts.includeBlobTiers, s.opts.excludeBlobTiers)
+		if tierFilter != nil {
+			comparator = keepDestinationOfFilteredTiers(tierFilter, indexer, comparator)
+		}
 
 		finalize = func() error {
+			tierFilter.ReportExclusions()
+			archivedSources.report()
 
 			err = comparatorInstance.ProcessPendingHardlinks()
 			if err != nil {
@@ -363,4 +371,23 @@ func (s *syncer) initEnumerator(ctx context.Context, logLevel common.LogLevel, m
 
 func isDestinationCaseInsensitive(fromTo common.FromTo) bool {
 	return fromTo.IsDownload() && runtime.GOOS == "windows"
+}
+
+// keepDestinationOfFilteredTiers skips source blobs that the tier filters skip. The tier filter is kept out of the
+// shared sync filters because the destination's copy of a skipped blob is usually in another tier (or is a local
+// file with no tier), so it would be judged differently and could be deleted by --delete-destination as an extra.
+// Instead, a skipped source blob removes its destination entry from the index, which keeps that destination object.
+func keepDestinationOfFilteredTiers(tierFilter *traverser.BlobTierFilter, destinationIndex *traverser.ObjectIndexer, next traverser.ObjectProcessor) traverser.ObjectProcessor {
+	return func(sourceObject traverser.StoredObject) error {
+		if sourceObject.EntityType != common.EEntityType.File() || tierFilter.DoesPass(sourceObject) {
+			return next(sourceObject)
+		}
+
+		relPath := sourceObject.RelativePath
+		if destinationIndex.IsDestinationCaseInsensitive {
+			relPath = strings.ToLower(relPath)
+		}
+		delete(destinationIndex.IndexMap, relPath)
+		return nil
+	}
 }

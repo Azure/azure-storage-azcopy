@@ -4,7 +4,9 @@ import (
 	"context"
 	"testing"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-storage-azcopy/v10/common"
+	"github.com/Azure/azure-storage-azcopy/v10/traverser"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -155,4 +157,95 @@ func TestValidateProtocolCompatibility_ConditionalLogic(t *testing.T) {
 	// Test that Local->Blob doesn't call validation (should not panic with nil clients)
 	err = ValidateProtocolCompatibility(ctx, common.EFromTo.LocalBlob(), src, dst, nil, nil)
 	a.NoError(err, "Local->Blob should skip validation and not panic with nil service clients")
+}
+
+func TestValidateBlobTierFilters(t *testing.T) {
+	a := assert.New(t)
+	archive := []blob.AccessTier{blob.AccessTierArchive}
+	hot := []blob.AccessTier{blob.AccessTierHot}
+
+	a.NoError(ValidateBlobTierFilters(nil, nil, common.EFromTo.LocalBlob()))
+	for _, fromTo := range []common.FromTo{common.EFromTo.BlobLocal(), common.EFromTo.BlobBlob(), common.EFromTo.BlobFSBlobFS()} {
+		a.NoError(ValidateBlobTierFilters(hot, archive, fromTo), fromTo.String())
+	}
+	for _, fromTo := range []common.FromTo{common.EFromTo.LocalBlob(), common.EFromTo.FileBlob(), common.EFromTo.S3Blob()} {
+		a.ErrorContains(ValidateBlobTierFilters(nil, archive, fromTo), "--exclude-blob-tier only applies", fromTo.String())
+		a.ErrorContains(ValidateBlobTierFilters(hot, nil, fromTo), "--include-blob-tier only applies", fromTo.String())
+		a.ErrorContains(ValidateBlobTierFilters(hot, archive, fromTo), "--include-blob-tier and --exclude-blob-tier only apply", fromTo.String())
+	}
+}
+
+func TestArchivedSourceWarner(t *testing.T) {
+	a := assert.New(t)
+	var warnings []string
+	hooks := common.NewJobUIHooks()
+	hooks.Warn = func(msg string) { warnings = append(warnings, msg) }
+	previous := common.GetLifecycleMgr()
+	common.SetUIHooks(hooks)
+	t.Cleanup(func() { common.SetUIHooks(previous) })
+
+	(&archivedSourceWarner{}).report()
+	a.Empty(warnings, "no archived blobs, no warning")
+
+	warner := &archivedSourceWarner{}
+	processed := 0
+	process := warner.wrap(func(traverser.StoredObject) error { processed++; return nil })
+	for _, object := range []traverser.StoredObject{
+		{EntityType: common.EEntityType.File(), BlobAccessTier: blob.AccessTierHot},
+		{EntityType: common.EEntityType.File(), BlobAccessTier: blob.AccessTierArchive},
+		{EntityType: common.EEntityType.File(), BlobAccessTier: "archive"},
+		{EntityType: common.EEntityType.Folder(), BlobAccessTier: blob.AccessTierArchive},
+	} {
+		a.NoError(process(object))
+	}
+
+	a.Equal(4, processed, "every object is still scheduled")
+	a.Equal([]string{archivedSourceWarning}, warnings, "warns once, on the first archived blob")
+	warner.report()
+	a.Len(warnings, 2)
+	a.Contains(warnings[1], "2 scheduled source blob(s) are in the Archive tier")
+
+	// --include-blob-tier with Archive warns up front, and not again with the --exclude-blob-tier suggestion.
+	warnings = nil
+	newArchivedSourceWarner([]blob.AccessTier{blob.AccessTierHot})
+	a.Empty(warnings, "no warning until an archived blob is seen")
+	warner = newArchivedSourceWarner([]blob.AccessTier{blob.AccessTierHot, "archive"})
+	a.Equal([]string{archiveIncludedWarning}, warnings)
+	a.NoError(warner.wrap(func(traverser.StoredObject) error { return nil })(
+		traverser.StoredObject{EntityType: common.EEntityType.File(), BlobAccessTier: blob.AccessTierArchive}))
+	a.Len(warnings, 1)
+}
+
+func TestKeepDestinationOfFilteredTiers(t *testing.T) {
+	a := assert.New(t)
+	file := func(path string, tier blob.AccessTier) traverser.StoredObject {
+		return traverser.StoredObject{RelativePath: path, EntityType: common.EEntityType.File(), BlobAccessTier: tier}
+	}
+
+	for _, tierFilter := range []*traverser.BlobTierFilter{
+		traverser.NewBlobTierFilter(nil, []blob.AccessTier{blob.AccessTierArchive}),
+		traverser.NewBlobTierFilter([]blob.AccessTier{blob.AccessTierHot}, nil),
+	} {
+		for _, caseInsensitive := range []bool{false, true} {
+			// The destination has an earlier copy of a now-archived blob (a local file, so no tier) and a real extra.
+			index := traverser.NewObjectIndexer()
+			index.IsDestinationCaseInsensitive = caseInsensitive
+			a.NoError(index.Store(file("dir/archived.txt", "")))
+			a.NoError(index.Store(file("extra.txt", "")))
+
+			var compared []string
+			process := keepDestinationOfFilteredTiers(tierFilter, index, func(object traverser.StoredObject) error {
+				compared = append(compared, object.RelativePath)
+				return nil
+			})
+
+			a.NoError(process(file(common.Iff(caseInsensitive, "DIR/Archived.txt", "dir/archived.txt"), blob.AccessTierArchive)))
+			a.NoError(process(file("hot.txt", blob.AccessTierHot)))
+
+			a.Equal([]string{"hot.txt"}, compared)
+			// Whatever is left in the index is deleted by --delete-destination.
+			a.NotContains(index.IndexMap, "dir/archived.txt")
+			a.Contains(index.IndexMap, "extra.txt")
+		}
+	}
 }

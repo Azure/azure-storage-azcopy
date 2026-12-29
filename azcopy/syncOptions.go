@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-storage-azcopy/v10/common"
 	"github.com/Azure/azure-storage-azcopy/v10/telemetry"
 	"github.com/Azure/azure-storage-azcopy/v10/traverser"
@@ -44,6 +45,8 @@ type cookedSyncOptions struct {
 	blockSize               int64
 	putBlobSize             int64
 	filterOptions           traverser.FilterOptions
+	includeBlobTiers        []blob.AccessTier // source only; see keepDestinationOfFilteredTiers
+	excludeBlobTiers        []blob.AccessTier // source only; see keepDestinationOfFilteredTiers
 	deleteDestination       common.DeleteDestination
 	putMd5                  bool                        // TODO: (gapra) Should we make this an enum called PutHash for None/MD5? So user can set the HashType?
 	checkMd5                common.HashValidationOption // TODO (gapra) Same comment as above
@@ -175,6 +178,8 @@ func (s *cookedSyncOptions) applyDefaultsAndInferOptions(opts SyncOptions) (err 
 		IncludeRegex:      opts.IncludeRegex,
 		ExcludeRegex:      opts.ExcludeRegex,
 	}
+	s.includeBlobTiers = opts.IncludeBlobTiers
+	s.excludeBlobTiers = opts.ExcludeBlobTiers
 	s.deleteDestination = opts.DeleteDestination
 	s.putMd5 = opts.PutHash
 	s.checkMd5 = opts.CheckHash
@@ -320,6 +325,10 @@ func (s *cookedSyncOptions) validateOptions() (err error) {
 	}
 
 	if err = ValidateMd5Option(s.checkMd5, s.fromTo); err != nil {
+		return err
+	}
+
+	if err = ValidateBlobTierFilters(s.includeBlobTiers, s.excludeBlobTiers, s.fromTo); err != nil {
 		return err
 	}
 

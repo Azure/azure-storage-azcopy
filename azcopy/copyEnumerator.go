@@ -316,6 +316,7 @@ func (t *transferExecutor) initCopyEnumerator(ctx context.Context, logLevel comm
 	common.LogToJobLogWithPrefix(folderMessage, common.LogInfo)
 
 	transferScheduler := t.newCopyTransferProcessor(NumOfFilesPerDispatchJobPart, jobPartOrder)
+	archivedSources := newArchivedSourceWarner(t.opts.filterOptions.IncludeBlobTiers)
 
 	processor := func(object traverser.StoredObject) error {
 		if err := t.tpt.shapeTracker.recordScanned(object); err != nil {
@@ -353,9 +354,12 @@ func (t *transferExecutor) initCopyEnumerator(ctx context.Context, logLevel comm
 
 		srcRelPath := t.MakeEscapedRelativePath(true, isDestDir, object)
 		dstRelPath := t.MakeEscapedRelativePath(false, isDestDir, object)
+		archivedSources.observe(object)
 		return transferScheduler.scheduleTransfer(srcRelPath, dstRelPath, object)
 	}
 	finalizer := func() error {
+		traverser.ReportFilterExclusions(filters)
+		archivedSources.report()
 		_, err := transferScheduler.DispatchFinalPart()
 		// cleanly exits if nothing is scheduled.
 		if err != nil && err != NothingScheduledError {

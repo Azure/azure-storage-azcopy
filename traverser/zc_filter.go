@@ -25,6 +25,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
@@ -72,6 +73,107 @@ func buildExcludeBlobTypeFilter(blobTypes []blob.BlobType) []ObjectFilter {
 	}
 
 	return append(ret, &ExcludeBlobTypeFilter{BlobTypes: excludeSet})
+}
+
+// BlobTierFilter keeps or skips source blobs by access tier: --include-blob-tier keeps only blobs in the listed tiers,
+// and --exclude-blob-tier skips blobs in the listed tiers, typically Archive blobs, which can't be read until they're
+// rehydrated. It counts what it skips so the job can report it, rather than leaving the data silently missing.
+type BlobTierFilter struct {
+	include, exclude        map[string]bool // lower-case tier names
+	includeNames            []string
+	excludeNames            []string
+	notIncluded, excluded   atomic.Int64
+	notIncludedWithoutATier atomic.Int64
+}
+
+// NewBlobTierFilter returns nil when no tiers are given.
+func NewBlobTierFilter(include, exclude []blob.AccessTier) *BlobTierFilter {
+	if len(include) == 0 && len(exclude) == 0 {
+		return nil
+	}
+
+	f := &BlobTierFilter{}
+	f.include, f.includeNames = tierSet(include)
+	f.exclude, f.excludeNames = tierSet(exclude)
+	return f
+}
+
+func tierSet(tiers []blob.AccessTier) (map[string]bool, []string) {
+	set := make(map[string]bool, len(tiers))
+	var names []string
+	for _, tier := range tiers {
+		key := strings.ToLower(string(tier))
+		if !set[key] {
+			set[key] = true
+			names = append(names, string(tier))
+		}
+	}
+	return set, names
+}
+
+func (f *BlobTierFilter) DoesSupportThisOS() (msg string, supported bool) {
+	return "", true
+}
+
+func (f *BlobTierFilter) AppliesOnlyToFiles() bool {
+	return true
+}
+
+// DoesPass keeps a blob unless --include-blob-tier is set and its tier isn't listed (blobs without a tier, such as page
+// and append blobs or blobs in premium accounts, aren't in any listed tier), or its tier is in --exclude-blob-tier.
+func (f *BlobTierFilter) DoesPass(object StoredObject) bool {
+	tier := strings.ToLower(string(object.BlobAccessTier))
+	if len(f.include) > 0 && !f.include[tier] {
+		f.notIncluded.Add(1)
+		if tier == "" {
+			f.notIncludedWithoutATier.Add(1)
+		}
+		return false
+	}
+	if tier != "" && f.exclude[tier] {
+		f.excluded.Add(1)
+		return false
+	}
+	return true
+}
+
+// SkippedCount returns how many blobs the filter has skipped so far, for either flag.
+func (f *BlobTierFilter) SkippedCount() int64 {
+	return f.notIncluded.Load() + f.excluded.Load()
+}
+
+// ReportExclusions tells the user (and the job log) how many blobs each flag skipped. It does nothing if none were.
+func (f *BlobTierFilter) ReportExclusions() {
+	if f == nil {
+		return
+	}
+
+	var messages []string
+	if count := f.notIncluded.Load(); count > 0 {
+		msg := fmt.Sprintf("Skipped %d source blob(s) that aren't in the %s access tier(s) because of --include-blob-tier. They were not transferred.",
+			count, strings.Join(f.includeNames, ", "))
+		if withoutATier := f.notIncludedWithoutATier.Load(); withoutATier > 0 {
+			msg += fmt.Sprintf(" This includes %d blob(s) with no access tier (page or append blobs, or blobs in a premium account).", withoutATier)
+		}
+		messages = append(messages, msg)
+	}
+	if count := f.excluded.Load(); count > 0 {
+		messages = append(messages, fmt.Sprintf("Excluded %d source blob(s) in the %s access tier(s) because of --exclude-blob-tier. They were not transferred.",
+			count, strings.Join(f.excludeNames, ", ")))
+	}
+	for _, msg := range messages {
+		common.GetLifecycleMgr().Info(msg)
+		common.LogToJobLogWithPrefix(msg, common.LogInfo)
+	}
+}
+
+// ReportFilterExclusions reports exclusion counts for any counting filters in the list.
+func ReportFilterExclusions(filters []ObjectFilter) {
+	for _, filter := range filters {
+		if tierFilter, ok := filter.(*BlobTierFilter); ok {
+			tierFilter.ReportExclusions()
+		}
+	}
 }
 
 // excludeContainerFilter filters out container names that must be excluded
@@ -506,6 +608,8 @@ type FilterOptions struct {
 	IncludeBefore     *time.Time
 	IncludeAfter      *time.Time
 	ExcludeBlobTypes  []blob.BlobType
+	IncludeBlobTiers  []blob.AccessTier
+	ExcludeBlobTiers  []blob.AccessTier
 	IncludePatterns   []string
 	ExcludePatterns   []string
 	ExcludePaths      []string
@@ -547,6 +651,11 @@ func BuildFilters(fromTo common.FromTo, source common.ResourceString, recursive 
 	filters = append(filters, BuildRegexFilters(opts.ExcludeRegex, false)...)
 
 	filters = append(filters, buildExcludeBlobTypeFilter(opts.ExcludeBlobTypes)...)
+
+	// Last, so it only counts blobs that every other filter let through.
+	if tierFilter := NewBlobTierFilter(opts.IncludeBlobTiers, opts.ExcludeBlobTiers); tierFilter != nil {
+		filters = append(filters, tierFilter)
+	}
 
 	// after making all filters, log any search prefix computed from them
 	if prefixFilter := FilterSet(filters).GetEnumerationPreFilter(recursive); prefixFilter != "" {
