@@ -29,6 +29,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/directory"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/file"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/fileerror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/service"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/share"
 	"github.com/Azure/azure-storage-azcopy/v10/common/buildmode"
@@ -63,6 +64,9 @@ type fileTraverser struct {
 
 	errorChannel                chan<- TraverserErrorItemInfo
 	incrementEnumerationFailure func(common.EntityType)
+
+	// isSyncDestination indicates this traverser is enumerating the destination side of a sync job.
+	isSyncDestination bool
 
 	// skipRootProperties bool // if true, we skip properties of the root directory/file
 	skipRootProperties bool
@@ -627,6 +631,19 @@ func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor ObjectPro
 				})
 				return allDotsErr
 			}
+			// A non-recursive sync destination lists only the directory being synced, so a not-found
+			// listing means that directory does not exist on the target yet. The sync orchestrator treats
+			// this as "destination not present" and copies everything, so it is not an enumeration failure
+			// and must not be reported to the error channel (where Mover would fail the job on it).
+			if t.isSyncDestination && !t.recursive && strings.Contains(workerError.Error(), listErrPrefix) &&
+				fileerror.HasCode(workerError, fileerror.ResourceNotFound, fileerror.ParentNotFound) {
+				if common.AzcopyScanningLogger != nil {
+					common.AzcopyScanningLogger.Log(common.LogInfo,
+						fmt.Sprintf("Sync destination directory %s does not exist; treating it as not present: %v",
+							targetURLParts.DirectoryOrFilePath, workerError))
+				}
+				return workerError
+			}
 			if !buildmode.IsMover {
 				common.GetLifecycleMgr().Info("Failed to scan Directory/File " + relativePath + ". Logging errors in scanning logs.")
 			}
@@ -680,6 +697,7 @@ func NewFileTraverser(rawURL string, serviceClient *service.Client, ctx context.
 		fromTo:                      opts.FromTo,
 		errorChannel:                opts.ErrorChannel,
 		incrementEnumerationFailure: opts.IncrementEnumerationFailure,
+		isSyncDestination:           opts.IsSyncDestination,
 	}
 
 	// Meter enumeration (metadata) IOPS against the source share's per-share

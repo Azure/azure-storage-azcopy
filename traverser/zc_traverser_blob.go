@@ -317,7 +317,7 @@ func (t *BlobTraverser) Traverse(preprocessor objectMorpher, processor ObjectPro
 			// If this is a sync destination traversal and we get a 404, it means the blob doesn't exist
 			// in the destination. We need to explicitly return the error so the sync orchestrator
 			// can handle it gracefully (e.g. set isDestinationPresent = false).
-			return fmt.Errorf("blob %s not found in destination. Err %s", blobName, respErr)
+			return fmt.Errorf("blob %s not found in destination (%s). Err %s", blobURLParts.BlobName, bloberror.BlobNotFound, respErr)
 		}
 	}
 
