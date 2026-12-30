@@ -49,6 +49,8 @@ const UseSyncOrchestrator = true
 var (
 	// notFoundErrors contains error messages that are considered normal during sync operations.
 	// These errors don't cause the sync to fail (e.g., 404 responses from target locations).
+	// InvalidResourceName means the path cannot exist on the target, so it is likewise treated as an
+	// absent destination: its transfers are scheduled and fail individually instead of failing the scan.
 	notFoundErrors []string = []string{
 		"ParentNotFound",
 		"BlobNotFound",
@@ -56,6 +58,7 @@ var (
 		"ResourceNotFound",
 		"ShareNotFound",
 		"ShareBeingDeleted",
+		"InvalidResourceName",
 	}
 )
 

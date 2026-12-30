@@ -678,6 +678,15 @@ func (t *BlobTraverser) ParallelList(containerClient *container.Client, containe
 	for x := range cCrawled {
 		item, workerError := x.Item()
 		if workerError != nil {
+			// The sync orchestrator treats a destination path whose name the target rejects as not present
+			// and lets its transfers fail individually, so it is not reported as a scan failure here.
+			if t.isSyncDestination && !t.recursive && bloberror.HasCode(workerError, bloberror.InvalidResourceName) {
+				if common.AzcopyScanningLogger != nil {
+					common.AzcopyScanningLogger.Log(common.LogInfo,
+						fmt.Sprintf("Sync destination path %s is not a valid name on the target; treating it as not present: %v", searchPrefix, workerError))
+				}
+				return workerError
+			}
 			countScanErrorAndSendToErrorChannel(t.ctx, t.errorChannel, t.incrementEnumerationFailure, ErrorBlobInfo{Error: workerError, Dir: true})
 			return workerError
 		}

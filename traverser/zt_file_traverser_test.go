@@ -147,10 +147,14 @@ func TestFileTraverserReportsIncompleteListingEntries(t *testing.T) {
 // newFilesNotFoundTraverser serves an Azure Files endpoint where every request for share/missing fails with errorCode.
 func newFilesNotFoundTraverser(t *testing.T, errorCode string, opts InitResourceTraverserOptions) *fileTraverser {
 	t.Helper()
+	status := http.StatusNotFound
+	if errorCode == "InvalidResourceName" {
+		status = http.StatusBadRequest
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("x-ms-error-code", errorCode)
 		w.Header().Set("Content-Type", "application/xml")
-		w.WriteHeader(http.StatusNotFound)
+		w.WriteHeader(status)
 		if r.Method != http.MethodHead {
 			fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><Error><Code>%s</Code><Message>The specified resource does not exist.</Message></Error>`, errorCode)
 		}
@@ -165,10 +169,10 @@ func newFilesNotFoundTraverser(t *testing.T, errorCode string, opts InitResource
 }
 
 // TestFileTraverserMissingSyncDestinationDirIsNotReported pins that a directory absent from a sync
-// destination is returned to the caller (which treats it as not present) without being sent to the error
-// channel, while the same failure on any other traversal is still reported.
+// destination, or whose name the target rejects, is returned to the caller (which treats it as not present)
+// without being sent to the error channel, while the same failure on any other traversal is still reported.
 func TestFileTraverserMissingSyncDestinationDirIsNotReported(t *testing.T) {
-	for _, errorCode := range []string{"ResourceNotFound", "ParentNotFound"} {
+	for _, errorCode := range []string{"ResourceNotFound", "ParentNotFound", "InvalidResourceName"} {
 		for _, isSyncDestination := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/isSyncDestination=%t", errorCode, isSyncDestination), func(t *testing.T) {
 				ch := make(chan TraverserErrorItemInfo, 4)

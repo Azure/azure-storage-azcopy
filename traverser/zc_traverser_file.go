@@ -632,14 +632,15 @@ func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor ObjectPro
 				return allDotsErr
 			}
 			// A non-recursive sync destination lists only the directory being synced, so a not-found
-			// listing means that directory does not exist on the target yet. The sync orchestrator treats
-			// this as "destination not present" and copies everything, so it is not an enumeration failure
-			// and must not be reported to the error channel (where Mover would fail the job on it).
+			// listing means that directory does not exist on the target yet, and InvalidResourceName means
+			// its name cannot exist there. The sync orchestrator treats both as "destination not present" and
+			// schedules the transfers, which then fail individually if the name is unsupported. So this is not
+			// an enumeration failure and must not be reported to the error channel (where Mover would fail the job on it).
 			if t.isSyncDestination && !t.recursive && strings.Contains(workerError.Error(), listErrPrefix) &&
-				fileerror.HasCode(workerError, fileerror.ResourceNotFound, fileerror.ParentNotFound) {
+				fileerror.HasCode(workerError, fileerror.ResourceNotFound, fileerror.ParentNotFound, fileerror.InvalidResourceName) {
 				if common.AzcopyScanningLogger != nil {
 					common.AzcopyScanningLogger.Log(common.LogInfo,
-						fmt.Sprintf("Sync destination directory %s does not exist; treating it as not present: %v",
+						fmt.Sprintf("Sync destination directory %s does not exist or its name is not valid on the target; treating it as not present: %v",
 							targetURLParts.DirectoryOrFilePath, workerError))
 				}
 				return workerError
