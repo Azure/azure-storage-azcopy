@@ -142,19 +142,20 @@ func newAzureFileSenderBase(jptm IJobPartTransferMgr, destination string, pacer 
 		client = shareClient.NewRootDirectoryClient().NewFileClient(directoryOrFilePath)
 	}
 
-	// Scope pacing to the source Azure Files share so the per-share dual-resource
-	// controller meters IOPS and dynamic bandwidth alongside the global --cap-mbps
-	// pacer, against the same share budget the enumeration scan pacer already uses.
+	// Scope pacing to the destination Azure Files share so the per-share
+	// controller meters its writes alongside the global --cap-mbps pacer.
 	// Non-Files/unresolvable shares fall back to the global pacer unchanged.
 	scopedPacer := pacer
+	ctx := jptm.Context()
 	file2FileCopy := enum.EEnvironmentVariable.EnableAzFilesProactiveStats().Get()
 	fromTo := jptm.FromTo()
 	if file2FileCopy == "true" && fromTo.From() == common.ELocation.File() && fromTo.To() == common.ELocation.File() {
-		if sp := common.GetOrCreateSharePacer(info.Source, 1); sp != nil {
+		if sp := common.GetOrCreateSharePacer(info.Destination, 1); sp != nil {
 			scopedPacer = newShareScopedPacer(pacer, sp)
+			ctx = withAzureFilesDestinationPacing(ctx, common.ShareKeyFromRawURL(info.Destination), sp)
 		} else {
 			common.TraceShareOnce("send:nopacer", common.LogInfo,
-				"transfer falling back to the global pacer: no share control for the source URL")
+				"transfer falling back to the global pacer: no share control for the destination URL")
 		}
 	} else {
 		// FileNFS is a distinct ELocation, so NFS File->File does not match above.
@@ -170,7 +171,7 @@ func newAzureFileSenderBase(jptm IJobPartTransferMgr, destination string, pacer 
 		chunkSize:            chunkSize,
 		numChunks:            numChunks,
 		pacer:                scopedPacer,
-		ctx:                  jptm.Context(),
+		ctx:                  ctx,
 		headersToApply:       props.SrcHTTPHeaders.ToFileHTTPHeaders(),
 		smbPropertiesToApply: file.SMBProperties{},
 		permissionsToApply:   file.Permissions{},

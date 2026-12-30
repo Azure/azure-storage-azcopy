@@ -224,7 +224,7 @@ func (u *azureFileSenderBase) addPermissionsToHeaders(info *TransferInfo, destUR
 
 	if u.permissionsToApply.Permission != nil && len(*u.permissionsToApply.Permission) > FilesServiceMaxSDDLSize {
 		sipm := u.jptm.SecurityInfoPersistenceManager()
-		pkey, err := sipm.PutSDDL(*u.permissionsToApply.Permission, u.shareClient)
+		pkey, err := sipm.PutSDDL(u.ctx, *u.permissionsToApply.Permission, u.shareClient)
 		u.permissionsToApply.PermissionKey = &pkey
 		if err != nil {
 			return "Putting permissions", err

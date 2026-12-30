@@ -45,6 +45,10 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, options *SyncE
 	if ctx == nil {
 		return nil, fmt.Errorf("a context is required for sync")
 	}
+	ctx = withEnumerationRateLimiting(ctx, cca.jobID,
+		rateLimitEnumerationTarget{cca.source, cca.fromTo.From(), common.RateLimitSource},
+		rateLimitEnumerationTarget{cca.destination, cca.fromTo.To(), common.RateLimitTarget})
+
 	source, destination, err := cca.syncResourceStrings()
 	if err != nil {
 		return nil, err

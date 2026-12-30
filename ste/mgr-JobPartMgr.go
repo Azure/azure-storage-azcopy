@@ -127,7 +127,7 @@ func NewClientOptions(retry policy.RetryOptions, telemetry policy.TelemetryOptio
 
 	// newAzureFilesThrottlePolicy feeds Azure Files 429/503 responses into the
 	// per-share dual-resource controller's fast reactive path (no-op otherwise).
-	perRetryPolicies := []policy.Policy{newRetryNotificationPolicy(), newLogPolicy(log), newStatsPolicy(), newAzureFilesThrottlePolicy(),
+	perRetryPolicies := []policy.Policy{newRetryNotificationPolicy(), newLogPolicy(log), newStatsPolicy(), newAzureFilesThrottlePolicy(), newRateLimitObservationPolicy(),
 		NewTokenReauthPolicy(targetAuth, NewTokenReauthPolicyOptions{srcAuth}), // these will resolve to nil
 		NewSourceAuthPolicy(srcCred)}
 
@@ -401,6 +401,7 @@ func (jpm *jobPartMgr) ScheduleTransfers(jobCtx context.Context) {
 
 		//build transferInfo after we've set transferIndex
 		jptm.transferInfo = jptm.Info()
+		jptm.ctx = withRateLimitTransfer(jptm.ctx, plan.FromTo, jptm.transferInfo)
 		//populate transfer info with the provider for custom s3 credential provider
 		var credProvider credentials.Provider = nil
 		creds := jobCtx.Value("customS3Creds")

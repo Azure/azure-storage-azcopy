@@ -464,6 +464,15 @@ func (eEnvironmentVariable) EnableAzFilesProactiveStats() EnvironmentVariable {
 	}
 }
 
+// RateLimitAdaptive selects the worker-local adaptive rate limiter mode.
+func (eEnvironmentVariable) RateLimitAdaptive() EnvironmentVariable {
+	return EnvironmentVariable{
+		Name:         "AZCOPY_RATE_LIMIT_ADAPTIVE",
+		DefaultValue: "enforce",
+		Description:  "Worker-local adaptive rate limiting for Blob, S3 and on-premises transfers. 'off' only observes responses; 'shadow' runs the controllers and logs their decisions without delaying requests; 'enforce' (default) also paces each HTTP attempt to the controller rates.",
+	}
+}
+
 func (eEnvironmentVariable) UserDir() EnvironmentVariable {
 	// Only used internally, not listed in the environment variables.
 	return EnvironmentVariable{

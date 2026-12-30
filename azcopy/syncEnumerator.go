@@ -109,7 +109,13 @@ func (s *syncExecutor) initSyncEnumerator(ctx context.Context, logLevel common.L
 	}
 
 	// verify that the traversers are targeting the same type of resources
-	sourceIsDir, _ := sourceTraverser.IsDirectory(true)
+	sourceIsDir, sourceErr := sourceTraverser.IsDirectory(true)
+	// If the source doesn't exist, return the error directly instead of falling through
+	// to the resource type mismatch check which produces a confusing error message.
+	if sourceErr != nil && !s.opts.fromTo.From().IsRemote() {
+		return nil, fmt.Errorf("failed to scan source %s due to %w", s.opts.source.Value, sourceErr)
+	}
+
 	destIsDir, err := destinationTraverser.IsDirectory(true)
 
 	var resourceMismatchError = errors.New("trying to sync between different resource types (either file <-> directory or directory <-> file) which is not allowed." +

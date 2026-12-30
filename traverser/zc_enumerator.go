@@ -439,8 +439,8 @@ type InitResourceTraverserOptions struct {
 	IncrementNotTransferred func(common.EntityType)
 
 	// IsSyncDestination indicates this traverser targets the destination side of a job.
-	// Used to return specific not-found errors that the sync orchestrator handles gracefully,
-	// and to keep per-share throttling stats polling on the source share only.
+	// Used to return specific not-found errors that the sync orchestrator handles gracefully
+	// and to attribute enumeration rate limiting to the destination.
 	IsSyncDestination bool
 
 	// SuppressCrawlStats avoids per-directory diagnostics when an outer sync crawler reports them.
@@ -488,6 +488,9 @@ func InitResourceTraverser(resource common.ResourceString, resourceLocation comm
 	err := opts.PerformChecks()
 	if err != nil {
 		return nil, err
+	}
+	if opts.IsSyncDestination {
+		ctx = common.WithEnumerationRateLimitSide(ctx, common.RateLimitTarget)
 	}
 
 	// ScanPacer (enumeration IOPS metering) is only supported for Azure Files locations
@@ -852,6 +855,7 @@ func (e *SyncEnumerator) Enumerate() (err error) {
 		case fileerror.HasCode(err, fileerror.ResourceNotFound),
 			datalakeerror.HasCode(err, datalakeerror.ResourceNotFound),
 			bloberror.HasCode(err, bloberror.BlobNotFound),
+			errors.Is(err, errSyncDestinationNotFound),
 			strings.Contains(err.Error(), "The system cannot find the"),
 			errors.Is(err, os.ErrNotExist):
 			err = nil // Oh no! Oh well. We'll create it later.

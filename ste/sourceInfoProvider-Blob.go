@@ -134,7 +134,7 @@ func newBlobSourceInfoProvider(jptm IJobPartTransferMgr) (ISourceInfoProvider, e
 	ret.source = blobClient
 
 	ctx := jptm.Context()
-	ctx = withPipelineNetworkStats(ctx, nil)
+	ctx = withSourceRequestContext(ctx)
 	ret.ctx = ctx
 
 	return ret, nil

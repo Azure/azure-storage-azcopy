@@ -359,6 +359,9 @@ func (jm *jobMgr) Reset(appCtx context.Context, commandString string) IJobMgr {
 	}
 	jm.logConcurrencyParameters()
 	jm.ctx, jm.cancel = context.WithCancel(appCtx)
+	// Shared with this job's enumerator so ops control sees listing and copy work.
+	jm.rateLimitAccounting = common.RateLimitAccountingForJob(jm.jobID)
+	jm.ctx = common.WithRateLimitAccounting(jm.ctx, jm.rateLimitAccounting)
 	atomic.StoreUint64(&jm.atomicNumberOfBytesCovered, 0)
 	atomic.StoreUint64(&jm.atomicTotalBytesToXfer, 0)
 	jm.partsDone = 0
@@ -443,6 +446,7 @@ type jobMgr struct {
 	ctx                             context.Context
 	cancel                          context.CancelFunc
 	pipelineNetworkStats            *PipelineNetworkStats
+	rateLimitAccounting             *common.RateLimitAccounting
 
 	// Share the same HTTP Client across all job parts, so that the we maximize reuse of
 	// its internal connection pool
@@ -989,6 +993,7 @@ func (jm *jobMgr) DeferredCleanupJobMgr() {
 	// Call jm.Cancel to signal routines workdone.
 	// This will take care of any jobPartMgr release.
 	jm.Cancel()
+	common.ReleaseRateLimitAccounting(jm.jobID)
 
 	// Remove JobPartsMgr from jobPartMgr kv.
 	jm.deleteJobPartsMgrs()

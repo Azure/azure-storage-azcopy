@@ -231,7 +231,7 @@ func newFileSourceInfoProvider(jptm IJobPartTransferMgr) (ISourceInfoProvider, e
 	// so we must use the latest SDK version to stay safe
 	//TODO: Should we do that?
 	ctx := jptm.Context()
-	ctx = withPipelineNetworkStats(ctx, nil)
+	ctx = withSourceRequestContext(ctx)
 
 	return &fileSourceInfoProvider{
 		defaultRemoteSourceInfoProvider: *base,
