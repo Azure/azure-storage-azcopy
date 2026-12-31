@@ -280,11 +280,6 @@ func staticTestTraverser(t *testing.T, keys []string, root, failure string) (*Bl
 		} else {
 			assert.Equal(t, "2026-06-06", r.Header.Get("x-ms-version"))
 		}
-		if failure == "xml" {
-			w.Header().Set("Content-Type", "application/xml")
-			fmt.Fprint(w, "<EnumerationResults><Blobs></Blobs><NextMarker></NextMarker></EnumerationResults>")
-			return
-		}
 		if failure == "403" || ((failure == "403-a" || failure == "403-z") &&
 			q.Get("startFrom") == root+strings.TrimPrefix(failure, "403-")) {
 			w.Header().Set("x-ms-error-code", "AuthorizationPermissionMismatch")
@@ -327,7 +322,7 @@ func staticTestTraverser(t *testing.T, keys []string, root, failure string) (*Bl
 		if failure == "bounds" {
 			page, next = []string{"outside"}, ""
 		}
-		if failure == "legacy" {
+		if failure == "legacy" || failure == "xml" {
 			w.Header().Set("Content-Type", "application/xml")
 			fmt.Fprint(w, "<EnumerationResults><Blobs>")
 			for _, key := range page {
@@ -717,7 +712,7 @@ func TestStaticFlatRangesCopyAndPairedSync(t *testing.T) {
 // TestStaticFlatRangesFailureAndCancellation checks that failed listings cannot authorize deletes.
 // Out-of-range records must also be rejected before reaching the object processor.
 func TestStaticFlatRangesFailureAndCancellation(t *testing.T) {
-	for _, failure := range []string{"xml", "403", "cancel"} {
+	for _, failure := range []string{"403", "cancel"} {
 		t.Run(failure, func(t *testing.T) {
 			src, _ := staticTestTraverser(t, nil, "", failure)
 			dst, _ := staticTestTraverser(t, []string{"a", "z"}, "", "")
@@ -738,6 +733,19 @@ func TestStaticFlatRangesFailureAndCancellation(t *testing.T) {
 		require.Error(t, traverser.Traverse(nil, func(StoredObject) error { emitted++; return nil }, nil))
 		require.Zero(t, emitted)
 	})
+}
+
+// TestStaticFlatRangesAcceptsXMLFallback checks that a bounded range served as XML (Photon unavailable)
+// is listed in full, with the same bounds enforcement as Arrow responses.
+func TestStaticFlatRangesAcceptsXMLFallback(t *testing.T) {
+	src, _ := staticTestTraverser(t, []string{"a", "b", "c", "m"}, "", "xml")
+	traverser := &flatRangeTraverser{blob: src, bounds: flatListRange{start: "a", end: "n"}}
+	var names []string
+	require.NoError(t, traverser.Traverse(nil, func(object StoredObject) error {
+		names = append(names, object.RelativePath)
+		return nil
+	}, nil))
+	require.Equal(t, []string{"a", "b", "c", "m"}, names)
 }
 
 // TestStaticFlatRangesSyncContinuesAfterFailure checks healthy-range progress and delete isolation.
