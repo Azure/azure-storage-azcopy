@@ -55,18 +55,31 @@ type EnumerateOneDirFunc func(dir Directory, enqueueDir func(Directory), enqueue
 // Crawl crawls an abstract directory tree, using the supplied enumeration function.  May be use for whatever
 // that function can enumerate (i.e. not necessarily a local file system, just anything tree-structured)
 func Crawl(ctx context.Context, root Directory, worker EnumerateOneDirFunc, parallelism int) <-chan CrawlResult {
-	c := &crawler{
+	c := newCrawler(worker, parallelism)
+	c.unstartedDirs = append(c.unstartedDirs, root)
+	go c.start(ctx, nil)
+	return c.output
+}
+
+// CrawlRoots shares one worker pool across a stream of roots. The producer
+// bounds outstanding roots and closes roots when no more can arrive.
+func CrawlRoots(ctx context.Context, roots <-chan Directory, worker EnumerateOneDirFunc, parallelism int) <-chan CrawlResult {
+	c := newCrawler(worker, parallelism)
+	go c.start(ctx, roots)
+	return c.output
+}
+
+func newCrawler(worker EnumerateOneDirFunc, parallelism int) *crawler {
+	return &crawler{
 		unstartedDirs: make([]Directory, 0, 1024),
 		output:        make(chan CrawlResult, 1000),
 		workerBody:    worker,
 		parallelism:   parallelism,
 		cond:          sync.NewCond(&sync.Mutex{}),
 	}
-	go c.start(ctx, root)
-	return c.output
 }
 
-func (c *crawler) start(ctx context.Context, root Directory) {
+func (c *crawler) start(ctx context.Context, roots <-chan Directory) {
 	done := make(chan struct{})
 	heartbeat := func() {
 		for {
@@ -80,17 +93,37 @@ func (c *crawler) start(ctx context.Context, root Directory) {
 	}
 	go heartbeat()
 
-	c.unstartedDirs = append(c.unstartedDirs, root)
-	c.runWorkersToCompletion(ctx)
+	c.runWorkersToCompletion(ctx, roots)
 	close(c.output)
 	close(done)
 }
 
-func (c *crawler) runWorkersToCompletion(ctx context.Context) {
+func (c *crawler) runWorkersToCompletion(ctx context.Context, roots <-chan Directory) {
+	if roots != nil {
+		// The producer is another source of work even when the queue is empty.
+		c.dirInProgressCount++
+	}
 	wg := &sync.WaitGroup{}
 	for i := 0; i < c.parallelism; i++ {
 		wg.Add(1)
 		go c.workerLoop(ctx, wg, i)
+	}
+	for roots != nil {
+		var root Directory
+		var open bool
+		select {
+		case root, open = <-roots:
+		case <-ctx.Done():
+		}
+		c.cond.L.Lock()
+		if open {
+			c.unstartedDirs = append(c.unstartedDirs, root)
+		} else {
+			c.dirInProgressCount--
+			roots = nil
+		}
+		c.cond.Broadcast()
+		c.cond.L.Unlock()
 	}
 	wg.Wait()
 }

@@ -1307,7 +1307,10 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 						if t.includeDirectoryOrPrefix && fileInfo.IsDir() {
 							entityType = common.EEntityType.Folder()
 							path := t.fullPath + common.DeterminePathSeparator(t.fullPath) + entry.Name()
-							ok, _ := checkSymlinkCausesDirectoryLoop(path)
+							ok, err := checkSymlinkCausesDirectoryLoop(path)
+							if err != nil && t.manifest != nil {
+								return fmt.Errorf("check selected directory symlink %q: %w", path, err)
+							}
 							if ok {
 								err := errors.New("symlink caused cyclic loop")
 								t.reportError(ErrorFileInfo{

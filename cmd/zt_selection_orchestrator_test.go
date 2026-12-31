@@ -20,7 +20,7 @@ func TestManifestOrchestratorFailureDoesNotFinalize(t *testing.T) {
 	sourceErr := errors.New("required manifest entry failed")
 	finalized := false
 	enumerator := &syncEnumerator{
-		manifestEnumerate: func() error { return sourceErr },
+		manifestEnumerate: func(context.Context) error { return sourceErr },
 		finalize:          func() error { finalized = true; return nil },
 	}
 	require.ErrorIs(t, syncOrchestratorHandler(&cookedSyncCmdArgs{}, enumerator, context.Background()), sourceErr)

@@ -24,11 +24,8 @@ func TestMoverTimeFilterScaleSyncWorkflow(t *testing.T) {
 }
 
 func TestMoverTimeFilterScaleDisablesCTimeSkip(t *testing.T) {
-	previous := orchestratorOptions
 	options := NewSyncOrchestratorOptions(100, true, time.Now(), true, 1)
-	orchestratorOptions = &options
-	t.Cleanup(func() { orchestratorOptions = previous })
-	traverser := &SyncTraverser{enumerator: &syncEnumerator{}}
+	traverser := &SyncTraverser{enumerator: &syncEnumerator{orchestratorOptions: &options}}
 	parentChange := time.Now().Add(-time.Hour)
 	if !traverser.shouldTrySkippingTargetTraversal(parentChange, common.EDeleteDestination.False()) {
 		t.Fatal("unfiltered optimization behavior changed")

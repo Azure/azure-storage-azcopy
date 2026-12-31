@@ -38,6 +38,19 @@ consumer. `NewManifestTraverser` adapts that consumer to regular copy;
 `SyncEnumeratorOptions.Manifest` connects selected source/destination pairs to
 the existing stage2 comparison and plan scheduler. Required entry failures
 prevent successful finalization; Mirror and user filter composition are rejected.
+
+In a `mover,smslidingwindow` build, call `ManifestSyncOptions.EnableDirectorySync`
+with a concurrency-safe source guard, set `Recursive` to false, and use
+`CustomSyncHandler` for mounted sources. Continue calling `ResolveWithDestination`
+once per record. Exact entries still emit pairs. A trailing-slash entry compares
+the selected directory itself, then submits it to the job's existing Sync crawler.
+Its descendants are checked by the guard and compared by directory workers, not
+emitted back through the pair consumer. Each call waits for its own descendants;
+the host must bound concurrent calls, join them and propagate errors. Duplicate
+and overlapping selections have independent indexes but share a single plan.
+No job-root traversal, destination cleanup or change-time shortcut is used.
+Without this opt-in the original selected-pair route remains active.
+
 Local comparison retains stage2 metadata/symlink behavior. This port does not
 add C2C named credentials, Azure Files source comparison optimizations, flat
 listing, IOPS pacing or asynchronous plan dispatch.

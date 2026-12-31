@@ -87,6 +87,12 @@ func (cca *cookedSyncCmdArgs) InitEnumerator(ctx context.Context, enumeratorOpti
 		if enumeratorOptions.SyncOrchOptions == nil {
 			return nil, errors.New("manifest sync requires explicit sync orchestrator options")
 		}
+		// A previous run need not have selected the same directories. Keep its
+		// timestamp for NFS metadata comparisons, not for skipping enumeration.
+		cloned, syncOptions := *enumeratorOptions, *enumeratorOptions.SyncOrchOptions
+		syncOptions.optimizeEnumerationByCTime = false
+		cloned.SyncOrchOptions = &syncOptions
+		enumeratorOptions = &cloned
 		if len(cca.includePatterns) != 0 || len(cca.excludePatterns) != 0 ||
 			len(cca.excludePaths) != 0 || len(cca.includeRegex) != 0 || len(cca.excludeRegex) != 0 ||
 			len(cca.includeFileAttributes) != 0 || len(cca.excludeFileAttributes) != 0 {

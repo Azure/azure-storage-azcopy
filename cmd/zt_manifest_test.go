@@ -310,7 +310,7 @@ func TestManifestErrorsPreventFinalization(t *testing.T) {
 	sourceErr := errors.New("required entry failed")
 	finalized := false
 	e := &syncEnumerator{
-		manifestEnumerate: func() error { return sourceErr },
+		manifestEnumerate: func(context.Context) error { return sourceErr },
 		finalize:          func() error { finalized = true; return nil },
 	}
 

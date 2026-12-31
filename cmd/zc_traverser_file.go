@@ -29,6 +29,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/directory"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/file"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/fileerror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/service"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/share"
 	"github.com/Azure/azure-storage-azcopy/v10/common/buildmode"
@@ -212,6 +213,9 @@ func (t *fileTraverser) getPropertiesIfSingleFile() (*file.GetPropertiesResponse
 }
 
 func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor objectProcessor, filters []ObjectFilter) (err error) {
+	window := t.manifest != nil && t.manifest.window
+	workerContext, cancelWorkers := context.WithCancel(t.ctx)
+	defer cancelWorkers()
 	invalidBlobOrWindowsName := func(path string) bool {
 		if t.destination != nil {
 			if t.trailingDot == common.ETrailingDotOption.AllowToUnsafeDestination() && (*t.destination != common.ELocation.Blob() || *t.destination != common.ELocation.BlobFS()) { // Allow only Local, Trailing dot files not supported in Blob
@@ -347,7 +351,7 @@ func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 		// When includeExtendedInfo is true, we already have the properties from the listing API
 		// so we don't need to fetch full properties (which would make individual API calls)
 		needsFullPropertiesFetch := !t.includeExtendedInfo && t.getProperties
-		fullProperties, err := f.propertyGetter(t.ctx, needsFullPropertiesFetch)
+		fullProperties, err := f.propertyGetter(workerContext, needsFullPropertiesFetch)
 		if err != nil {
 			return StoredObject{
 				relativePath: relativePath,
@@ -468,17 +472,27 @@ func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 		var marker *string
 		for pager.More() {
 			lResp, err := common.WithNetworkRetry(
-				t.ctx,
+				workerContext,
 				azcopyScanningLogger,
 				"directory enumeration",
 				func() (directory.ListFilesAndDirectoriesResponse, error) {
-					return pager.NextPage(t.ctx)
+					return pager.NextPage(workerContext)
 				})
 
 			if err != nil {
+				if window && marker == nil && fileerror.HasCode(err, fileerror.ResourceNotFound, fileerror.ParentNotFound) {
+					t.manifest.destinationAbsent = true
+					return nil
+				}
 				return fmt.Errorf("%s %w", listErrPrefix, err)
 			}
+			if window && lResp.Segment == nil {
+				return fmt.Errorf("%s: incomplete manifest destination file listing", listErrPrefix)
+			}
 			for _, fileInfo := range lResp.Segment.Files {
+				if window && (fileInfo == nil || fileInfo.Name == nil || fileInfo.Properties == nil || fileInfo.Properties.ContentLength == nil) {
+					return fmt.Errorf("%s: incomplete manifest destination file properties", listErrPrefix)
+				}
 				if invalidBlobOrWindowsName(*fileInfo.Name) {
 					t.manifest.record(fmt.Errorf(invalidNameErrorMsg, *fileInfo.Name))
 					//Throw a warning on console and continue
@@ -499,6 +513,9 @@ func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 
 			}
 			for _, dirInfo := range lResp.Segment.Directories {
+				if window && (dirInfo == nil || dirInfo.Name == nil || t.includeExtendedInfo && dirInfo.Properties == nil) {
+					return fmt.Errorf("%s: incomplete manifest destination directory properties", listErrPrefix)
+				}
 				if invalidBlobOrWindowsName(*dirInfo.Name) {
 					t.manifest.record(fmt.Errorf(invalidNameErrorMsg, *dirInfo.Name))
 					//Throw a warning on console and continue
@@ -553,7 +570,9 @@ func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 	// Second part is parallel conversion of the directories and files to stored objects. This is necessary because the conversion to stored object may hit the network and therefore be slow if not parallelized
 	parallelism := EnumerationParallelism // for Azure Files we'll run two pools of this size, one for crawl and one for transform
 	if t.manifest != nil {
-		parallelism = 1
+		if !window {
+			parallelism = 1
+		}
 		convert := convertToStoredObject
 		convertToStoredObject = func(input parallel.InputObject) (parallel.OutputObject, error) {
 			object, err := convert(input)
@@ -562,16 +581,25 @@ func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 		}
 	}
 
-	workerContext, cancelWorkers := context.WithCancel(t.ctx)
-	defer cancelWorkers()
-
 	cCrawled := parallel.Crawl(workerContext, directoryClient, enumerateOneDir, parallelism)
 
 	cTransformed := parallel.Transform(workerContext, cCrawled, convertToStoredObject, parallelism)
+	if window {
+		defer func() {
+			cancelWorkers()
+			for range cTransformed {
+			}
+			for range cCrawled {
+			}
+		}()
+	}
 
 	for x := range cTransformed {
 		item, workerError := x.Item()
 		if workerError != nil {
+			if window {
+				return workerError
+			}
 			relativePath := ""
 			if item != nil {
 				relativePath = item.(StoredObject).relativePath

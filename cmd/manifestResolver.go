@@ -49,6 +49,8 @@ type ManifestResolver struct {
 	location common.Location
 	options  InitResourceTraverserOptions
 	template ResourceTraverser
+
+	syncSubtree func(context.Context, ManifestEntry) error
 }
 
 func NewManifestResolver(ctx context.Context, root common.ResourceString, location common.Location, options InitResourceTraverserOptions) (*ManifestResolver, error) {
@@ -201,15 +203,18 @@ func (r *ManifestResolver) Resolve(ctx context.Context, entry ManifestEntry, emi
 
 func (r *ManifestResolver) childTraverser(ctx context.Context, child common.ResourceString, state *manifestTraversalState) (ResourceTraverser, error) {
 	count := func(kind common.EntityType) {
-		state.markFound()
+		if !state.window {
+			state.markFound()
+		}
 		if r.options.IncrementEnumeration != nil {
 			r.options.IncrementEnumeration(kind)
 		}
 	}
+	recursive := state.kind == ManifestSubtree && !state.window
 	switch template := r.template.(type) {
 	case *localTraverser:
 		options := r.options
-		options.Recursive = state.kind == ManifestSubtree
+		options.Recursive = recursive
 		options.IncrementEnumeration = count
 		t, err := newLocalTraverser(child.ValueLocal(), ctx, options)
 		if err == nil {
@@ -226,8 +231,9 @@ func (r *ManifestResolver) childTraverser(ctx context.Context, child common.Reso
 		if r.location == common.ELocation.BlobFS() {
 			t.rawURL = strings.Replace(t.rawURL, ".dfs.", ".blob.", 1)
 		}
-		t.recursive = state.kind == ManifestSubtree
-		t.parallelListing = false
+		t.recursive = recursive
+		t.parallelListing = state.window
+		t.includeDirectoryOrPrefix = state.window
 		t.incrementEnumerationCounter = count
 		return &t, nil
 	case *fileTraverser:
@@ -237,9 +243,9 @@ func (r *ManifestResolver) childTraverser(ctx context.Context, child common.Reso
 		}
 		t := *template
 		t.ctx, t.rawURL, t.manifest = ctx, u.String(), state
-		t.recursive = state.kind == ManifestSubtree
-		t.skipRootProperties = false
-		t.includeExtendedInfo = false
+		t.recursive = recursive
+		t.skipRootProperties = state.window
+		t.includeExtendedInfo = state.window && template.includeExtendedInfo && r.options.SyncHashType == common.ESyncHashType.None()
 		t.incrementEnumerationCounter = count
 		return &t, nil
 	case *s3Traverser:
@@ -263,6 +269,16 @@ func (r *ManifestResolver) childTraverser(ctx context.Context, child common.Reso
 	}
 }
 
+func validateManifestObjectPath(relativePath string) error {
+	// Descendants of a selected subtree are storage names, not CSV entries.
+	// In particular, flat object keys can contain repeated or trailing slashes.
+	if relativePath == "" || strings.HasPrefix(relativePath, "/") ||
+		!utf8.ValidString(relativePath) || strings.ContainsRune(relativePath, 0) {
+		return errors.New("manifest destination lookup requires a valid job-relative object path")
+	}
+	return nil
+}
+
 // LookupDestination reads one destination object's properties, never its
 // descendants. Only a genuine not-found result becomes nil. It supports the
 // Azure destinations currently used by Storage Mover.
@@ -270,11 +286,8 @@ func (r *ManifestResolver) LookupDestination(ctx context.Context, relativePath s
 	if fromTo.To() != r.location {
 		return nil, errors.New("manifest destination does not match the transfer direction")
 	}
-	// Descendants of a selected subtree are storage names, not CSV entries.
-	// In particular, flat object keys can contain repeated or trailing slashes.
-	if relativePath == "" || strings.HasPrefix(relativePath, "/") ||
-		!utf8.ValidString(relativePath) || strings.ContainsRune(relativePath, 0) {
-		return nil, errors.New("manifest destination lookup requires a valid job-relative object path")
+	if err := validateManifestObjectPath(relativePath); err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -441,11 +454,13 @@ func (r manifestContextReader) Read(p []byte) (int, error) {
 }
 
 type manifestTraversalState struct {
-	kind  ManifestEntryKind
-	path  string
-	mu    sync.Mutex
-	found bool
-	first error
+	kind              ManifestEntryKind
+	path              string
+	window            bool // One non-recursive directory in a mounted-source Sync.
+	destinationAbsent bool
+	mu                sync.Mutex
+	found             bool
+	first             error
 }
 
 func (s *manifestTraversalState) markFound() {

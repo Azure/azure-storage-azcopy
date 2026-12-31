@@ -18,6 +18,15 @@ type ManifestObjectPair struct {
 // return every required-entry failure before a final plan part can be dispatched.
 type ManifestSyncOptions struct {
 	Enumerate func(ctx context.Context, source, destination *ManifestResolver, consume func(ManifestObjectPair) error) error
+
+	validateSubtreeObject func(StoredObject) error
+}
+
+type manifestSyncState struct {
+	source, destination *ManifestResolver
+	rootProperties      *SelectionSource
+	comparison          ManifestComparisonOptions
+	validateSource      func(StoredObject) error
 }
 
 type ManifestComparisonOptions struct {
@@ -30,11 +39,17 @@ type ManifestComparisonOptions struct {
 	SyncOrchOptions         *SyncOrchestratorOptions
 }
 
-// ResolveWithDestination does network work in the host's resolver pool; only
-// comparison and plan assembly belong on the single result consumer.
+// ResolveWithDestination emits point lookups to the host's consumer. When the
+// scale handler owns a subtree, it joins that row's directory work instead.
 func (r *ManifestResolver) ResolveWithDestination(ctx context.Context, entry ManifestEntry, destination *ManifestResolver, emit func(ManifestObjectPair) error) error {
 	if destination == nil || emit == nil {
 		return errors.New("manifest destination resolver and pair consumer are required")
+	}
+	if entry.Kind == ManifestSubtree && r.syncSubtree != nil {
+		if err := validateManifestEntry(entry); err != nil {
+			return err
+		}
+		return r.syncSubtree(ctx, entry)
 	}
 	return r.Resolve(ctx, entry, func(source StoredObject) error {
 		lookupPath := source.relativePath
@@ -136,12 +151,15 @@ func (cca *cookedSyncCmdArgs) newManifestSyncEnumerator(ctx context.Context, opt
 			return nil, err
 		}
 	}
-	return &syncEnumerator{
-		ctp: scheduler,
-		manifestEnumerate: func() error {
-			runCtx, cancel := context.WithCancel(ctx)
-			defer cancel()
-			cca.orchestratorCancel = cancel
+	e := &syncEnumerator{
+		ctp: scheduler, ctx: ctx,
+		manifestEnumerate: func(runCtx context.Context) error {
+			if source.syncSubtree == nil {
+				var cancel context.CancelFunc
+				runCtx, cancel = context.WithCancel(runCtx)
+				defer cancel()
+				cca.orchestratorCancel = cancel
+			}
 			var consumeErr error
 			err := options.Manifest.Enumerate(runCtx, source, destination, func(pair ManifestObjectPair) error {
 				if consumeErr != nil {
@@ -171,7 +189,18 @@ func (cca *cookedSyncCmdArgs) newManifestSyncEnumerator(ctx context.Context, opt
 			cca.setScanningComplete()
 			return nil
 		},
-	}, nil
+	}
+	if UseSyncOrchestrator && source.location == common.ELocation.Local() && options.Manifest.validateSubtreeObject != nil {
+		sourceOptions.Recursive, destinationOptions.Recursive = false, false
+		e.primaryTraverserTemplate = ResourceTraverserTemplate{location: source.location, options: sourceOptions}
+		e.secondaryTraverserTemplate = ResourceTraverserTemplate{location: destination.location, options: destinationOptions}
+		e.orchestratorOptions = options.SyncOrchOptions
+		e.manifest = &manifestSyncState{
+			source: source, destination: destination, rootProperties: rootProperties,
+			comparison: comparison, validateSource: options.Manifest.validateSubtreeObject,
+		}
+	}
+	return e, nil
 }
 
 // NewManifestTraverser adapts the host's single-consumer pipeline to regular-copy

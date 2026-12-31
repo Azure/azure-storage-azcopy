@@ -793,7 +793,8 @@ type preFilterProvider interface {
 // they define the work flow in the most generic terms
 
 type syncEnumerator struct {
-	manifestEnumerate func() error
+	manifestEnumerate func(context.Context) error
+	manifest          *manifestSyncState
 	selection         *selectionSyncState
 	ctx               context.Context
 	// these allow us to go through the source and destination
@@ -851,7 +852,7 @@ func (e *syncEnumerator) Enumerate() (err error) {
 		return nil
 	}
 	if e.manifestEnumerate != nil {
-		if err := e.manifestEnumerate(); err != nil {
+		if err := e.manifestEnumerate(e.ctx); err != nil {
 			return err
 		}
 		return e.finalize()

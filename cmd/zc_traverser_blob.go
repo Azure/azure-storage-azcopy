@@ -273,6 +273,14 @@ func (t *blobTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 		return err
 	}
 
+	if t.manifest != nil && t.manifest.window {
+		// The parent (or selected-root lookup) already compared this path.
+		// A missing stub does not imply a missing prefix on flat storage.
+		prefix := strings.TrimSuffix(blobURLParts.BlobName, "/") + "/"
+		return t.parallelList(t.serviceClient.NewContainerClient(blobURLParts.ContainerName),
+			blobURLParts.ContainerName, prefix, "", preprocessor, processor, filters)
+	}
+
 	// check if the url points to a single blob
 	blobProperties, isBlob, isDirStub, blobName, err := t.getPropertiesIfSingleBlob()
 
@@ -437,6 +445,13 @@ func (t *blobTraverser) parallelList(containerClient *container.Client, containe
 	extraSearchPrefix string, preprocessor objectMorpher, processor objectProcessor, filters []ObjectFilter) error {
 
 	emptyPrefix := true
+	window := t.manifest != nil && t.manifest.window
+	var folderProperties *blob.GetPropertiesOptions
+	if window {
+		folderProperties = &blob.GetPropertiesOptions{CPKInfo: t.cpkOptions.GetCPKInfo()}
+	}
+	workerContext, cancelWorkers := context.WithCancel(t.ctx)
+	defer cancelWorkers()
 
 	// Define how to enumerate its contents
 	// This func must be thread safe/goroutine safe
@@ -449,14 +464,20 @@ func (t *blobTraverser) parallelList(containerClient *container.Client, containe
 		})
 		var marker *string
 		for pager.More() {
-			lResp, err := pager.NextPage(t.ctx)
+			lResp, err := pager.NextPage(workerContext)
 			if err != nil {
-				return fmt.Errorf("cannot list files due to reason %s", err)
+				return fmt.Errorf("cannot list files due to reason %w", err)
+			}
+			if window && lResp.Segment == nil {
+				return errors.New("incomplete manifest destination blob listing")
 			}
 			emptyPrefix = emptyPrefix && len(lResp.Segment.BlobPrefixes) == 0 && len(lResp.Segment.BlobItems) == 0
 			// queue up the sub virtual directories if recursive is true or if enqueueDirorPrefix is true
 			if t.recursive || t.includeDirectoryOrPrefix {
 				for _, virtualDir := range lResp.Segment.BlobPrefixes {
+					if window && (virtualDir == nil || virtualDir.Name == nil || !strings.HasPrefix(*virtualDir.Name, currentDirPath)) {
+						return errors.New("invalid manifest destination blob prefix")
+					}
 					if t.recursive {
 						enqueueDir(*virtualDir.Name)
 						if azcopyScanningLogger != nil {
@@ -471,7 +492,18 @@ func (t *blobTraverser) parallelList(containerClient *container.Client, containe
 						dName := strings.TrimSuffix(*virtualDir.Name, common.AZCOPY_PATH_SEPARATOR_STRING)
 						blobClient := containerClient.NewBlobClient(dName)
 					altNameCheck:
-						pResp, err := blobClient.GetProperties(t.ctx, nil)
+						pResp, err := blobClient.GetProperties(workerContext, folderProperties)
+						if window {
+							if bloberror.HasCode(err, bloberror.BlobNotFound) {
+								continue // Virtual prefix, not a stored folder.
+							}
+							if err != nil {
+								return err
+							}
+							if !t.doesBlobRepresentAFolder(pResp.Metadata) {
+								continue // A same-named file is compared as a BlobItem.
+							}
+						}
 						if err == nil {
 							if !t.doesBlobRepresentAFolder(pResp.Metadata) { // We've picked up on a file *named* the folder, not the folder itself. Does folder/ exist?
 								if !strings.HasSuffix(dName, "/") {
@@ -555,8 +587,12 @@ func (t *blobTraverser) parallelList(containerClient *container.Client, containe
 
 			// process the blobs returned in this result segment
 			for _, blobInfo := range lResp.Segment.BlobItems {
-				// if the blob represents a hdi folder, then skip it
-				if t.doesBlobRepresentAFolder(blobInfo.Metadata) {
+				if window && (blobInfo == nil || blobInfo.Name == nil || !strings.HasPrefix(*blobInfo.Name, currentDirPath) ||
+					blobInfo.Properties == nil || blobInfo.Properties.ContentLength == nil) {
+					return errors.New("incomplete manifest destination blob properties")
+				}
+				// Empty directory markers need not have a corresponding prefix.
+				if !window && t.doesBlobRepresentAFolder(blobInfo.Metadata) {
 					continue
 				}
 
@@ -603,9 +639,14 @@ func (t *blobTraverser) parallelList(containerClient *container.Client, containe
 	}
 
 	// initiate parallel scanning, starting at the root path
-	workerContext, cancelWorkers := context.WithCancel(t.ctx)
-	defer cancelWorkers()
 	cCrawled := parallel.Crawl(workerContext, searchPrefix+extraSearchPrefix, enumerateOneDir, EnumerationParallelism)
+	if window {
+		defer func() {
+			cancelWorkers()
+			for range cCrawled {
+			}
+		}()
+	}
 
 	for x := range cCrawled {
 		item, workerError := x.Item()
@@ -638,7 +679,9 @@ func (t *blobTraverser) parallelList(containerClient *container.Client, containe
 		}
 	}
 
-	if UseSyncOrchestrator && !t.isDFS && emptyPrefix {
+	if window {
+		t.manifest.destinationAbsent = emptyPrefix
+	} else if UseSyncOrchestrator && !t.isDFS && emptyPrefix {
 		// In case of sync orchestrator, we want to let the orchestrator know that the prefix was not found
 		// for a flat blob destination. This will help in optimizing the sync process by avoiding redundant
 		// target traversals.
