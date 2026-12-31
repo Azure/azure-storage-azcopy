@@ -11,6 +11,9 @@ import (
 type SyncEnumeratorOptions struct {
 	ErrorChannel    chan TraverserErrorItemInfo
 	SyncOrchOptions *SyncOrchestratorOptions
+	// BeforeFinalPart, if set, runs before the final part is dispatched; an
+	// error stops the final part (see azcopy.SyncOptions.BeforeFinalPart).
+	BeforeFinalPart func() error
 }
 
 func (options *SyncEnumeratorOptions) forJob(fromTo common.FromTo) *SyncEnumeratorOptions {

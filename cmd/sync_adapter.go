@@ -101,6 +101,7 @@ func (cca *cookedSyncCmdArgs) librarySyncOptions(enumeratorOptions *SyncEnumerat
 		UseFlatListing:          cca.useFlatListing,
 		OrchestratorOptions:     enumeratorOptions.SyncOrchOptions,
 		ErrorChannel:            enumeratorOptions.ErrorChannel,
+		BeforeFinalPart:         enumeratorOptions.BeforeFinalPart,
 		BlobType:                cca.blobType,
 		BlockBlobTier:           cca.blockBlobTier,
 		BackupMode:              cca.backupMode,

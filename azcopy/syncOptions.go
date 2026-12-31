@@ -37,6 +37,7 @@ type cookedSyncOptions struct {
 	useFlatListing        bool
 	orchestratorOptions   *traverser.SyncOrchestratorOptions
 	errorChannel          chan<- traverser.TraverserErrorItemInfo
+	beforeFinalPart       func() error
 	blobType              common.BlobType
 	blockBlobTier         common.BlockBlobTier
 	backupMode            bool
@@ -174,6 +175,7 @@ func (s *cookedSyncOptions) applyDefaultsAndInferOptions(opts SyncOptions) (err 
 	s.useStreamingMergeJoin = opts.UseStreamingMergeJoin
 	s.useFlatListing = opts.UseFlatListing
 	s.errorChannel = opts.ErrorChannel
+	s.beforeFinalPart = opts.BeforeFinalPart
 	s.blobType, s.blockBlobTier, s.backupMode = opts.BlobType, opts.BlockBlobTier, opts.BackupMode
 	if opts.UseSyncOrchestrator {
 		settings := traverser.NewDefaultSyncOrchestratorOptions()
