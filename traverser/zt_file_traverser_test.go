@@ -143,3 +143,73 @@ func TestFileTraverserReportsIncompleteListingEntries(t *testing.T) {
 	require.Contains(t, message, `skipped file "no-properties.txt" in the Azure Files listing of share/`)
 	require.Contains(t, message, "omitted its name and/or size")
 }
+
+// newFilesNotFoundTraverser serves an Azure Files endpoint where every request for share/missing fails with errorCode.
+func newFilesNotFoundTraverser(t *testing.T, errorCode string, opts InitResourceTraverserOptions) *fileTraverser {
+	t.Helper()
+	status := http.StatusNotFound
+	if errorCode == "InvalidResourceName" {
+		status = http.StatusBadRequest
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("x-ms-error-code", errorCode)
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(status)
+		if r.Method != http.MethodHead {
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><Error><Code>%s</Code><Message>The specified resource does not exist.</Message></Error>`, errorCode)
+		}
+	}))
+	t.Cleanup(server.Close)
+	endpoint := strings.Replace(server.URL, "127.0.0.1", "localhost", 1)
+	client, err := fileservice.NewClientWithNoCredential(endpoint, &fileservice.ClientOptions{
+		ClientOptions: azcore.ClientOptions{Retry: policy.RetryOptions{MaxRetries: -1}},
+	})
+	require.NoError(t, err)
+	return NewFileTraverser(endpoint+"/share/missing", client, context.Background(), opts)
+}
+
+// TestFileTraverserMissingSyncDestinationDirIsNotReported pins that a directory absent from a sync
+// destination, or whose name the target rejects, is returned to the caller (which treats it as not present)
+// without being sent to the error channel, while the same failure on any other traversal is still reported.
+func TestFileTraverserMissingSyncDestinationDirIsNotReported(t *testing.T) {
+	for _, errorCode := range []string{"ResourceNotFound", "ParentNotFound", "InvalidResourceName"} {
+		for _, isSyncDestination := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/isSyncDestination=%t", errorCode, isSyncDestination), func(t *testing.T) {
+				ch := make(chan TraverserErrorItemInfo, 4)
+				counted := 0
+				traversal := newFilesNotFoundTraverser(t, errorCode, InitResourceTraverserOptions{
+					ErrorChannel:                ch,
+					IncrementEnumerationFailure: func(common.EntityType) { counted++ },
+					IsSyncDestination:           isSyncDestination,
+				})
+
+				err := traversal.Traverse(NoPreProccessor, func(StoredObject) error { return nil }, nil)
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "cannot list files due to reason")
+				require.Contains(t, err.Error(), errorCode)
+
+				if isSyncDestination {
+					require.Empty(t, ch, "a missing sync destination directory must not be reported as a scan error")
+					require.Zero(t, counted)
+					return
+				}
+				require.Len(t, ch, 1)
+				require.Contains(t, (<-ch).ErrorMessage().Error(), errorCode)
+				require.Equal(t, 1, counted)
+			})
+		}
+	}
+}
+
+// TestFileTraverserSyncDestinationReportsOtherListingErrors keeps genuine destination failures visible.
+func TestFileTraverserSyncDestinationReportsOtherListingErrors(t *testing.T) {
+	ch := make(chan TraverserErrorItemInfo, 4)
+	traversal := newFilesNotFoundTraverser(t, "ShareNotFound", InitResourceTraverserOptions{
+		ErrorChannel: ch, IsSyncDestination: true,
+	})
+
+	err := traversal.Traverse(NoPreProccessor, func(StoredObject) error { return nil }, nil)
+	require.Error(t, err)
+	require.Len(t, ch, 1)
+	require.Contains(t, (<-ch).ErrorMessage().Error(), "ShareNotFound")
+}
