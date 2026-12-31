@@ -355,8 +355,8 @@ func (s *BasicFunctionalitySuite) Scenario_SingleFileUploadDownload_EmptySAS(svm
 		AzCopyCommand{
 			Verb: azCopyVerb,
 			Targets: []ResourceManager{
-				CreateAzCopyTarget(srcObj, EExplicitCredentialType.PublicAuth(), svm, CreateAzCopyTargetOptions{}),
-				CreateAzCopyTarget(dstObj, EExplicitCredentialType.PublicAuth(), svm, CreateAzCopyTargetOptions{}),
+				CreateAzCopyTarget(srcObj, EExplicitCredentialType.Ignore(), svm, CreateAzCopyTargetOptions{}),
+				CreateAzCopyTarget(dstObj, EExplicitCredentialType.Ignore(), svm, CreateAzCopyTargetOptions{}),
 			},
 			Flags: CopyFlags{
 				CopySyncCommonFlags: CopySyncCommonFlags{
@@ -387,8 +387,8 @@ func (s *BasicFunctionalitySuite) Scenario_Sync_EmptySASErrorCodes(svm *Scenario
 		AzCopyCommand{
 			Verb: AzCopyVerbSync,
 			Targets: []ResourceManager{
-				CreateAzCopyTarget(srcObj, EExplicitCredentialType.PublicAuth(), svm, CreateAzCopyTargetOptions{}),
-				CreateAzCopyTarget(dstObj, EExplicitCredentialType.PublicAuth(), svm, CreateAzCopyTargetOptions{}),
+				CreateAzCopyTarget(srcObj, EExplicitCredentialType.Ignore(), svm, CreateAzCopyTargetOptions{}),
+				CreateAzCopyTarget(dstObj, EExplicitCredentialType.Ignore(), svm, CreateAzCopyTargetOptions{}),
 			},
 			Flags: CopyFlags{
 				CopySyncCommonFlags: CopySyncCommonFlags{
@@ -418,8 +418,8 @@ func (s *BasicFunctionalitySuite) Scenario_Copy_EmptySASErrorCodes(svm *Scenario
 		AzCopyCommand{
 			Verb: AzCopyVerbCopy,
 			Targets: []ResourceManager{
-				CreateAzCopyTarget(srcObj, EExplicitCredentialType.PublicAuth(), svm, CreateAzCopyTargetOptions{}),
-				CreateAzCopyTarget(dstObj, EExplicitCredentialType.PublicAuth(), svm, CreateAzCopyTargetOptions{}),
+				CreateAzCopyTarget(srcObj, EExplicitCredentialType.Ignore(), svm, CreateAzCopyTargetOptions{}),
+				CreateAzCopyTarget(dstObj, EExplicitCredentialType.Ignore(), svm, CreateAzCopyTargetOptions{}),
 			},
 			Flags: CopyFlags{
 				CopySyncCommonFlags: CopySyncCommonFlags{
@@ -820,7 +820,7 @@ func (s *BasicFunctionalitySuite) Scenario_JobResume(svm *ScenarioVariationManag
 		firstParsed, ok := stdOut.(*AzCopyParsedCopySyncRemoveStdout)
 		svm.Assert("could not parse first job stdout", Equal{}, ok, true)
 		svm.Assert("first run did not show failed status", Equal{}, firstParsed.FinalStatus.JobStatus, common.EJobStatus.Failed())
-		svm.Assert("first run failed transfers not equal to 1", Equal{}, firstParsed.FinalStatus.TransfersFailed, uint32(1))
+		svm.Assert("first run failed transfers not equal to 1", Equal{}, firstParsed.FinalStatus.TransfersFailed, uint64(1))
 	}
 
 	// Create a ContainerResourceManager which will create a container for the azcopy job resume command to succeed
@@ -849,7 +849,7 @@ func (s *BasicFunctionalitySuite) Scenario_JobResume(svm *ScenarioVariationManag
 		resumeParsed, rok := resStdOut.(*AzCopyParsedCopySyncRemoveStdout)
 		svm.Assert("could not parse resume stdout", Equal{}, rok, true)
 		svm.Assert("resume did not lead to job completion", Equal{}, resumeParsed.FinalStatus.JobStatus, common.EJobStatus.Completed())
-		svm.Assert("resume completed transfers not equal to 1", Equal{}, resumeParsed.FinalStatus.TransfersCompleted, uint32(1))
+		svm.Assert("resume completed transfers not equal to 1", Equal{}, resumeParsed.FinalStatus.TransfersCompleted, uint64(1))
 	}
 }
 

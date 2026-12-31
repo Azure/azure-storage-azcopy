@@ -4,11 +4,13 @@ variables:
 
 trigger:
   branches:
-    include: [ 'main' ]
+    include: [ 'main', 'mover/c2c-stage' ]
 
 pr:
   branches:
-    include: [ '*' ]
+    include:
+      - '*'
+      - 'mover/c2c-stage'
 
 jobs:
   - job: Build

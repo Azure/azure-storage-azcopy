@@ -19,14 +19,15 @@ func prepareAutoLogins() map[string]Token {
 	autoToken := LoginNewTokenOptions{
 		TenantID:           enum.EEnvironmentVariable.TenantID().Get(),
 		AADEndpoint:        enum.EEnvironmentVariable.AADEndpoint().Get(),
+		Nickname:           DefaultNickname,
 		loginType:          loginType,
 		IdentityClientID:   enum.EEnvironmentVariable.ManagedIdentityClientID().Get(),
 		IdentityObjectID:   enum.EEnvironmentVariable.ManagedIdentityObjectID().Get(),
 		IdentityResourceID: enum.EEnvironmentVariable.ManagedIdentityResourceString().Get(),
 		ApplicationID:      enum.EEnvironmentVariable.ApplicationID().Get(),
 		CertificateData:    enum.EEnvironmentVariable.CertificatePath().Get(),
-		ClientSecret:   enum.EEnvironmentVariable.ClientSecret().Get(),
-		SaveCredential: false,
+		ClientSecret:       enum.EEnvironmentVariable.ClientSecret().Get(),
+		SaveCredential:     false,
 	}.NewToken()
 
 	// We no longer need to concern ourselves with "readying" our user login; as that will happen the first time get token is called

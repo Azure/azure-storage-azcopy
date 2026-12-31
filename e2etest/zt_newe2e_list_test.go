@@ -816,7 +816,7 @@ func (s *ListSuite) Scenario_EmptySASErrorCodes(svm *ScenarioVariationManager) {
 		AzCopyCommand{
 			Verb: AzCopyVerbList,
 			Targets: []ResourceManager{
-				CreateAzCopyTarget(srcObj, EExplicitCredentialType.PublicAuth(), svm, CreateAzCopyTargetOptions{}),
+				CreateAzCopyTarget(srcObj, EExplicitCredentialType.Ignore(), svm, CreateAzCopyTargetOptions{}),
 			},
 			ShouldFail: true,
 		})

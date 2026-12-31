@@ -333,6 +333,7 @@ func ValidateStatsReturned(a Asserter, stdout AzCopyStdout) {
 }
 
 func ValidateContainsError(a Asserter, stdout AzCopyStdout, errorMsg []string) {
+	a.HelperMarker()
 	if dryrunner, ok := a.(DryrunAsserter); ok && dryrunner.Dryrun() {
 		return
 	}

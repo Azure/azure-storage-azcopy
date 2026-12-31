@@ -312,7 +312,7 @@ func (t *BlobTraverser) Traverse(preprocessor objectMorpher, processor ObjectPro
 			return fmt.Errorf("cannot list files due to reason %w", respErr)
 		} else if respErr.StatusCode == 403 { // Some nature of auth error-- Whatever the user is pointing at, they don't have access to, regardless of whether it's a file or a dir stub.
 			countScanErrorAndSendToErrorChannel(t.ctx, t.errorChannel, t.incrementEnumerationFailure, errorBlobInfo)
-			return fmt.Errorf("cannot list files due to reason %s", respErr)
+			return fmt.Errorf("cannot list files due to reason %w", respErr)
 		} else if t.isSyncDestination && t.isDFS && respErr.StatusCode == 404 {
 			// If this is a sync destination traversal and we get a 404, it means the blob doesn't exist
 			// in the destination. We need to explicitly return the error so the sync orchestrator
@@ -375,7 +375,9 @@ func (t *BlobTraverser) Traverse(preprocessor objectMorpher, processor ObjectPro
 		if !t.include.Deleted() && (isBlob || err != nil) {
 			return err
 		}
-	} else if blobURLParts.BlobName == "" && (t.preservePermissions.IsTruthy() || (t.isDFS && t.destIsBlobFS())) {
+	} else if blobURLParts.BlobName == "" && (t.preservePermissions.IsTruthy() ||
+		// Selectively restore using only the first check for non-mover builds to avoid breaking
+		(t.isDFS && (!buildmode.IsMover || t.destIsBlobFS()))) {
 		// If the root is a container and we're copying "folders", we should persist the ACLs there too.
 		// For DFS, include the container root only when the destination is BlobFS — the container-root
 		// ACL path (blobFolderSender.SetContainerACL) hardcodes the DFS endpoint, so only HNS→HNS can

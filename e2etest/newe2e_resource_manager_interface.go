@@ -2,6 +2,8 @@ package e2etest
 
 import (
 	"io"
+	"reflect"
+	"slices"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
@@ -93,7 +95,7 @@ type ExplicitCredentialTypes uint8
 
 const EExplicitCredentialType ExplicitCredentialTypes = 0
 
-func (ExplicitCredentialTypes) None() ExplicitCredentialTypes       { return 0 } // Used if the goal is to trigger an auth failure
+func (ExplicitCredentialTypes) None() ExplicitCredentialTypes       { return 0 } // The zero value; no credential type at all. Used as the local fallback in TryApplySpecificAuthType.
 func (ExplicitCredentialTypes) PublicAuth() ExplicitCredentialTypes { return 1 }
 func (ExplicitCredentialTypes) SASToken() ExplicitCredentialTypes   { return 1 << 1 }
 func (ExplicitCredentialTypes) OAuth() ExplicitCredentialTypes      { return 1 << 2 }
@@ -101,23 +103,52 @@ func (ExplicitCredentialTypes) AcctKey() ExplicitCredentialTypes    { return 1 <
 func (ExplicitCredentialTypes) GCP() ExplicitCredentialTypes        { return 1 << 4 }
 func (ExplicitCredentialTypes) S3() ExplicitCredentialTypes         { return 1 << 5 }
 
+// Ignore signals that no credential should be appended to a target URI, and that the auth type
+// should not be validated against the resource's supported types. Use it for scenarios that
+// expect an auth failure, or where auth is supplied out-of-band.
+func (ExplicitCredentialTypes) Ignore() ExplicitCredentialTypes { return 1 << 7 }
+
+type explicitCredentialTypeMember struct {
+	Value ExplicitCredentialTypes
+	Name  string
+}
+
+// explicitCredentialTypeMembers enumerates every single-bit ExplicitCredentialTypes flag exactly
+// once at startup, so that Count and String automatically include newly declared flag accessors
+// (value-receiver methods returning a single bit).
+var explicitCredentialTypeMembers []explicitCredentialTypeMember
+
+func init() {
+	eType := reflect.TypeOf(EExplicitCredentialType)
+
+	for i := 0; i < eType.NumMethod(); i++ {
+		m := eType.Method(i)
+		if m.Type.NumIn() != 1 || m.Type.NumOut() != 1 || m.Type.Out(0) != eType {
+			continue // Not a flag accessor (e.g. Count, String, Includes, With).
+		}
+
+		value := m.Func.Call([]reflect.Value{reflect.ValueOf(EExplicitCredentialType)})[0].Interface().(ExplicitCredentialTypes)
+		if value == EExplicitCredentialType.None() || value&(value-1) != 0 {
+			continue // None is the zero value, and composites are not flags of their own.
+		}
+
+		explicitCredentialTypeMembers = append(explicitCredentialTypeMembers, explicitCredentialTypeMember{Value: value, Name: m.Name})
+	}
+
+	// Keep a stable, lowest-bit-first order for consistent messages.
+	slices.SortFunc(explicitCredentialTypeMembers, func(a, b explicitCredentialTypeMember) int {
+		return int(a.Value) - int(b.Value)
+	})
+
+	if len(explicitCredentialTypeMembers) == 0 {
+		panic("failed to enumerate ExplicitCredentialTypes flags")
+	}
+}
+
 func (e ExplicitCredentialTypes) Count() int {
-	if e == 0 {
-		return 0
-	}
-
 	out := 0
-	validTypes := []ExplicitCredentialTypes{ // todo: automate with reflection
-		EExplicitCredentialType.PublicAuth(),
-		EExplicitCredentialType.SASToken(),
-		EExplicitCredentialType.OAuth(),
-		EExplicitCredentialType.AcctKey(),
-		EExplicitCredentialType.GCP(),
-		EExplicitCredentialType.S3(),
-	}
-
-	for _, v := range validTypes {
-		if e&v == v {
+	for _, member := range explicitCredentialTypeMembers {
+		if e.Includes(member.Value) {
 			out++
 		}
 	}
@@ -126,28 +157,21 @@ func (e ExplicitCredentialTypes) Count() int {
 }
 
 func (e ExplicitCredentialTypes) String() string {
-	if e == 0 {
+	if e == EExplicitCredentialType.None() {
 		return "None"
 	}
 
 	out := "{"
-	enumStr := []string{
-		"PublicAuth",
-		"SASToken",
-		"OAuth",
-		"AccountKey",
-		"GCP",
-		"S3",
-	}
-
-	for idx, str := range enumStr {
-		if e.Includes(1 << idx) {
-			if len(out) > 1 {
-				out += ","
-			}
-
-			out += str
+	for _, member := range explicitCredentialTypeMembers {
+		if !e.Includes(member.Value) {
+			continue
 		}
+
+		if len(out) > 1 {
+			out += ","
+		}
+
+		out += member.Name
 	}
 
 	out += "}"

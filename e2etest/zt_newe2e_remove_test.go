@@ -68,7 +68,7 @@ func (s *RemoveSuite) Scenario_EmptySASErrorCodes(svm *ScenarioVariationManager)
 		AzCopyCommand{
 			Verb: AzCopyVerbRemove,
 			Targets: []ResourceManager{
-				CreateAzCopyTarget(srcObj, EExplicitCredentialType.PublicAuth(), svm, CreateAzCopyTargetOptions{}),
+				CreateAzCopyTarget(srcObj, EExplicitCredentialType.Ignore(), svm, CreateAzCopyTargetOptions{}),
 			},
 			ShouldFail: true,
 		})

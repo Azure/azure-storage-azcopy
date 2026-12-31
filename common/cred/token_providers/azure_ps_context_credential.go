@@ -133,7 +133,7 @@ var defaultAzdTokenProvider PSTokenProvider = func(ctx context.Context, opts pol
 		cmd += fmt.Sprintf(" -ResourceUrl \"%s\"", strings.TrimSuffix(opts.Scopes[0], "/.default"))
 	}
 
-	if opts.TenantID != "" {
+	if opts.TenantID != "" && opts.TenantID != "common" {
 		cmd += fmt.Sprintf(" -TenantId \"%s\"", opts.TenantID)
 	}
 
