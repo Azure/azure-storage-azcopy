@@ -49,7 +49,7 @@ func (e *syncEnumerator) crawlManifest(ctx context.Context, syncOneDir func(cont
 		// rows. Only the window is private; all windows share the job's plan.
 		window := *e
 		window.ctx = d.row.ctx
-		window.objectIndexer = newObjectIndexer()
+		window.objectIndexer = newManifestWindowIndexer()
 		comparison := e.manifest.comparison
 		comparator := newSyncDestinationComparator(window.objectIndexer, e.ctp.scheduleCopyTransfer,
 			func(StoredObject) error { return nil }, comparison.ComparisonHashType, comparison.PreferSMBTime,

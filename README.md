@@ -48,6 +48,10 @@ Its descendants are checked by the guard and compared by directory workers, not
 emitted back through the pair consumer. Each call waits for its own descendants;
 the host must bound concurrent calls, join them and propagate errors. Duplicate
 and overlapping selections have independent indexes but share a single plan.
+Mounted directory windows read direct children in batches without sorting the
+whole directory. The private index retains local comparison and scheduling
+properties rather than remote object headers. It still scales with the number
+of immediate children: read batches do not trigger repeated destination scans.
 No job-root traversal, destination cleanup or change-time shortcut is used.
 Without this opt-in the original selected-pair route remains active.
 

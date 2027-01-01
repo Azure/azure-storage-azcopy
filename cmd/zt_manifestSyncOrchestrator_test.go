@@ -55,6 +55,44 @@ func runManifestWindow(t *testing.T, ctx context.Context, root, selected string,
 	return plan.Transfers.List, finals, syncOptions.Manifest.Stats, err
 }
 
+func TestManifestWindowPreservesLocalPropertiesOnMatch(t *testing.T) {
+	mtime := time.Unix(1700000000, 123)
+	for _, kind := range []common.EntityType{common.EEntityType.File(), common.EEntityType.Folder(), common.EEntityType.Hardlink(), common.EEntityType.Symlink()} {
+		source := newStoredObject(nil, "A %2F", "selected/sub/A %2F", kind, mtime, 8192, noContentProps, noBlobProps, noMetadata, "")
+		source.updateTimestamps(mtime.Add(time.Second), mtime.Add(2*time.Second))
+		if kind == common.EEntityType.File() {
+			source.md5 = []byte{1, 2, 3, 4}
+		}
+		index := newManifestWindowIndexer()
+		require.NoError(t, index.store(source))
+		var transfers []StoredObject
+		comparator := newSyncDestinationComparator(index, func(obj StoredObject) error {
+			transfers = append(transfers, obj)
+			return nil
+		}, func(StoredObject) error { return nil }, common.ESyncHashType.None(), false, true,
+			common.EDeleteDestination.False(), nil, nil)
+		target := StoredObject{relativePath: source.relativePath, entityType: kind}
+		require.NoError(t, comparator.processIfNecessary(target))
+		require.NoError(t, comparator.processIfNecessary(target))
+		require.Equal(t, []StoredObject{source}, transfers, "a repeated target name must not schedule the source twice")
+	}
+}
+
+func TestManifestWindowCanceledBeforeSourceBatch(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "file"), nil, 0600))
+	ctx, cancel := context.WithCancel(context.Background())
+	traverser, err := newLocalTraverser(root, ctx, InitResourceTraverserOptions{})
+	require.NoError(t, err)
+	traverser.manifest = &manifestTraversalState{kind: ManifestSubtree, window: true}
+	cancel()
+	err = traverser.Traverse(nil, func(StoredObject) error {
+		t.Fatal("canceled window processed a child")
+		return nil
+	}, nil)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 func TestManifestWindowDestinationParity(t *testing.T) {
 	for _, fromTo := range []common.FromTo{common.EFromTo.LocalBlob(), common.EFromTo.LocalBlobFS(), common.EFromTo.LocalFileSMB(), common.EFromTo.LocalFileNFS()} {
 		t.Run(fromTo.String(), func(t *testing.T) {

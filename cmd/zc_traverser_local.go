@@ -1005,6 +1005,50 @@ func (t *localTraverser) prepareHashingThreads(preprocessor objectMorpher, proce
 	return finalizer, hashingProcessor
 }
 
+func (t *localTraverser) directChildren(yield func(fs.DirEntry, error) bool) {
+	if t.manifest == nil || !t.manifest.window {
+		entries, err := os.ReadDir(t.fullPath)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		for _, entry := range entries {
+			if !yield(entry, nil) {
+				return
+			}
+		}
+		return
+	}
+
+	// Window comparison is keyed by path. It needs neither a sorted listing
+	// nor a second, directory-sized slice of entries alongside the index.
+	dir, err := os.Open(t.fullPath)
+	if err != nil {
+		yield(nil, err)
+		return
+	}
+	defer func() { t.manifest.record(dir.Close()) }()
+	for {
+		if err := t.appCtx.Err(); err != nil {
+			yield(nil, err)
+			return
+		}
+		entries, err := dir.ReadDir(10240)
+		if err != nil && err != io.EOF {
+			yield(nil, err)
+			return
+		}
+		for _, entry := range entries {
+			if !yield(entry, nil) {
+				return
+			}
+		}
+		if err == io.EOF {
+			return
+		}
+	}
+}
+
 func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectProcessor, filters []ObjectFilter) (err error) {
 	if hasSelectionFilter(filters) || t.sourceSelection != nil {
 		local := *t
@@ -1202,19 +1246,15 @@ func (t *localTraverser) Traverse(preprocessor objectMorpher, processor objectPr
 			// We don't transfer any directory properties here, not even the root. (Because the root's
 			// properties won't be transferred, because the only way to do a non-recursive directory transfer
 			// is with /* (aka stripTopDir).
-			entries, err := os.ReadDir(t.fullPath)
-			if err != nil {
-				t.reportError(ErrorFileInfo{
-					FilePath: t.fullPath,
-					FileInfo: nil,
-					ErrorMsg: fmt.Errorf("failed to read directory %s: %w", t.fullPath, err),
-				})
-				return err
-			}
-
 			var entityType common.EntityType
-			// go through the files and return if any of them fail to process
-			for _, entry := range entries {
+			for entry, readErr := range t.directChildren {
+				if readErr != nil {
+					t.reportError(ErrorFileInfo{
+						FilePath: t.fullPath,
+						ErrorMsg: fmt.Errorf("failed to read directory %s: %w", t.fullPath, readErr),
+					})
+					return finalizer(readErr)
+				}
 				// This won't change. It's purely to hand info off to STE about where the symlink lives.
 				relativePath := entry.Name()
 				fileInfo, err := entry.Info()

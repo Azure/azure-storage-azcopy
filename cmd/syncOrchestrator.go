@@ -367,6 +367,16 @@ func (st *SyncTraverser) customComparator(so StoredObject) error {
 // transfers for all discovered files and cleaning up the indexer.
 // This method is called after both source and destination traversals are complete.
 func (st *SyncTraverser) finalize(scheduleTransfer bool) error {
+	if entries := st.enumerator.objectIndexer.manifestEntries; entries != nil {
+		// Both traversers have joined. This private map contains only direct
+		// children, so we can remove them without copying every remaining key.
+		for child := range entries {
+			if err := st.finalizeChild(child, scheduleTransfer); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 
 	// Build the directory prefix for matching child objects
 	var dirPrefix string
@@ -491,7 +501,7 @@ func (st *SyncTraverser) hasAnyChildChangedSinceLastSync() (bool, uint32) {
 func (st *SyncTraverser) finalizeChild(child string, scheduleTransfer bool) error {
 	st.enumerator.objectIndexer.rwMutex.RLock()
 	// Get pointer to the stored object from indexer
-	storedObject, exists := st.enumerator.objectIndexer.indexMap[child]
+	storedObject, exists := st.enumerator.objectIndexer.sourceObject(child)
 	st.enumerator.objectIndexer.rwMutex.RUnlock()
 
 	if exists {
@@ -508,7 +518,7 @@ func (st *SyncTraverser) finalizeChild(child string, scheduleTransfer bool) erro
 
 		// Remove from indexer to free memory
 		st.enumerator.objectIndexer.rwMutex.Lock()
-		delete(st.enumerator.objectIndexer.indexMap, child)
+		st.enumerator.objectIndexer.removeSource(child)
 		st.enumerator.objectIndexer.rwMutex.Unlock()
 
 		if enableThrottling && st.enumerator.manifest == nil {

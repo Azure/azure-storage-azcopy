@@ -150,15 +150,15 @@ func (f *syncDestinationComparator) processIfNecessary(destinationObject StoredO
 
 	if f.sourceIndex.accessUnderLock {
 		f.sourceIndex.rwMutex.RLock()
-		sourceObjectInMap, present = f.sourceIndex.indexMap[destinationObject.relativePath]
+		sourceObjectInMap, present = f.sourceIndex.sourceObject(destinationObject.relativePath)
 		f.sourceIndex.rwMutex.RUnlock()
 	} else {
-		sourceObjectInMap, present = f.sourceIndex.indexMap[destinationObject.relativePath]
+		sourceObjectInMap, present = f.sourceIndex.sourceObject(destinationObject.relativePath)
 	}
 
 	if !present && f.sourceIndex.isDestinationCaseInsensitive {
 		lcRelativePath := strings.ToLower(destinationObject.relativePath)
-		sourceObjectInMap, present = f.sourceIndex.indexMap[lcRelativePath]
+		sourceObjectInMap, present = f.sourceIndex.sourceObject(lcRelativePath)
 	}
 
 	// if the destinationObject is present at source and stale, we transfer the up-to-date version from source
@@ -166,10 +166,10 @@ func (f *syncDestinationComparator) processIfNecessary(destinationObject StoredO
 		defer func() {
 			if f.sourceIndex.accessUnderLock {
 				f.sourceIndex.rwMutex.Lock()
-				delete(f.sourceIndex.indexMap, destinationObject.relativePath)
+				f.sourceIndex.removeSource(destinationObject.relativePath)
 				f.sourceIndex.rwMutex.Unlock()
 			} else {
-				delete(f.sourceIndex.indexMap, destinationObject.relativePath)
+				f.sourceIndex.removeSource(destinationObject.relativePath)
 			}
 		}()
 
