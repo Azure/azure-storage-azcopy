@@ -28,11 +28,46 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
 
 var windowsSystemDirectory = ""
+
+func TestCrawlRootsKeepsPoolAliveAcrossGaps(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	roots := make(chan Directory)
+	results := CrawlRoots(ctx, roots, func(dir Directory, enqueue func(Directory), emit func(DirectoryEntry, error)) error {
+		if dir == "parent" {
+			enqueue("child")
+		} else {
+			emit(dir, nil)
+		}
+		return nil
+	}, 1)
+	for _, root := range []string{"parent", "next"} {
+		select {
+		case roots <- root:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		result, ok := <-results
+		item, err := result.Item()
+		assert.True(t, ok)
+		assert.NoError(t, err)
+		if root == "parent" {
+			assert.Equal(t, "child", item)
+		} else {
+			assert.Equal(t, root, item)
+		}
+	}
+	close(roots)
+	_, ok := <-results
+	assert.False(t, ok)
+	assert.NoError(t, ctx.Err())
+}
 
 func TestParallelEnumerationFindsTheRightFiles(t *testing.T) {
 	a := assert.New(t)

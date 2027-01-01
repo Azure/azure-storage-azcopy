@@ -80,6 +80,10 @@ func MainSTE(concurrency ste.ConcurrencySettings, targetRateInMegaBitsPerSec flo
 var ExecuteNewCopyJobPartOrder =
 // ExecuteNewCopyJobPartOrder api executes a new job part order
 func(order common.CopyJobPartOrderRequest) common.CopyJobPartOrderResponse {
+	var dispatchStart time.Time
+	if order.ManifestStats != nil {
+		dispatchStart = time.Now()
+	}
 	// Get the file name for this Job Part's Plan
 	jppfn := JobsAdmin.NewJobPartPlanFileName(order.JobID, order.PartNum)
 	jppfn.Create(order)                                                                  // Convert the order to a plan file
@@ -97,6 +101,7 @@ func(order common.CopyJobPartOrderRequest) common.CopyJobPartOrderResponse {
 	// Get credential info from RPC request order, and set in InMemoryTransitJobState.
 	jm.SetInMemoryTransitJobState(
 		ste.InMemoryTransitJobState{
+			ManifestStats:           order.ManifestStats,
 			CredentialInfo:          order.CredentialInfo,
 			S2SSourceCredentialType: order.S2SSourceCredentialType,
 			Provider:                order.Provider,
@@ -132,6 +137,20 @@ func(order common.CopyJobPartOrderRequest) common.CopyJobPartOrderResponse {
 		FilePropertyTransfers:   order.Transfers.FilePropertyTransferCount,
 	})
 
+	if stats := order.ManifestStats; stats != nil {
+		now := time.Now()
+		stats.DispatchNS.Add(now.Sub(dispatchStart).Nanoseconds())
+		elapsed := now.Sub(stats.Started).Nanoseconds()
+		if order.IsFinalPart {
+			stats.FinalPartNS.Store(elapsed)
+		}
+		if stats.Parts.Add(1) == 1 {
+			stats.FirstPartNS.Store(elapsed)
+			if stats.OnFirstPart != nil {
+				stats.OnFirstPart(len(order.Transfers.List))
+			}
+		}
+	}
 	return common.CopyJobPartOrderResponse{JobStarted: true}
 }
 
@@ -286,6 +305,7 @@ func ResumeJobOrder(req common.ResumeJobRequest) common.CancelPauseResumeRespons
 		// Get credential info from RPC request, and set in InMemoryTransitJobState.
 		jm.SetInMemoryTransitJobState(
 			ste.InMemoryTransitJobState{
+				ManifestStats:  req.ManifestStats,
 				CredentialInfo: req.CredentialInfo,
 				Provider:       req.Provider,
 			})

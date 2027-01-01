@@ -221,6 +221,7 @@ type jobPartTransferMgr struct {
 	atomicDestLockHeldIndicator uint32
 
 	jobPartMgr          IJobPartMgr // Refers to the "owning" Job Part
+	manifestStats       *common.ManifestStats
 	jobPartPlanTransfer *JobPartPlanTransfer
 	transferIndex       uint32
 
@@ -1020,11 +1021,16 @@ func (jptm *jobPartTransferMgr) ReportTransferDone() uint32 {
 		panic("cannot report the same transfer done twice")
 	}
 
+	status := jptm.jobPartPlanTransfer.TransferStatus()
+	if jptm.manifestStats != nil && status == common.ETransferStatus.Success() {
+		jptm.manifestStats.RecordSuccess(jptm.Info().EntityType, jptm.Info().SourceSize)
+	}
+
 	// Update Status Manager
 	jptm.jobPartMgr.SendXferDoneMsg(xferDoneMsg{Src: jptm.Info().Source,
 		Dst:                jptm.Info().Destination,
 		IsFolderProperties: jptm.Info().IsFolderPropertiesTransfer(),
-		TransferStatus:     jptm.jobPartPlanTransfer.TransferStatus(),
+		TransferStatus:     status,
 		TransferSize:       uint64(jptm.Info().SourceSize),
 		ErrorCode:          jptm.ErrorCode(),
 		ErrorMessage:       jptm.ErrorMessage(),

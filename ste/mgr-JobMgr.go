@@ -122,6 +122,7 @@ func GetChannelSizeConfig() ChannelSizeConfig {
 // i.e. different jobs could have different OAuth tokens requested from FE, and these jobs can run at same time in STE.
 // This can be optimized if FE would no more be another module vs STE module.
 type InMemoryTransitJobState struct {
+	ManifestStats  *common.ManifestStats
 	CredentialInfo common.CredentialInfo
 	// S2SSourceCredentialType can override the CredentialInfo.CredentialType when being used for the source (e.g. Source Info Provider and when using GetS2SSourceBlobTokenCredential)
 	S2SSourceCredentialType common.CredentialType
@@ -185,6 +186,7 @@ type IJobMgr interface {
 
 	// Cleanup Functions
 	DeferredCleanupJobMgr()
+	StopTransferReporting(context.Context) error
 
 	ChangeLogLevel(level common.LogLevel)
 	GetChannelStats() ChannelStats
@@ -218,6 +220,7 @@ func NewJobMgr(concurrency ConcurrencySettings, jobID common.JobID, appCtx conte
 	var jstm jobStatusManager
 	jstm.respChan = make(chan common.ListJobSummaryResponse)
 	jstm.listReq = make(chan struct{})
+	jstm.restoreReq = make(chan restoreSummaryRequest)
 	jstm.partCreated = make(chan JobPartCreatedMsg, config.PartCreatedChannelSize)
 	jstm.xferDone = make(chan xferDoneMsg, config.XferDoneChannelSize)
 	jstm.xferDoneDrained = make(chan struct{})
@@ -238,6 +241,7 @@ func NewJobMgr(concurrency ConcurrencySettings, jobID common.JobID, appCtx conte
 		initMu:               &sync.Mutex{},
 		jobPartProgress:      jobPartProgressCh,
 		reportCancelCh:       make(chan struct{}, 1),
+		partReporterDone:     make(chan struct{}),
 		coordinatorChannels: CoordinatorChannels{
 			partsChannel:     partsCh,
 			normalTransferCh: normalTransferCh,
@@ -415,12 +419,15 @@ type jobMgr struct {
 	jobPartMgrs jobPartToJobPartMgr // The map of part #s to JobPartMgrs
 
 	// reportCancelCh to close the report thread.
-	reportCancelCh chan struct{}
+	reportCancelCh   chan struct{}
+	partReporterDone chan struct{}
+	reporterStopOnce sync.Once
 
 	// partsDone keep the count of completed part of the Job.
 	partsDone uint32
 	// throughput  common.CountPerSecond // TODO: Set LastCheckedTime to now
 
+	transitMu               sync.RWMutex
 	inMemoryTransitJobState InMemoryTransitJobState
 	// list of transfer mentioned to include only then while resuming the job
 	include map[string]int
@@ -768,7 +775,9 @@ func (jm *jobMgr) ReportJobPartDone(progressInfo jobPartProgressInfo) {
 }
 
 func (jm *jobMgr) reportJobPartDoneHandler() {
+	defer close(jm.partReporterDone)
 	var haveFinalPart bool
+	transferReportsClosed := false
 	var jobProgressInfo jobPartProgressInfo
 	shouldLog := jm.ShouldLog(common.LogInfo)
 
@@ -786,6 +795,11 @@ func (jm *jobMgr) reportJobPartDoneHandler() {
 			} else {
 				jm.Log(common.LogError, "part0Plan of job invalid")
 			}
+			if !transferReportsClosed {
+				close(jm.jstm.xferDone)
+			}
+			jm.waitToDrainXferDone()
+			jm.ListJobSummary()
 			jm.Log(common.LogInfo, "reportJobPartDoneHandler done called")
 			return
 
@@ -796,6 +810,15 @@ func (jm *jobMgr) reportJobPartDoneHandler() {
 			}
 			part0Plan := jobPart0Mgr.Plan()
 			jobStatus := part0Plan.JobStatus() // status of part 0 is status of job as a whole
+			if partProgressInfo.cancellationWakeup {
+				// Cancellation is not a completed part. Incomplete enumeration may
+				// still have admitted transfers that must report their epilogs.
+				if jobStatus == common.EJobStatus.Cancelling() &&
+					(atomic.LoadInt32(&jm.atomicFinalPartOrderedIndicator) == 0 || transferReportsClosed) {
+					part0Plan.SetJobStatus(common.EJobStatus.Cancelled())
+				}
+				continue
+			}
 			partsDone := atomic.AddUint32(&jm.partsDone, 1)
 			jobProgressInfo.transfersCompleted += partProgressInfo.transfersCompleted
 			jobProgressInfo.transfersSkipped += partProgressInfo.transfersSkipped
@@ -805,16 +828,15 @@ func (jm *jobMgr) reportJobPartDoneHandler() {
 				close(partProgressInfo.completionChan)
 			}
 
-			// If the last part is still awaited or other parts all still not complete,
-			// JobPart 0 status is not changed (unless we are cancelling)
+			// Only complete enumeration permits closing transfer reports. A canceled
+			// producer can still have an admitted part racing with this handler.
 			haveFinalPart = atomic.LoadInt32(&jm.atomicFinalPartOrderedIndicator) == 1
 			allKnownPartsDone := partsDone == jm.jobPartMgrs.Count()
-			isCancelling := jobStatus == common.EJobStatus.Cancelling()
-			shouldComplete := (haveFinalPart && allKnownPartsDone) || // If we have all of the parts, they should all exit cleanly, so the job can be resumed properly.
-				(isCancelling && !haveFinalPart) // If we're cancelling, it's OK to try to exit early; the user already accepted this job cannot be resumed. Outgoing requests will fail anyway, so nothing can properly clean up.
+			shouldComplete := haveFinalPart && allKnownPartsDone
 			if shouldComplete {
 				// Inform StatusManager that all parts are done.
 				if jm.jstm.xferDone != nil {
+					transferReportsClosed = true
 					close(jm.jstm.xferDone)
 				}
 
@@ -823,13 +845,6 @@ func (jm *jobMgr) reportJobPartDoneHandler() {
 				// draining XferDone will make it report incorrect statistics.
 				jm.waitToDrainXferDone()
 				partDescription := "all parts of entire Job"
-				if !haveFinalPart {
-					if allKnownPartsDone {
-						partDescription = "known parts of incomplete Job"
-					} else {
-						partDescription = "incomplete Job"
-					}
-				}
 				if shouldLog {
 					jm.Log(common.LogInfo, fmt.Sprintf("%s %s successfully completed, cancelled or paused", partDescription, jm.jobID.String()))
 				}
@@ -862,19 +877,26 @@ func (jm *jobMgr) reportJobPartDoneHandler() {
 }
 
 func (jm *jobMgr) getInMemoryTransitJobState() InMemoryTransitJobState {
+	jm.transitMu.RLock()
+	defer jm.transitMu.RUnlock()
 	return jm.inMemoryTransitJobState
 }
 
 // Note: InMemoryTransitJobState should only be set when request come from cmd(FE) module to STE module.
 // And the state should no more be changed inside STE module.
 func (jm *jobMgr) SetInMemoryTransitJobState(state InMemoryTransitJobState) {
+	jm.transitMu.Lock()
+	defer jm.transitMu.Unlock()
 	jm.inMemoryTransitJobState = state
 }
 
 func (jm *jobMgr) Context() context.Context { return jm.ctx }
 func (jm *jobMgr) Cancel() {
 	jm.cancel()
-	jm.jobPartProgress <- jobPartProgressInfo{} // in case we're waiting on another job part; we can just shoot in a zeroed out version & achieve a cancel immediately
+	select {
+	case jm.jobPartProgress <- jobPartProgressInfo{cancellationWakeup: true}:
+	case <-jm.partReporterDone:
+	}
 }
 func (jm *jobMgr) ShouldLog(level common.LogLevel) bool  { return jm.logger.ShouldLog(level) }
 func (jm *jobMgr) Log(level common.LogLevel, msg string) { jm.logger.Log(level, msg) }
@@ -908,12 +930,8 @@ func (jm *jobMgr) DeferredCleanupJobMgr() {
 
 	jm.Log(common.LogInfo, "DeferredCleanupJobMgr out of sleep")
 
-	// Transfer Thread Cleanup.
+	jm.cancel()
 	jm.cleanupTransferRoutine()
-
-	// Call jm.Cancel to signal routines workdone.
-	// This will take care of any jobPartMgr release.
-	jm.Cancel()
 
 	// Remove JobPartsMgr from jobPartMgr kv.
 	jm.deleteJobPartsMgrs()
@@ -1030,11 +1048,45 @@ func (jm *jobMgr) deleteJobPartsMgrs() {
 // cleanupTransferRoutine closes all the Transfer thread.
 // Note: Created the buffer channel so that, if somehow any thread missing(down), it should not stuck.
 func (jm *jobMgr) cleanupTransferRoutine() {
-	jm.reportCancelCh <- struct{}{}
+	jm.reporterStopOnce.Do(func() { jm.reportCancelCh <- struct{}{} })
+	<-jm.partReporterDone
 	jm.xferChannels.scheduleCloseCh <- struct{}{}
 	for cc := 0; cc < jm.concurrency.TransferInitiationPoolSize.Value; cc++ {
 		jm.xferChannels.closeTransferCh <- struct{}{}
 	}
+}
+
+// StopTransferReporting joins a stopped manager's reporters before its plans can
+// be reused by a replacement manager. The caller must have stopped enumeration.
+func (jm *jobMgr) StopTransferReporting(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if jm.ActiveConnections() != 0 {
+		return fmt.Errorf("job must be stopped before retiring its transfer reporters")
+	}
+	drained := true
+	jm.IterateJobParts(true, func(_ common.PartNumber, part IJobPartMgr) {
+		drained = drained && part.TransfersComplete()
+	})
+	if !drained {
+		return fmt.Errorf("job transfers are still draining")
+	}
+	if jm.ctx.Err() == nil {
+		part, exists := jm.jobPartMgrs.Get(0)
+		if !exists {
+			return fmt.Errorf("job must be stopped before retiring its transfer reporters")
+		}
+		status := part.Plan().JobStatus()
+		if !status.IsJobDone() && status != common.EJobStatus.Paused() {
+			return fmt.Errorf("job must be stopped before retiring its transfer reporters")
+		}
+		jm.cancel()
+	}
+	jm.reporterStopOnce.Do(func() { jm.reportCancelCh <- struct{}{} })
+	// Once retirement starts, finish joining so the host can safely unlink us.
+	<-jm.partReporterDone
+	return nil
 }
 
 // worker that sizes the chunkProcessor pool, dynamically if necessary

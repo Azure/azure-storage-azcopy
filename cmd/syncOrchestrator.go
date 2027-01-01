@@ -54,9 +54,9 @@ var (
 	// When true, uses the sliding window approach for directory synchronization.
 	UseSyncOrchestrator bool = true
 
-	// semaphore controls the maximum number of directories processed concurrently
-	// to prevent resource exhaustion during large-scale sync operations.
-	semaphore *ThrottleSemaphore
+	// Limit initialization uses process-wide settings. Snapshot the resulting
+	// capacity and semaphore together before starting any directory workers.
+	limitInitMu sync.Mutex
 
 	// CustomSyncHandler holds the current sync handler implementation.
 	// Defaults to syncOrchestratorHandler but can be customized for different strategies.
@@ -68,8 +68,6 @@ var (
 		"BlobNotFound",
 		"ResourceNotFound",
 	}
-
-	orchestratorOptions *SyncOrchestratorOptions
 )
 
 type minimalStoredObject struct {
@@ -85,6 +83,7 @@ type minimalStoredObject struct {
 	changeTime time.Time // Change time of the object
 
 	isPresentAtDestination bool // Indicates if the object is present at the secondary location
+	sourceAbsent           bool // A destination-only directory discovered after its source parent was listed.
 }
 
 // GetCustomSyncHandlerInfo returns a description of the current sync handler implementation.
@@ -104,6 +103,7 @@ type SyncTraverser struct {
 	// this storedObject pointer and enqueue the directory, it is removed from the indexer by
 	// either comparator or finalize. Using paths here just to be safe.
 	sub_dirs []minimalStoredObject // Subdirectories discovered during traversal (queued for enqueueing post processing)
+	smbNames map[string][]string   // Manifest source paths by Azure Files SMB destination name.
 }
 
 // SyncOrchErrorInfo holds information about files and folders that failed enumeration.
@@ -272,6 +272,35 @@ func buildChildPath(baseDir, relativePath string) string {
 func (st *SyncTraverser) processor(so StoredObject) error {
 	// Build full path for the object relative to current directory
 	so.relativePath = buildChildPath(st.dir, so.relativePath)
+	if m := st.enumerator.manifest; m != nil {
+		if err := st.enumerator.ctx.Err(); err != nil {
+			return err
+		}
+		if err := validateManifestObjectPath(so.relativePath); err != nil {
+			return err
+		}
+		if err := m.validateSource(so); err != nil {
+			return err
+		}
+		if m.destination.location == common.ELocation.File() {
+			// SMB listings return the stored spelling, not necessarily the
+			// source spelling or case. Keep all sources mapping to one name.
+			name, err := url.PathUnescape(pathEncodeRules(so.name, m.comparison.FromTo, false, false))
+			if err != nil {
+				return err
+			}
+			if st.smbNames == nil {
+				st.smbNames = make(map[string][]string)
+			}
+			key := strings.ToLower(name)
+			st.smbNames[key] = append(st.smbNames[key], so.relativePath)
+		}
+	}
+	if st.enumerator.selection != nil && so.entityType != common.EEntityType.Folder() {
+		if err := st.enumerator.selection.source.PrepareAncestors(st.enumerator.selection.ctx, so.relativePath); err != nil {
+			return err
+		}
+	}
 
 	// Thread-safe storage in the indexer first
 	st.enumerator.objectIndexer.rwMutex.Lock()
@@ -300,8 +329,35 @@ func (st *SyncTraverser) processor(so StoredObject) error {
 // customComparator processes StoredObjects from the destination location during traversal.
 // It builds the full path and passes the object to the main comparator for sync decision making.
 func (st *SyncTraverser) customComparator(so StoredObject) error {
+	if st.enumerator.manifest != nil {
+		if err := st.enumerator.ctx.Err(); err != nil {
+			return err
+		}
+		if st.smbNames != nil {
+			for _, source := range st.smbNames[strings.ToLower(so.relativePath)] {
+				so.relativePath = source
+				if err := st.comparator(so); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
 	// Build full path for destination object
 	so.relativePath = buildChildPath(st.dir, so.relativePath)
+	selected := st.enumerator.selection
+	strictDescendant := so.relativePath != "" && so.relativePath != st.dir &&
+		(st.dir == "" || strings.HasPrefix(so.relativePath, st.dir+"/"))
+	if selected != nil && selected.deletes != nil && strictDescendant && so.entityType == common.EEntityType.Folder() {
+		st.enumerator.objectIndexer.rwMutex.RLock()
+		_, exists := st.enumerator.objectIndexer.indexMap[so.relativePath]
+		st.enumerator.objectIndexer.rwMutex.RUnlock()
+		if !exists {
+			st.sub_dirs = append(st.sub_dirs, minimalStoredObject{
+				relativePath: so.relativePath, sourceAbsent: true, isPresentAtDestination: true,
+			})
+		}
+	}
 
 	// comparison and deletion from indexer will happen under the lock
 	return st.comparator(so)
@@ -311,6 +367,16 @@ func (st *SyncTraverser) customComparator(so StoredObject) error {
 // transfers for all discovered files and cleaning up the indexer.
 // This method is called after both source and destination traversals are complete.
 func (st *SyncTraverser) finalize(scheduleTransfer bool) error {
+	if entries := st.enumerator.objectIndexer.manifestEntries; entries != nil {
+		// Both traversers have joined. This private map contains only direct
+		// children, so we can remove them without copying every remaining key.
+		for child := range entries {
+			if err := st.finalizeChild(child, scheduleTransfer); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 
 	// Build the directory prefix for matching child objects
 	var dirPrefix string
@@ -326,7 +392,7 @@ func (st *SyncTraverser) finalize(scheduleTransfer bool) error {
 	// Use exclusive lock for the entire operation to prevent concurrent iteration and modification
 	st.enumerator.objectIndexer.rwMutex.RLock()
 
-	if enableThrottling {
+	if enableThrottling && st.enumerator.manifest == nil {
 		totalFilesInIndexer.Store(int64(len(st.enumerator.objectIndexer.indexMap))) // Set accurate count
 	}
 
@@ -418,7 +484,7 @@ func (st *SyncTraverser) hasAnyChildChangedSinceLastSync() (bool, uint32) {
 				// so we assume it has changed
 				foundOneChanged = true
 				break
-			} else if st.enumerator.objectIndexer.indexMap[path].changeTime.After(orchestratorOptions.lastSuccessfulSyncJobStartTime) {
+			} else if st.enumerator.objectIndexer.indexMap[path].changeTime.After(st.enumerator.orchestratorOptions.lastSuccessfulSyncJobStartTime) {
 				foundOneChanged = true
 				break
 			}
@@ -435,12 +501,15 @@ func (st *SyncTraverser) hasAnyChildChangedSinceLastSync() (bool, uint32) {
 func (st *SyncTraverser) finalizeChild(child string, scheduleTransfer bool) error {
 	st.enumerator.objectIndexer.rwMutex.RLock()
 	// Get pointer to the stored object from indexer
-	storedObject, exists := st.enumerator.objectIndexer.indexMap[child]
+	storedObject, exists := st.enumerator.objectIndexer.sourceObject(child)
 	st.enumerator.objectIndexer.rwMutex.RUnlock()
 
 	if exists {
 		// Schedule the file/directory for transfer using the pointer
 		if scheduleTransfer {
+			if st.enumerator.manifest != nil && st.enumerator.ctx.Err() != nil {
+				return st.enumerator.ctx.Err()
+			}
 			err := st.enumerator.ctp.scheduleCopyTransfer(storedObject)
 			if err != nil {
 				return err
@@ -449,10 +518,10 @@ func (st *SyncTraverser) finalizeChild(child string, scheduleTransfer bool) erro
 
 		// Remove from indexer to free memory
 		st.enumerator.objectIndexer.rwMutex.Lock()
-		delete(st.enumerator.objectIndexer.indexMap, child)
+		st.enumerator.objectIndexer.removeSource(child)
 		st.enumerator.objectIndexer.rwMutex.Unlock()
 
-		if enableThrottling {
+		if enableThrottling && st.enumerator.manifest == nil {
 			totalFilesInIndexer.Add(-1) // Decrement the count after processing
 		}
 	}
@@ -486,7 +555,9 @@ func (st *SyncTraverser) shouldTrySkippingTargetTraversal(parentDirCTime time.Ti
 	// If the parent directory ctime is after the last successful sync job start time,
 	// we need to enumerate the destination objects to ensure that we do not miss any objects that need to be deleted.
 
-	return orchestratorOptions != nil &&
+	orchestratorOptions := st.enumerator.orchestratorOptions
+	return st.enumerator.manifest == nil && st.enumerator.primaryTraverserTemplate.options.SourceSelection == nil &&
+		orchestratorOptions != nil &&
 		orchestratorOptions.valid &&
 		orchestratorOptions.optimizeEnumerationByCTime &&
 		deleteDestination == common.EDeleteDestination.False() &&
@@ -544,6 +615,9 @@ func validate(cca *cookedSyncCmdArgs, orchestratorOptions *SyncOrchestratorOptio
 // syncOrchestratorHandler is the main entry point for the sync orchestrator.
 // It initializes profiling, sets up resource limits, and delegates to runSyncOrchestrator.
 func syncOrchestratorHandler(cca *cookedSyncCmdArgs, enumerator *syncEnumerator, ctx context.Context) error {
+	if enumerator.manifestEnumerate != nil && enumerator.manifest == nil {
+		return enumerator.Enumerate()
+	}
 	if startGoProfiling {
 		// Start the profiling server for performance monitoring
 		go func() {
@@ -558,10 +632,6 @@ func syncOrchestratorHandler(cca *cookedSyncCmdArgs, enumerator *syncEnumerator,
 		return err
 	}
 
-	orchestratorOptions = enumerator.orchestratorOptions
-
-	// Initialize resource limits based on source/destination types
-	initializeLimits(orchestratorOptions)
 	return cca.runSyncOrchestrator(enumerator, ctx)
 }
 
@@ -574,18 +644,25 @@ func syncOrchestratorHandler(cca *cookedSyncCmdArgs, enumerator *syncEnumerator,
 // 3. Discover subdirectories and queue them for processing
 // 4. Use semaphores to limit concurrent directory processing
 // 5. Schedule transfers after comparison is complete
-func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ctx context.Context) error {
+func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ctx context.Context) (resultErr error) {
+	if enumerator.selection != nil {
+		defer func() { resultErr = errors.Join(resultErr, enumerator.selection.close()) }()
+	}
 	startTime := time.Now()
 	mainCtx, cancel := context.WithCancel(ctx) // Use mainCtx for operations, cancel to signal shutdown
 	defer cancel()                             // Ensure cancellation happens on exit
 
 	cca.orchestratorCancel = cancel // Store cancel function for later use
 
-	// Initialize semaphore for directory concurrency control
+	limitInitMu.Lock()
+	initializeLimits(enumerator.orchestratorOptions)
+	parallelism := int(crawlParallelism)
+	var semaphore *ThrottleSemaphore
 	if enableThrottling {
 		semaphore = NewThrottleSemaphore(mainCtx, cca.jobID)
 		defer semaphore.Close()
 	}
+	limitInitMu.Unlock()
 
 	// Log the orchestrator start with key configuration values
 	syncOrchestratorLog(
@@ -593,19 +670,14 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 		fmt.Sprintf("Starting sync orchestrator - Source: %s, Destination: %s, options: %v",
 			cca.source.Value,
 			cca.destination.Value,
-			orchestratorOptions.ToStringMap()))
-
-	var crawlWg sync.WaitGroup // WaitGroup for all directory processing tasks
+			enumerator.orchestratorOptions.ToStringMap()))
 
 	// syncOneDir processes a single directory by creating source and destination traversers,
 	// enumerating files, comparing them, and scheduling transfers. It also discovers
 	// subdirectories and enqueues them for further processing.
 	syncOneDir := func(
-		dir parallel.Directory,
-		enqueueDir func(parallel.Directory),
-		enqueueOutput func(parallel.DirectoryEntry, error)) error {
-		defer crawlWg.Done() // Signal this task is done when it finishes
-
+		mainCtx context.Context, enumerator *syncEnumerator, dir minimalStoredObject,
+		enqueueDir func(parallel.Directory)) error {
 		// Track that this directory entered the processing queue
 		defer totalDirectoriesProcessed.Add(1)
 
@@ -617,19 +689,23 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 			if err != nil {
 				syncOrchestratorLog(
 					common.LogError,
-					fmt.Sprintf("Failed to acquire source slot for dir '%s': %s", dir.(minimalStoredObject).relativePath, err))
+					fmt.Sprintf("Failed to acquire source slot for dir '%s': %s", dir.relativePath, err))
 				return err
 			}
 		}
 
 		srcDirEnumerating.Add(1) // Increment active directory count
+		releaseSource := func() {
+			srcDirEnumerating.Add(-1)
+			if enableThrottling {
+				semaphore.ReleaseSourceSlot()
+			}
+		}
 
-		// func pathEncodeRules(path string, fromTo common.FromTo, disableAutoDecoding bool, source bool) string
-		// srcRelativePath = pathEncodeRules(dir.(minimalStoredObject).relativePath, cca.fromTo, false, true)
-		dstRelativePath := pathEncodeRules(dir.(minimalStoredObject).relativePath, cca.fromTo, false, false)
+		dstRelativePath := pathEncodeRules(dir.relativePath, cca.fromTo, false, false)
 
 		// Build source and destination paths for current directory
-		sync_src := []string{cca.source.Value, dir.(minimalStoredObject).relativePath}
+		sync_src := []string{cca.source.Value, dir.relativePath}
 		sync_dst := []string{cca.destination.Value, dstRelativePath}
 
 		pt_src := cca.source
@@ -651,17 +727,28 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 		var errMsg string
 
 		// Create source traverser for current directory
-		pt, err := InitResourceTraverser(
-			pt_src,
-			ptt.location,
-			mainCtx,
-			ptt.options)
+		var pt, st ResourceTraverser
+		var window *manifestTraversalState
+		var stats *common.ManifestStats
+		var stageStart time.Time
+		if m := enumerator.manifest; m != nil {
+			stats = m.comparison.Stats
+			window = &manifestTraversalState{kind: ManifestSubtree, path: dir.relativePath, window: true}
+			pt, st, err = m.directoryTraversers(mainCtx, window)
+			if err != nil {
+				releaseSource()
+				return err
+			}
+		} else if !dir.sourceAbsent {
+			pt, err = InitResourceTraverser(pt_src, ptt.location, mainCtx, ptt.options)
+		}
 		if err != nil {
+			releaseSource()
 			errMsg = fmt.Sprintf("SyncOrchestrator: Creating source traverser failed for dir %s: %s", pt_src.Value, err)
 			syncOrchestratorLog(common.LogError, errMsg)
 			writeSyncErrToChannel(ptt.options.ErrorChannel, SyncOrchErrorInfo{
 				DirPath:           pt_src.Value,
-				DirName:           dir.(minimalStoredObject).relativePath,
+				DirName:           dir.relativePath,
 				ErrorMsg:          errors.New(errMsg),
 				TraverserLocation: cca.fromTo.From(),
 			})
@@ -670,17 +757,16 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 		}
 
 		// Create destination traverser for current directory
-		st, err := InitResourceTraverser(
-			st_src,
-			stt.location,
-			mainCtx,
-			stt.options)
+		if window == nil {
+			st, err = InitResourceTraverser(st_src, stt.location, mainCtx, stt.options)
+		}
 		if err != nil {
+			releaseSource()
 			errMsg = fmt.Sprintf("SyncOrchestrator: Creating target traverser failed for dir %s: %s\n", st_src.Value, err)
 			syncOrchestratorLog(common.LogError, errMsg)
 			writeSyncErrToChannel(stt.options.ErrorChannel, SyncOrchErrorInfo{
 				DirPath:           st_src.Value,
-				DirName:           dir.(minimalStoredObject).relativePath,
+				DirName:           dir.relativePath,
 				ErrorMsg:          errors.New(errMsg),
 				TraverserLocation: cca.fromTo.To(),
 			})
@@ -689,14 +775,31 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 		}
 
 		// Create sync traverser for this directory
-		stra := newSyncTraverser(enumerator, dir.(minimalStoredObject).relativePath, enumerator.objectComparator)
+		stra := newSyncTraverser(enumerator, dir.relativePath, enumerator.objectComparator)
 
-		err = pt.Traverse(noPreProccessor, stra.processor, enumerator.filters)
-		srcDirEnumerating.Add(-1) // Decrement active directory count
-
-		// Release source slot after source traversal is complete
-		if enableThrottling {
-			semaphore.ReleaseSourceSlot()
+		sourceFilters := enumerator.filters
+		targetFilters := enumerator.filters
+		if enumerator.selection != nil {
+			sourceFilters = ScopeSelectionFilters(enumerator.filters, stra.dir, true)
+			targetFilters = ScopeSelectionFilters(enumerator.filters, stra.dir, false)
+		}
+		if pt != nil {
+			if stats != nil {
+				stageStart = time.Now()
+			}
+			err = pt.Traverse(noPreProccessor, stra.processor, sourceFilters)
+			if stats != nil {
+				stats.SourceNS.Add(time.Since(stageStart).Nanoseconds())
+			}
+		}
+		if err == nil && enumerator.selection != nil {
+			err = enumerator.selection.filter.CheckEnumeration(mainCtx)
+		}
+		releaseSource()
+		if window != nil {
+			if failure := errors.Join(err, window.failure(), mainCtx.Err()); failure != nil {
+				return failure
+			}
 		}
 
 		if err != nil {
@@ -704,7 +807,7 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 			syncOrchestratorLog(common.LogError, errMsg)
 			writeSyncErrToChannel(ptt.options.ErrorChannel, SyncOrchErrorInfo{
 				DirPath:           pt_src.Value,
-				DirName:           dir.(minimalStoredObject).relativePath,
+				DirName:           dir.relativePath,
 				ErrorMsg:          errors.New(errMsg),
 				TraverserLocation: cca.fromTo.From(),
 			})
@@ -717,12 +820,12 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 
 		// Flag to check if destination exists
 		// We will use the parent directory flag as the seed value to avoid redundant checks
-		isDestinationPresent := dir.(minimalStoredObject).isPresentAtDestination
+		isDestinationPresent := dir.isPresentAtDestination
 		finalize := true // Flag to control whether we finalize
 
 		// Before proceeding, check if we need to enumerate the destination
-		if isDestinationPresent &&
-			stra.shouldTrySkippingTargetTraversal(dir.(minimalStoredObject).changeTime, cca.deleteDestination) {
+		if enumerator.selection == nil && isDestinationPresent &&
+			stra.shouldTrySkippingTargetTraversal(dir.changeTime, cca.deleteDestination) {
 			// It is safe to use change time comparison to determine if the destination needs enumeration,
 			// Enumerate all child objects of this directory in the indexer and check all of their change times.
 			// If any of them is after the last successful sync, we need to enumerate the destination.
@@ -738,7 +841,7 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 					syncOrchestratorLog(common.LogError, errMsg)
 					writeSyncErrToChannel(ptt.options.ErrorChannel, SyncOrchErrorInfo{
 						DirPath:           pt_src.Value,
-						DirName:           dir.(minimalStoredObject).relativePath,
+						DirName:           dir.relativePath,
 						ErrorMsg:          errors.New(errMsg),
 						TraverserLocation: cca.fromTo.From(),
 					})
@@ -766,19 +869,29 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 		if isDestinationPresent && traverseDestination {
 			// Acquire target slot for target traversal
 			if enableThrottling {
+				if stats != nil {
+					stageStart = time.Now()
+				}
 				err = semaphore.AcquireTargetSlot(mainCtx)
+				if stats != nil {
+					stats.TargetWaitNS.Add(time.Since(stageStart).Nanoseconds())
+				}
 				if err != nil {
 					errMsg = fmt.Sprintf("Failed to acquire target slot for dir %s: %s", st_src.Value, err)
 					syncOrchestratorLog(common.LogError, errMsg)
-					// Release destination directory count since we're bailing out
-					dstDirEnumerating.Add(-1)
 					return err
 				}
 			}
 
 			dstDirEnumerating.Add(1) // Increment active destination directory count
 
-			err = st.Traverse(noPreProccessor, stra.customComparator, enumerator.filters)
+			if stats != nil {
+				stageStart = time.Now()
+			}
+			err = st.Traverse(noPreProccessor, stra.customComparator, targetFilters)
+			if stats != nil {
+				stats.TargetListNS.Add(time.Since(stageStart).Nanoseconds())
+			}
 
 			dstDirEnumerating.Add(-1) // Decrement active destination directory count
 
@@ -787,16 +900,28 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 				semaphore.ReleaseTargetSlot()
 			}
 
+			if window != nil {
+				// A missing directory is handled by the listing itself. Never
+				// infer absence from error text or finalize an incomplete listing.
+				if failure := errors.Join(err, window.failure(), mainCtx.Err()); failure != nil {
+					return failure
+				}
+				isDestinationPresent = !window.destinationAbsent
+			}
 			if err != nil {
 				errMsg = fmt.Sprintf("SyncOrchestrator: Secondary traversal failed for dir %s = %s\n", st_src.Value, err)
+				traversalErr := err
 				syncOrchestratorLog(common.LogError, errMsg)
 				// Only report unexpected errors (404s are normal for new files)
 				if IsDestinationNotFoundDuringSync(err) {
 					isDestinationPresent = false // Destination not found
 				} else {
+					if enumerator.selection != nil {
+						enumerator.selection.filter.RecordEnumerationFailure()
+					}
 					writeSyncErrToChannel(stt.options.ErrorChannel, SyncOrchErrorInfo{
 						DirPath:           st_src.Value,
-						DirName:           dir.(minimalStoredObject).relativePath,
+						DirName:           dir.relativePath,
 						ErrorMsg:          errors.New(errMsg),
 						TraverserLocation: cca.fromTo.To(),
 					})
@@ -809,13 +934,19 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 						syncOrchestratorLog(common.LogError, errMsg)
 						writeSyncErrToChannel(ptt.options.ErrorChannel, SyncOrchErrorInfo{
 							DirPath:           pt_src.Value,
-							DirName:           dir.(minimalStoredObject).relativePath,
+							DirName:           dir.relativePath,
 							ErrorMsg:          errors.New(errMsg),
 							TraverserLocation: cca.fromTo.From(),
 						})
+						if enumerator.selection != nil || ptt.options.SourceSelection != nil {
+							return errors.Join(traversalErr, err)
+						}
 						return err
 					}
 
+					if enumerator.selection != nil || ptt.options.SourceSelection != nil {
+						return traversalErr
+					}
 					return err
 				}
 			}
@@ -826,14 +957,23 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 		if finalize {
 
 			// Complete processing for this directory and schedule transfers
+			if stats != nil {
+				stageStart = time.Now()
+			}
 			err = stra.finalize(true) // true indicates we want to schedule transfers
+			if stats != nil {
+				stats.ComparePlanNS.Add(time.Since(stageStart).Nanoseconds())
+			}
 
 			if err != nil {
+				if window != nil {
+					return err
+				}
 				errMsg = fmt.Sprintf("SyncOrchestrator: Sync finalize failed for source dir %s.\n", pt_src.Value)
 				syncOrchestratorLog(common.LogError, errMsg)
 				writeSyncErrToChannel(ptt.options.ErrorChannel, SyncOrchErrorInfo{
 					DirPath:           pt_src.Value,
-					DirName:           dir.(minimalStoredObject).relativePath,
+					DirName:           dir.relativePath,
 					ErrorMsg:          errors.New(errMsg),
 					TraverserLocation: cca.fromTo.From(),
 				})
@@ -843,14 +983,18 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 
 		// Enqueue discovered subdirectories for processing
 		for _, sub_dir := range stra.sub_dirs {
-			crawlWg.Add(1) // IMPORTANT: Add to WaitGroup *before* enqueuing
 			enqueueDir(minimalStoredObject{
 				relativePath:           sub_dir.relativePath,
 				changeTime:             sub_dir.changeTime,
 				isPresentAtDestination: isDestinationPresent,
+				sourceAbsent:           sub_dir.sourceAbsent,
 			})
 		}
 		return nil
+	}
+
+	if enumerator.manifest != nil {
+		return enumerator.crawlManifest(mainCtx, syncOneDir, parallelism)
 	}
 
 	srcIsDir := false
@@ -903,27 +1047,33 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 	}
 	defer cleanupFunc()
 
-	crawlWg.Add(1) // Add the root directory to the WaitGroup
-
 	// Start parallel crawling with specified concurrency
-	parallel.Crawl(mainCtx, root, syncOneDir, int(crawlParallelism))
-
-	// Cancellation-aware wait
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		crawlWg.Wait() // Wait for all goroutines in background
-	}()
-
-	select {
-	case <-done:
-		// All goroutines completed normally
-		syncOrchestratorLog(common.LogInfo, "All sync traversers exited.")
-
-	case <-mainCtx.Done():
-		// Cancellation occurred
-		syncOrchestratorLog(common.LogInfo, "Orchestrator cancellation detected.")
-		return nil
+	// Draining joins crawler workers, including canceled workers, before callers
+	// close the error channel. Never finalize a partially enumerated selection.
+	filtered := enumerator.selection != nil || enumerator.primaryTraverserTemplate.options.SourceSelection != nil
+	worker := func(dir parallel.Directory, enqueue func(parallel.Directory), _ func(parallel.DirectoryEntry, error)) error {
+		return syncOneDir(mainCtx, enumerator, dir.(minimalStoredObject), enqueue)
+	}
+	for result := range parallel.Crawl(mainCtx, root, worker, parallelism) {
+		if _, crawlErr := result.Item(); crawlErr != nil && err == nil && filtered {
+			err = crawlErr
+			cancel()
+		}
+	}
+	if err != nil || mainCtx.Err() != nil {
+		if !filtered && mainCtx.Err() != nil {
+			return nil // Preserve the host's existing unfiltered cancellation handling.
+		}
+		return errors.Join(err, mainCtx.Err())
+	}
+	if enumerator.selection != nil {
+		if err := enumerator.selection.filter.CheckEnumeration(mainCtx); err != nil {
+			return err
+		}
+		if err := enumerator.primaryTraverserTemplate.options.SourceSelection.CheckEnumeration(mainCtx); err != nil {
+			return err
+		}
+		return enumerator.finalize()
 	}
 
 	// Always try to finalize the enumerator. This will set cancellation complete and dispatch final part

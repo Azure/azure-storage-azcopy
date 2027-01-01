@@ -29,6 +29,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/directory"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/file"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/fileerror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/service"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/share"
 	"github.com/Azure/azure-storage-azcopy/v10/common/buildmode"
@@ -45,6 +46,7 @@ const allDotsErrorMsg = "File/ Directory name: %s consists of only dots. Using -
 
 // allow us to iterate through a path pointing to the file endpoint
 type fileTraverser struct {
+	manifest      *manifestTraversalState
 	rawURL        string
 	serviceClient *service.Client
 	ctx           context.Context
@@ -115,6 +117,10 @@ func (e ErrorAzFileInfo) Location() common.Location {
 // END - Implementing methods defined in TraverserErrorItemInfo
 
 func (t *fileTraverser) writeToErrorChannel(err ErrorAzFileInfo) {
+	if t.manifest != nil {
+		t.manifest.record(err.ErrorMessage())
+		return
+	}
 	if t.errorChannel != nil {
 		select {
 		case t.errorChannel <- err:
@@ -200,10 +206,16 @@ func (t *fileTraverser) getPropertiesIfSingleFile() (*file.GetPropertiesResponse
 		return &fileProps, true, nil
 	}
 
+	if t.manifest != nil {
+		return nil, false, filePropertiesErr
+	}
 	return nil, false, nil
 }
 
 func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor objectProcessor, filters []ObjectFilter) (err error) {
+	window := t.manifest != nil && t.manifest.window
+	workerContext, cancelWorkers := context.WithCancel(t.ctx)
+	defer cancelWorkers()
 	invalidBlobOrWindowsName := func(path string) bool {
 		if t.destination != nil {
 			if t.trailingDot == common.ETrailingDotOption.AllowToUnsafeDestination() && (*t.destination != common.ELocation.Blob() || *t.destination != common.ELocation.BlobFS()) { // Allow only Local, Trailing dot files not supported in Blob
@@ -235,7 +247,8 @@ func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 		return path != "" && strings.Trim(path, ".") == ""
 	}
 	// if not pointing to a share, check if we are pointing to a single file
-	if !UseSyncOrchestrator && targetURLParts.DirectoryOrFilePath != "" {
+	if targetURLParts.DirectoryOrFilePath != "" &&
+		(t.manifest != nil && t.manifest.kind == ManifestExact || t.manifest == nil && !UseSyncOrchestrator) {
 		if invalidBlobOrWindowsName(targetURLParts.DirectoryOrFilePath) {
 			t.writeToErrorChannel(ErrorAzFileInfo{
 				FilePath: targetURLParts.DirectoryOrFilePath,
@@ -253,6 +266,9 @@ func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 		// The dot is stripped and the file is seen as a directory; incorrectly removing all other files within the parent dir/
 		// with Disable, "..." is seen as "dir/..." folder and other child files of dir would be wrongly deleted.
 		if !t.trailingDot.IsEnabled() && checkAllDots(getObjectNameOnly(targetURLParts.DirectoryOrFilePath)) {
+			if t.manifest != nil {
+				return fmt.Errorf(allDotsErrorMsg, getObjectNameOnly(targetURLParts.DirectoryOrFilePath))
+			}
 			glcm.Error(fmt.Sprintf(allDotsErrorMsg, getObjectNameOnly(targetURLParts.DirectoryOrFilePath)))
 
 		}
@@ -335,7 +351,7 @@ func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 		// When includeExtendedInfo is true, we already have the properties from the listing API
 		// so we don't need to fetch full properties (which would make individual API calls)
 		needsFullPropertiesFetch := !t.includeExtendedInfo && t.getProperties
-		fullProperties, err := f.propertyGetter(t.ctx, needsFullPropertiesFetch)
+		fullProperties, err := f.propertyGetter(workerContext, needsFullPropertiesFetch)
 		if err != nil {
 			return StoredObject{
 				relativePath: relativePath,
@@ -419,6 +435,9 @@ func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 			func() (directory.GetPropertiesResponse, error) {
 				return directoryClient.GetProperties(t.ctx, nil)
 			})
+		if err != nil && t.manifest != nil {
+			return err
+		}
 		if err == nil || targetURLParts.DirectoryOrFilePath == "" {
 			s, err := convertToStoredObject(newAzFileRootDirectoryEntity(directoryClient, nil))
 			if err != nil {
@@ -453,18 +472,29 @@ func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 		var marker *string
 		for pager.More() {
 			lResp, err := common.WithNetworkRetry(
-				t.ctx,
+				workerContext,
 				azcopyScanningLogger,
 				"directory enumeration",
 				func() (directory.ListFilesAndDirectoriesResponse, error) {
-					return pager.NextPage(t.ctx)
+					return pager.NextPage(workerContext)
 				})
 
 			if err != nil {
+				if window && marker == nil && fileerror.HasCode(err, fileerror.ResourceNotFound, fileerror.ParentNotFound) {
+					t.manifest.destinationAbsent = true
+					return nil
+				}
 				return fmt.Errorf("%s %w", listErrPrefix, err)
 			}
+			if window && lResp.Segment == nil {
+				return fmt.Errorf("%s: incomplete manifest destination file listing", listErrPrefix)
+			}
 			for _, fileInfo := range lResp.Segment.Files {
+				if window && (fileInfo == nil || fileInfo.Name == nil || fileInfo.Properties == nil || fileInfo.Properties.ContentLength == nil) {
+					return fmt.Errorf("%s: incomplete manifest destination file properties", listErrPrefix)
+				}
 				if invalidBlobOrWindowsName(*fileInfo.Name) {
+					t.manifest.record(fmt.Errorf(invalidNameErrorMsg, *fileInfo.Name))
 					//Throw a warning on console and continue
 					WarnStdoutAndScanningLog(fmt.Sprintf(invalidNameErrorMsg, *fileInfo.Name))
 					continue
@@ -473,6 +503,9 @@ func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 						azcopyScanningLogger.Log(common.LogWarning, fmt.Sprintf(trailingDotErrMsg, *fileInfo.Name))
 					}
 					if !t.trailingDot.IsEnabled() && checkAllDots(*fileInfo.Name) {
+						if t.manifest != nil {
+							return fmt.Errorf(allDotsErrorMsg, *fileInfo.Name)
+						}
 						glcm.Error(fmt.Sprintf(allDotsErrorMsg, *fileInfo.Name))
 					}
 				}
@@ -480,7 +513,11 @@ func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 
 			}
 			for _, dirInfo := range lResp.Segment.Directories {
+				if window && (dirInfo == nil || dirInfo.Name == nil || t.includeExtendedInfo && dirInfo.Properties == nil) {
+					return fmt.Errorf("%s: incomplete manifest destination directory properties", listErrPrefix)
+				}
 				if invalidBlobOrWindowsName(*dirInfo.Name) {
+					t.manifest.record(fmt.Errorf(invalidNameErrorMsg, *dirInfo.Name))
 					//Throw a warning on console and continue
 					WarnStdoutAndScanningLog(fmt.Sprintf(invalidNameErrorMsg, *dirInfo.Name))
 					continue
@@ -532,22 +569,48 @@ func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 	// First part is a parallel directory crawl
 	// Second part is parallel conversion of the directories and files to stored objects. This is necessary because the conversion to stored object may hit the network and therefore be slow if not parallelized
 	parallelism := EnumerationParallelism // for Azure Files we'll run two pools of this size, one for crawl and one for transform
-
-	workerContext, cancelWorkers := context.WithCancel(t.ctx)
-	defer cancelWorkers()
+	if t.manifest != nil {
+		if !window {
+			parallelism = 1
+		}
+		convert := convertToStoredObject
+		convertToStoredObject = func(input parallel.InputObject) (parallel.OutputObject, error) {
+			object, err := convert(input)
+			t.manifest.record(err)
+			return object, err
+		}
+	}
 
 	cCrawled := parallel.Crawl(workerContext, directoryClient, enumerateOneDir, parallelism)
 
 	cTransformed := parallel.Transform(workerContext, cCrawled, convertToStoredObject, parallelism)
+	if window {
+		defer func() {
+			cancelWorkers()
+			for range cTransformed {
+			}
+			for range cCrawled {
+			}
+		}()
+	}
 
 	for x := range cTransformed {
 		item, workerError := x.Item()
 		if workerError != nil {
+			if window {
+				return workerError
+			}
 			relativePath := ""
 			if item != nil {
 				relativePath = item.(StoredObject).relativePath
 			}
 			if !t.trailingDot.IsEnabled() && checkAllDots(relativePath) {
+				if t.manifest != nil {
+					cancelWorkers()
+					for range cTransformed {
+					}
+					return fmt.Errorf(allDotsErrorMsg, relativePath)
+				}
 				glcm.Error(fmt.Sprintf(allDotsErrorMsg, relativePath))
 			}
 			if !buildmode.IsMover {
@@ -570,6 +633,10 @@ func (t *fileTraverser) Traverse(preprocessor objectMorpher, processor objectPro
 		processErr := processStoredObject(item.(StoredObject))
 		if processErr != nil {
 			cancelWorkers()
+			if t.manifest != nil {
+				for range cTransformed {
+				}
+			}
 			t.writeToErrorChannel(ErrorAzFileInfo{
 				FileName:             object.name,
 				FilePath:             object.relativePath,

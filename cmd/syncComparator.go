@@ -108,6 +108,7 @@ type syncDestinationComparator struct {
 	// This flag helps to decide if orchestrator options can be used for comparison
 	// pre-computing this flag helps to avoid redoing it for each object
 	useOrchestratorOptions bool
+	strictSelection        bool
 }
 
 func newSyncDestinationComparator(
@@ -149,15 +150,15 @@ func (f *syncDestinationComparator) processIfNecessary(destinationObject StoredO
 
 	if f.sourceIndex.accessUnderLock {
 		f.sourceIndex.rwMutex.RLock()
-		sourceObjectInMap, present = f.sourceIndex.indexMap[destinationObject.relativePath]
+		sourceObjectInMap, present = f.sourceIndex.sourceObject(destinationObject.relativePath)
 		f.sourceIndex.rwMutex.RUnlock()
 	} else {
-		sourceObjectInMap, present = f.sourceIndex.indexMap[destinationObject.relativePath]
+		sourceObjectInMap, present = f.sourceIndex.sourceObject(destinationObject.relativePath)
 	}
 
 	if !present && f.sourceIndex.isDestinationCaseInsensitive {
 		lcRelativePath := strings.ToLower(destinationObject.relativePath)
-		sourceObjectInMap, present = f.sourceIndex.indexMap[lcRelativePath]
+		sourceObjectInMap, present = f.sourceIndex.sourceObject(lcRelativePath)
 	}
 
 	// if the destinationObject is present at source and stale, we transfer the up-to-date version from source
@@ -165,16 +166,19 @@ func (f *syncDestinationComparator) processIfNecessary(destinationObject StoredO
 		defer func() {
 			if f.sourceIndex.accessUnderLock {
 				f.sourceIndex.rwMutex.Lock()
-				delete(f.sourceIndex.indexMap, destinationObject.relativePath)
+				f.sourceIndex.removeSource(destinationObject.relativePath)
 				f.sourceIndex.rwMutex.Unlock()
 			} else {
-				delete(f.sourceIndex.indexMap, destinationObject.relativePath)
+				f.sourceIndex.removeSource(destinationObject.relativePath)
 			}
 		}()
 
 		if f.useOrchestratorOptions {
-			processed, _ := f.processIfNecessaryWithOrchestrator(sourceObjectInMap, destinationObject)
+			processed, err := f.processIfNecessaryWithOrchestrator(sourceObjectInMap, destinationObject)
 			if processed {
+				if f.strictSelection {
+					return err
+				}
 				return nil
 			}
 		}
@@ -223,6 +227,9 @@ func (f *syncDestinationComparator) processIfNecessary(destinationObject StoredO
 		// skip if dest is more recent
 		syncComparatorLog(sourceObjectInMap.relativePath, syncStatusSkipped, syncSkipReasonTime, false)
 	} else {
+		if f.strictSelection {
+			return f.destinationCleaner(destinationObject)
+		}
 		// purposefully ignore the error from destinationCleaner
 		// it's a tolerable error, since it just means some extra destination object might hang around a bit longer
 		_ = f.destinationCleaner(destinationObject)

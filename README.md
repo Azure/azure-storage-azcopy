@@ -26,7 +26,81 @@ AzCopy V10 presents easy-to-use commands that are optimized for high performance
 
 :white_check_mark: Recover from failures by restarting previous jobs.
 
+## Storage Mover manifest library integration
+
+`cmd.NewManifestResolver` resolves explicit exact paths and literal subtrees
+beneath one configured source scope. It retains the stage2 credential contract
+(`common.CredentialInfo`), existing source clients, snapshot-aware URLs and local
+mount handling. Exact lookup failures never fall back to prefix enumeration.
+
+The host owns CSV acquisition, parsing, the bounded entry pool and one result
+consumer. `NewManifestTraverser` adapts that consumer to regular copy;
+`SyncEnumeratorOptions.Manifest` connects selected source/destination pairs to
+the existing stage2 comparison and plan scheduler. Required entry failures
+prevent successful finalization; Mirror and user filter composition are rejected.
+
+In a `mover,smslidingwindow` build, call `ManifestSyncOptions.EnableDirectorySync`
+with a concurrency-safe source guard, set `Recursive` to false, and use
+`CustomSyncHandler` for mounted sources. Continue calling `ResolveWithDestination`
+once per record. Exact entries still emit pairs. A trailing-slash entry compares
+the selected directory itself, then submits it to the job's existing Sync crawler.
+Its descendants are checked by the guard and compared by directory workers, not
+emitted back through the pair consumer. Each call waits for its own descendants;
+the host must bound concurrent calls, join them and propagate errors. Duplicate
+and overlapping selections have independent indexes but share a single plan.
+Mounted directory windows read direct children in batches without sorting the
+whole directory. The private index retains local comparison and scheduling
+properties rather than remote object headers. It still scales with the number
+of immediate children: read batches do not trigger repeated destination scans.
+No job-root traversal, destination cleanup or change-time shortcut is used.
+Without this opt-in the original selected-pair route remains active.
+
+For optional diagnostics, allocate one `common.ManifestStats` per attempt with
+`Started: time.Now()` and an optional `OnFirstPart` callback. Pass it through
+`ManifestSyncOptions.Stats` for Sync. For Copy, set `ManifestStats` on the
+source traverser options and each job part order; the host's copy planner
+calls `CountPlanned` when appending a transfer. Use a fresh instance on the
+resume request for stored plans. These pointers are in-memory only, excluded
+from JSON and never saved in plan files. A nil pointer disables collection.
+
+The host can sample the atomic counters on the existing stats monitor (`mf`).
+Worker times overlap. Destination scan requests include retries, not payload
+verification. The transfer engine counts successful logical file bytes once,
+separately from metadata updates and folders, and skips restored successes.
+
+Local comparison retains stage2 metadata/symlink behavior. This port does not
+add C2C named credentials, Azure Files source comparison optimizations, flat
+listing, IOPS pacing or asynchronous plan dispatch.
+
+The host must connect normal Create/Resume/Abort handling, durable failure
+accounting and authenticated manifest acquisition; these APIs alone do not enable
+manifest jobs or expose a CLI switch. The corresponding agent development branch
+provides that lifecycle integration with an opt-in, run-scoped lab SAS provider.
+The production RP acquisition contract and real-appliance acceptance validation
+remain separate requirements. Native non-manifest routes remain unchanged.
+
+## Mover integration: source last-modified-time selection
+
+On the `mover/stage2` branch, `RawMoverSyncCmdArgs.IncludeAfter` and
+`IncludeBefore` select mounted local source files using inclusive LMT bounds.
+Use RFC3339 timestamps with explicit time zones; fractional seconds are retained.
+`ParseLastModifiedTimeFilter` and `LastModifiedTimeFilter.Matches` provide the
+same selection for custom copy enumerators. Directories bypass time selection.
+
+`SourceSelection` combines native pattern and time decisions during source
+enumeration, before comparison or selection counters. It is never attached to
+the destination. Incremental comparison still decides whether selected files
+need a data or metadata update. Missing candidate LMT produces a retained
+enumeration error; failed or canceled enumeration cannot finalize a plan.
+`GetSourceSelectionStats` separates selected, pattern-excluded, time-excluded,
+and missing-LMT files. Filtered sync requires `delete-destination=false` and a local source.
+Timestamp-based target-enumeration skipping is disabled for filtered runs so
+newly widened bounds cannot inherit a previous run's selection assumptions.
+Unfiltered calls are unchanged. This does not add native sync CLI flags,
+relative windows, exclusions, or filtered Mirror support.
+
 ## Download AzCopy
+
 The latest binary for AzCopy along with installation instructions may be found
 [here](https://docs.microsoft.com/en-us/azure/storage/common/storage-use-azcopy-v10).
 

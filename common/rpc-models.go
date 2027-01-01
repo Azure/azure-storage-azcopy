@@ -101,6 +101,7 @@ type Transfers struct {
 
 // This struct represents the job info (a single part) to be sent to the storage engine
 type CopyJobPartOrderRequest struct {
+	ManifestStats       *ManifestStats  `json:"-"` // Host diagnostics, not part of the on-disk plan.
 	Version             Version         // version of azcopy
 	JobID               JobID           // Guid - job identifier
 	PartNum             PartNumber      // part number of the job
@@ -308,6 +309,7 @@ type ListJobTransfersRequest struct {
 }
 
 type ResumeJobRequest struct {
+	ManifestStats    *ManifestStats `json:"-"`
 	JobID            JobID
 	SourceSAS        string
 	DestinationSAS   string
