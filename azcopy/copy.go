@@ -293,7 +293,8 @@ func (c *Client) Copy(ctx context.Context, src, dest string, opts CopyOptions) (
 		agent.flush(telemetryFlushTimeout)
 
 		if common.AzcopyCurrentJobLogger != nil {
-			common.AzcopyCurrentJobLogger.Log(common.LogInfo, GetCopyResult(result, true))
+			// Keep the final summary and diagnostics even when routine info logging is disabled.
+			common.AzcopyCurrentJobLogger.Log(common.LogError, GetCopyResult(result, true))
 		}
 
 		if opts.Handler != nil {
