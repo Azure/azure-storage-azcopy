@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
-package cmd
+package ste
 
 import (
 	"context"
@@ -30,18 +30,15 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 	"github.com/Azure/azure-storage-azcopy/v10/common"
-	"github.com/Azure/azure-storage-azcopy/v10/ste"
 	minio "github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
-func rateLimitTestResource(t *testing.T, raw string, location common.Location) common.ResourceString {
+// rateLimitTestResource builds a SAS-less resource; enumeration endpoints only
+// need the URL's host and container or bucket.
+func rateLimitTestResource(t *testing.T, raw string, _ common.Location) common.ResourceString {
 	t.Helper()
-	resource, err := SplitResourceString(raw, location)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return resource
+	return common.ResourceString{Value: raw}
 }
 
 func enumerationOpsKey(endpoint string, side common.RateLimitSide, dimension common.RateLimitWorkDimension, prefix string) common.RateLimitWorkKey {
@@ -73,12 +70,12 @@ func TestJobEnumerationScopeAccountsAzureBlobRequests(t *testing.T) {
 	accounting := common.NewRateLimitAccounting()
 	ctx := common.WithRateLimitAccounting(context.Background(), accounting)
 	// Same account on both sides: the container decides the side.
-	ctx = withEnumerationRateLimiting(ctx, common.JobID{},
-		rateLimitEnumerationTarget{rateLimitTestResource(t, server.URL+"/acct/src", common.ELocation.Blob()), common.ELocation.Blob(), common.RateLimitSource},
-		rateLimitEnumerationTarget{rateLimitTestResource(t, server.URL+"/acct/dst", common.ELocation.Blob()), common.ELocation.Blob(), common.RateLimitTarget},
+	ctx = WithEnumerationRateLimiting(ctx, common.JobID{},
+		RateLimitEnumerationTarget{rateLimitTestResource(t, server.URL+"/acct/src", common.ELocation.Blob()), common.ELocation.Blob(), common.RateLimitSource},
+		RateLimitEnumerationTarget{rateLimitTestResource(t, server.URL+"/acct/dst", common.ELocation.Blob()), common.ELocation.Blob(), common.RateLimitTarget},
 	)
-	options := &container.ClientOptions{ClientOptions: ste.NewClientOptions(policy.RetryOptions{MaxRetries: -1},
-		policy.TelemetryOptions{}, nil, ste.LogOptions{}, nil, nil)}
+	options := &container.ClientOptions{ClientOptions: NewClientOptions(policy.RetryOptions{MaxRetries: -1},
+		policy.TelemetryOptions{}, nil, LogOptions{}, nil, nil)}
 	newContainer := func(raw string) *container.Client {
 		client, err := container.NewClientWithNoCredential(raw, options)
 		if err != nil {
@@ -158,13 +155,13 @@ func TestSingleResourceEnumerationUsesTargetSide(t *testing.T) {
 
 	accounting := common.NewRateLimitAccounting()
 	ctx := common.WithRateLimitAccounting(context.Background(), accounting)
-	ctx = withEnumerationRateLimiting(ctx, common.JobID{}, rateLimitEnumerationTarget{
+	ctx = WithEnumerationRateLimiting(ctx, common.JobID{}, RateLimitEnumerationTarget{
 		rateLimitTestResource(t, server.URL+"/acct/container", common.ELocation.Blob()),
 		common.ELocation.Blob(),
 		common.RateLimitTarget,
 	})
-	options := &container.ClientOptions{ClientOptions: ste.NewClientOptions(policy.RetryOptions{MaxRetries: -1},
-		policy.TelemetryOptions{}, nil, ste.LogOptions{}, nil, nil)}
+	options := &container.ClientOptions{ClientOptions: NewClientOptions(policy.RetryOptions{MaxRetries: -1},
+		policy.TelemetryOptions{}, nil, LogOptions{}, nil, nil)}
 	client, err := container.NewClientWithNoCredential(server.URL+"/acct/container", options)
 	if err != nil {
 		t.Fatal(err)
@@ -241,9 +238,9 @@ func TestJobEnumerationScopeAccountsS3Requests(t *testing.T) {
 	ctx := common.WithRateLimitAccounting(context.Background(), accounting)
 	// The client talks to the test server, as after a regional redirect; the
 	// identity still comes from the job's S3 endpoint and bucket.
-	ctx = withEnumerationRateLimiting(ctx, common.JobID{}, rateLimitEnumerationTarget{
+	ctx = WithEnumerationRateLimiting(ctx, common.JobID{}, RateLimitEnumerationTarget{
 		rateLimitTestResource(t, "https://s3.amazonaws.com/bucket/photos/", common.ELocation.S3()), common.ELocation.S3(), common.RateLimitSource,
-	}, rateLimitEnumerationTarget{
+	}, RateLimitEnumerationTarget{
 		rateLimitTestResource(t, "https://acct.blob.core.windows.net/dst", common.ELocation.Blob()), common.ELocation.Blob(), common.RateLimitTarget,
 	})
 	for object := range client.ListObjects(ctx, "bucket", minio.ListObjectsOptions{Prefix: "photos/a", Recursive: true}) {
@@ -293,7 +290,7 @@ func TestRateLimitS3RequestBucketAndKey(t *testing.T) {
 }
 
 func TestEnumerationRateLimitingChoosesAccounting(t *testing.T) {
-	target := rateLimitEnumerationTarget{
+	target := RateLimitEnumerationTarget{
 		rateLimitTestResource(t, "https://s3.amazonaws.com/bucket/", common.ELocation.S3()), common.ELocation.S3(), common.RateLimitSource,
 	}
 	accountingOf := func(ctx context.Context) *common.RateLimitAccounting {
@@ -307,16 +304,51 @@ func TestEnumerationRateLimitingChoosesAccounting(t *testing.T) {
 
 	jobID := common.NewJobID()
 	defer common.ReleaseRateLimitAccounting(jobID)
-	if got := accountingOf(withEnumerationRateLimiting(context.Background(), jobID, target)); got != common.RateLimitAccountingForJob(jobID) {
+	if got := accountingOf(WithEnumerationRateLimiting(context.Background(), jobID, target)); got != common.RateLimitAccountingForJob(jobID) {
 		t.Error("a job's enumeration should share the job's accounting with its transfers")
 	}
-	local := accountingOf(withEnumerationRateLimiting(context.Background(), common.JobID{}, target))
-	if local == accountingOf(withEnumerationRateLimiting(context.Background(), common.JobID{}, target)) {
+	local := accountingOf(WithEnumerationRateLimiting(context.Background(), common.JobID{}, target))
+	if local == accountingOf(WithEnumerationRateLimiting(context.Background(), common.JobID{}, target)) {
 		t.Error("commands without a job should get their own accounting")
 	}
 	existing := common.NewRateLimitAccounting()
 	ctx := common.WithRateLimitAccounting(context.Background(), existing)
-	if got := accountingOf(withEnumerationRateLimiting(ctx, jobID, target)); got != existing {
+	if got := accountingOf(WithEnumerationRateLimiting(ctx, jobID, target)); got != existing {
 		t.Error("existing accounting should be reused")
+	}
+}
+
+func TestEnumerationRateLimitingWrapsOnce(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer server.Close()
+	source := rateLimitTestResource(t, server.URL+"/acct/src", common.ELocation.Blob())
+	destination := rateLimitTestResource(t, server.URL+"/acct/dst", common.ELocation.Blob())
+
+	first, second := common.NewJobID(), common.NewJobID()
+	defer common.ReleaseRateLimitAccounting(first)
+	defer common.ReleaseRateLimitAccounting(second)
+	ctx := WithJobEnumerationRateLimiting(context.Background(), first, source, destination, common.EFromTo.BlobBlob())
+	// A library call nested in a command that already prepared the context
+	// keeps the outer job and charges each request once.
+	if again := WithJobEnumerationRateLimiting(ctx, second, source, destination, common.EFromTo.BlobBlob()); again != ctx {
+		t.Fatal("a second wrap should return the context unchanged")
+	}
+
+	options := &container.ClientOptions{ClientOptions: NewClientOptions(policy.RetryOptions{MaxRetries: -1},
+		policy.TelemetryOptions{}, nil, LogOptions{}, nil, nil)}
+	client, err := container.NewClientWithNoCredential(server.URL+"/acct/dst", options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.GetProperties(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	key := enumerationOpsKey(common.RateLimitEndpointIdentity(server.URL), common.RateLimitTarget, common.RateLimitWorkOps, "")
+	if got := common.RateLimitAccountingForJob(first).WorkSnapshot()[key]; got.OfferedUnits != 1 {
+		t.Errorf("first job's destination enumeration ops: got %+v, want 1", got)
+	}
+	if got := common.RateLimitAccountingForJob(second).WorkSnapshot(); len(got) != 0 {
+		t.Errorf("second job should not be charged: %+v", got)
 	}
 }

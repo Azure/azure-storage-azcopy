@@ -217,6 +217,7 @@ func (c *Client) Sync(ctx context.Context, src, dest string, opts SyncOptions) (
 	if err != nil {
 		return SyncResult{}, err
 	}
+	ctx = s.enumerationContext(ctx)
 
 	s.logger = scanningLogger
 	mgr := NewJobLifecycleManager(syncHandler, jobLogger)
@@ -326,4 +327,12 @@ func newSyncExecutor(ctx context.Context, jobID common.JobID, src, dst string, o
 	syncRemote.s3CredentialProvider = steS3Provider
 	progressTracker := newSyncProgressTracker(jobID, opts.Handler, cookedOpts.fromTo)
 	return &syncExecutor{opts: cookedOpts, srp: syncRemote, spt: progressTracker}, nil
+}
+
+// enumerationContext binds the job's rate-limit accounting and request
+// inference to the context used for listing, comparison, and destination
+// cleanup, so those requests are admitted by the same controllers as the
+// transfers.
+func (s *syncExecutor) enumerationContext(ctx context.Context) context.Context {
+	return ste.WithJobEnumerationRateLimiting(ctx, s.spt.jobID, s.opts.source, s.opts.destination, s.opts.fromTo)
 }

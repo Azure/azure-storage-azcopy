@@ -143,7 +143,8 @@ func (s *syncExecutor) initSyncEnumerator(ctx context.Context, logLevel common.L
 			bt := destinationTraverser.(*traverser.BlobTraverser)
 			sc := bt.ServiceClient                                                   // it being a blob traverser is a relatively safe assumption, because
 			bUrlParts, _ := blob.ParseURL(bt.RawURL)                                 // it should totally have succeeded by now anyway
-			_, err = sc.NewContainerClient(bUrlParts.ContainerName).Create(ctx, nil) // If it doesn't work out, this will surely bubble up later anyway. It won't be long.
+			createCtx := common.WithEnumerationRateLimitSide(ctx, common.RateLimitTarget)
+			_, err = sc.NewContainerClient(bUrlParts.ContainerName).Create(createCtx, nil) // If it doesn't work out, this will surely bubble up later anyway. It won't be long.
 			if err != nil {
 				common.GetLifecycleMgr().Warn(fmt.Sprintf("Failed to create the missing destination container: %v", err))
 			}
@@ -229,7 +230,7 @@ func (s *syncExecutor) initSyncEnumerator(ctx context.Context, logLevel common.L
 		if err != nil {
 			return nil, fmt.Errorf("invalid destination URL: %s. Error: %s", s.opts.destination.Value, err.Error())
 		}
-		remoteDeleter, err := NewRemoteResourceDeleter(ctx, s.srp.dstServiceClient, rawURL, fpo, s.opts.forceIfReadOnly,
+		remoteDeleter, err := NewRemoteResourceDeleter(common.WithEnumerationRateLimitSide(ctx, common.RateLimitTarget), s.srp.dstServiceClient, rawURL, fpo, s.opts.forceIfReadOnly,
 			RemoteDeleteOptions{Recursive: s.opts.useSyncOrchestrator, IncrementDeletionCount: s.spt.incrementDeletionCount})
 		if err != nil {
 			return nil, fmt.Errorf("unable to instantiate destination cleaner due to: %s", err.Error())

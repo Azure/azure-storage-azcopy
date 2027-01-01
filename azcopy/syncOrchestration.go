@@ -45,6 +45,7 @@ func (c *Client) PrepareSync(ctx context.Context, src, dst string, opts SyncOpti
 		cancel()
 		return nil, err
 	}
+	ctx = s.enumerationContext(ctx)
 	s.logger = common.AzcopyScanningLogger
 	mgr := NewJobLifecycleManager(common.GetLifecycleMgr())
 	enumerator, err := s.initSyncEnumerator(ctx, c.GetLogLevel(), mgr)

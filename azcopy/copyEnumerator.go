@@ -503,6 +503,7 @@ func createContainer(ctx context.Context, containerName string, destination comm
 		return
 	}
 	existingContainers[containerName] = true
+	ctx = common.WithEnumerationRateLimitSide(ctx, common.RateLimitTarget)
 
 	// Because the only use-cases for createDstContainer will be on service-level S2S and service-level download
 	// We only need to create "containers" on local and blob.

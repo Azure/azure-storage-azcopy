@@ -284,7 +284,7 @@ func (c *Client) Copy(ctx context.Context, src, dest string, opts CopyOptions) (
 			return CopyResult{}, operationErr
 		}
 
-		enumerator, err := t.initCopyEnumerator(ctx, c.GetLogLevel(), mgr)
+		enumerator, err := t.initCopyEnumerator(t.enumerationContext(ctx), c.GetLogLevel(), mgr)
 		if err != nil {
 			return failCopy(err)
 		}
@@ -403,4 +403,11 @@ func newCopyExecutor(ctx context.Context, jobID common.JobID, src, dst string, o
 	progressTracker := newTransferProgressTracker(jobID, opts.Handler, cookedOpts.fromTo, loggers...)
 
 	return &copyExecutor{opts: cookedOpts, trp: copyRemote, tpt: progressTracker}, nil
+}
+
+// enumerationContext binds the job's rate-limit accounting and request
+// inference to the context used for listing and destination preparation, so
+// those requests are admitted by the same controllers as the transfers.
+func (t *copyExecutor) enumerationContext(ctx context.Context) context.Context {
+	return ste.WithJobEnumerationRateLimiting(ctx, t.tpt.jobID, t.opts.source, t.opts.destination, t.opts.fromTo)
 }
