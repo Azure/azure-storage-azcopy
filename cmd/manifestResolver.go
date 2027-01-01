@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -13,8 +14,10 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/file"
@@ -51,6 +54,24 @@ type ManifestResolver struct {
 	template ResourceTraverser
 
 	syncSubtree func(context.Context, ManifestEntry) error
+}
+
+// Only the destination scanner's client gets this policy. Payload validation
+// and manifest acquisition must not inflate the scan request counts.
+type manifestRequestCounter struct{ stats *common.ManifestStats }
+
+func (p manifestRequestCounter) Do(req *policy.Request) (*http.Response, error) {
+	switch req.Raw().Method {
+	case http.MethodHead:
+		p.stats.Heads.Add(1)
+	case http.MethodGet:
+		if req.Raw().URL.Query().Get("comp") == "list" {
+			p.stats.Lists.Add(1)
+		} else {
+			p.stats.PropertyGets.Add(1)
+		}
+	}
+	return req.Next()
 }
 
 func NewManifestResolver(ctx context.Context, root common.ResourceString, location common.Location, options InitResourceTraverserOptions) (*ManifestResolver, error) {
@@ -91,6 +112,15 @@ func NewManifestResolver(ctx context.Context, root common.ResourceString, locati
 		return nil, fmt.Errorf("manifest resolution is not supported for %s", location)
 	}
 	options.Recursive = true
+	if stats := options.ManifestStats; stats != nil {
+		count := options.IncrementEnumeration
+		options.IncrementEnumeration = func(kind common.EntityType) {
+			stats.CountSource(kind)
+			if count != nil {
+				count(kind)
+			}
+		}
+	}
 	template, err := InitResourceTraverser(root, location, ctx, options)
 	if err != nil {
 		return nil, err
@@ -146,6 +176,20 @@ func (r *ManifestResolver) Resolve(ctx context.Context, entry ManifestEntry, emi
 	}
 	if emit == nil {
 		return errors.New("manifest object consumer is required")
+	}
+	if stats := r.options.ManifestStats; stats != nil {
+		// Direct resolution calls emit synchronously. Exclude the nested
+		// destination lookup and result-channel wait from source traversal.
+		start := time.Now()
+		var downstream time.Duration
+		defer func() { stats.SourceNS.Add((time.Since(start) - downstream).Nanoseconds()) }()
+		send := emit
+		emit = func(object StoredObject) error {
+			before := time.Now()
+			err := send(object)
+			downstream += time.Since(before)
+			return err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -283,6 +327,11 @@ func validateManifestObjectPath(relativePath string) error {
 // descendants. Only a genuine not-found result becomes nil. It supports the
 // Azure destinations currently used by Storage Mover.
 func (r *ManifestResolver) LookupDestination(ctx context.Context, relativePath string, fromTo common.FromTo) (*StoredObject, error) {
+	if stats := r.options.manifestDestinationStats; stats != nil {
+		start := time.Now()
+		stats.Lookups.Add(1)
+		defer func() { stats.LookupNS.Add(time.Since(start).Nanoseconds()) }()
+	}
 	if fromTo.To() != r.location {
 		return nil, errors.New("manifest destination does not match the transfer direction")
 	}

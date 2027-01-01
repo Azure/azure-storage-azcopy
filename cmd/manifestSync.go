@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/Azure/azure-storage-azcopy/v10/common"
 )
@@ -18,6 +19,7 @@ type ManifestObjectPair struct {
 // return every required-entry failure before a final plan part can be dispatched.
 type ManifestSyncOptions struct {
 	Enumerate func(ctx context.Context, source, destination *ManifestResolver, consume func(ManifestObjectPair) error) error
+	Stats     *common.ManifestStats
 
 	validateSubtreeObject func(StoredObject) error
 }
@@ -30,6 +32,7 @@ type manifestSyncState struct {
 }
 
 type ManifestComparisonOptions struct {
+	Stats                   *common.ManifestStats
 	FromTo                  common.FromTo
 	ComparisonHashType      common.SyncHashType
 	PreferSMBTime           bool
@@ -70,6 +73,10 @@ func (r *ManifestResolver) ResolveWithDestination(ctx context.Context, entry Man
 // CompareManifestObjects reuses the normal comparison helpers with a one-object
 // index. No job-wide ordering or deduplication is introduced.
 func CompareManifestObjects(pair ManifestObjectPair, options ManifestComparisonOptions, schedule func(StoredObject) error) error {
+	if options.Stats != nil {
+		start := time.Now()
+		defer func() { options.Stats.ComparePlanNS.Add(time.Since(start).Nanoseconds()) }()
+	}
 	if schedule == nil {
 		return errors.New("manifest transfer scheduler is required")
 	}
@@ -124,6 +131,23 @@ func (cca *cookedSyncCmdArgs) newManifestSyncEnumerator(ctx context.Context, opt
 		return nil, ErrManifestMirror
 	}
 	sourceOptions.IncrementEnumerationFailure = nil // Host retains entry-level failures.
+	if stats := options.Manifest.Stats; stats != nil {
+		template.ManifestStats = stats
+		sourceOptions.ManifestStats = stats
+		destinationOptions.manifestDestinationStats = stats
+		unchanged := sourceOptions.IncrementNotTransferred
+		sourceOptions.IncrementNotTransferred = func(kind common.EntityType) {
+			switch kind {
+			case common.EEntityType.File(), common.EEntityType.Hardlink():
+				stats.Unchanged.Add(1)
+			case common.EEntityType.Folder():
+				stats.UnchangedDirs.Add(1)
+			}
+			if unchanged != nil {
+				unchanged(kind)
+			}
+		}
+	}
 	source, err := NewManifestResolver(ctx, cca.source, cca.fromTo.From(), sourceOptions)
 	if err != nil {
 		return nil, err
@@ -138,6 +162,7 @@ func (cca *cookedSyncCmdArgs) newManifestSyncEnumerator(ctx context.Context, opt
 		return nil, errors.New("unsupported manifest sync destination")
 	}
 	comparison := ManifestComparisonOptions{
+		Stats:  options.Manifest.Stats,
 		FromTo: cca.fromTo, ComparisonHashType: cca.compareHash,
 		PreferSMBTime: cca.preserveInfo, DeleteDestination: cca.deleteDestination,
 		IncrementNotTransferred: sourceOptions.IncrementNotTransferred,

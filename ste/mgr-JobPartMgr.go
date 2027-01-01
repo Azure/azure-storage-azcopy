@@ -314,7 +314,8 @@ func (jpm *jobPartMgr) ScheduleTransfers(jobCtx context.Context) {
 
 	jpm.priority = plan.Priority
 
-	jpm.clientInfo()
+	jobState := jpm.jobMgr.getInMemoryTransitJobState()
+	jpm.clientInfo(jobState)
 
 	// *** Schedule this job part's transfers ***
 	for t := uint32(0); t < plan.NumTransfers; t++ {
@@ -356,6 +357,7 @@ func (jpm *jobPartMgr) ScheduleTransfers(jobCtx context.Context) {
 		// Initialize a job part transfer manager
 		jptm := &jobPartTransferMgr{
 			jobPartMgr:          jpm,
+			manifestStats:       jobState.ManifestStats,
 			jobPartPlanTransfer: jppt,
 			transferIndex:       t,
 			ctx:                 transferCtx,
@@ -430,9 +432,7 @@ func (jpm *jobPartMgr) RescheduleTransfer(jptm IJobPartTransferMgr) {
 	jpm.jobMgr.ScheduleTransfer(jpm.priority, jptm)
 }
 
-func (jpm *jobPartMgr) clientInfo() {
-	jobState := jpm.jobMgr.getInMemoryTransitJobState()
-
+func (jpm *jobPartMgr) clientInfo(jobState InMemoryTransitJobState) {
 	// Destination credential
 	if jpm.credInfo.CredentialType == common.ECredentialType.Unknown() {
 		jpm.credInfo = jobState.CredentialInfo

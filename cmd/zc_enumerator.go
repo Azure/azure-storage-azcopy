@@ -383,8 +383,10 @@ type enumerationCounterFunc func(entityType common.EntityType)
 var enumerationCounterFuncNoop enumerationCounterFunc = func(entityType common.EntityType) {}
 
 type InitResourceTraverserOptions struct {
-	SourceSelection  *SourceSelection
-	DestResourceType *common.Location // Used by Azure Files
+	ManifestStats            *common.ManifestStats // Selected source, including Copy.
+	manifestDestinationStats *common.ManifestStats
+	SourceSelection          *SourceSelection
+	DestResourceType         *common.Location // Used by Azure Files
 
 	Credential                  *common.CredentialInfo // Required for most remote traversers
 	IncrementEnumeration        enumerationCounterFunc
@@ -489,6 +491,9 @@ func InitResourceTraverser(resource common.ResourceString, resourceLocation comm
 	}
 
 	options := createClientOptions(azcopyScanningLogger, nil, reauthTok)
+	if opts.manifestDestinationStats != nil {
+		options.PerRetryPolicies = append(options.PerRetryPolicies, manifestRequestCounter{opts.manifestDestinationStats})
+	}
 
 	switch resourceLocation {
 	case common.ELocation.Local():

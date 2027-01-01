@@ -122,6 +122,7 @@ func GetChannelSizeConfig() ChannelSizeConfig {
 // i.e. different jobs could have different OAuth tokens requested from FE, and these jobs can run at same time in STE.
 // This can be optimized if FE would no more be another module vs STE module.
 type InMemoryTransitJobState struct {
+	ManifestStats  *common.ManifestStats
 	CredentialInfo common.CredentialInfo
 	// S2SSourceCredentialType can override the CredentialInfo.CredentialType when being used for the source (e.g. Source Info Provider and when using GetS2SSourceBlobTokenCredential)
 	S2SSourceCredentialType common.CredentialType
@@ -426,6 +427,7 @@ type jobMgr struct {
 	partsDone uint32
 	// throughput  common.CountPerSecond // TODO: Set LastCheckedTime to now
 
+	transitMu               sync.RWMutex
 	inMemoryTransitJobState InMemoryTransitJobState
 	// list of transfer mentioned to include only then while resuming the job
 	include map[string]int
@@ -875,12 +877,16 @@ func (jm *jobMgr) reportJobPartDoneHandler() {
 }
 
 func (jm *jobMgr) getInMemoryTransitJobState() InMemoryTransitJobState {
+	jm.transitMu.RLock()
+	defer jm.transitMu.RUnlock()
 	return jm.inMemoryTransitJobState
 }
 
 // Note: InMemoryTransitJobState should only be set when request come from cmd(FE) module to STE module.
 // And the state should no more be changed inside STE module.
 func (jm *jobMgr) SetInMemoryTransitJobState(state InMemoryTransitJobState) {
+	jm.transitMu.Lock()
+	defer jm.transitMu.Unlock()
 	jm.inMemoryTransitJobState = state
 }
 

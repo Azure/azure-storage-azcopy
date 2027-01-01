@@ -19,7 +19,7 @@ import (
 )
 
 func runManifestWindow(t *testing.T, ctx context.Context, root, selected string, fromTo common.FromTo,
-	check func(StoredObject) error, handler http.HandlerFunc) ([]common.CopyTransfer, int, error) {
+	check func(StoredObject) error, handler http.HandlerFunc) ([]common.CopyTransfer, int, *common.ManifestStats, error) {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -34,6 +34,7 @@ func runManifestWindow(t *testing.T, ctx context.Context, root, selected string,
 	opts := NewSyncOrchestratorOptions(100, false, time.Now().Add(time.Hour), true, 4)
 	opts.fromTo = fromTo
 	syncOptions := &SyncEnumeratorOptions{SyncOrchOptions: &opts, Manifest: &ManifestSyncOptions{
+		Stats: &common.ManifestStats{Started: time.Now()},
 		Enumerate: func(ctx context.Context, source, target *ManifestResolver, consume func(ManifestObjectPair) error) error {
 			return source.ResolveWithDestination(ctx, ManifestEntry{selected, ManifestSubtree}, target, consume)
 		},
@@ -50,7 +51,8 @@ func runManifestWindow(t *testing.T, ctx context.Context, root, selected string,
 	finals := 0
 	e.finalize = func() error { finals++; return nil }
 	err = CustomSyncHandler(cca, e, ctx)
-	return plan.Transfers.List, finals, err
+	require.Zero(t, syncOptions.Manifest.Stats.ActiveDirs.Load())
+	return plan.Transfers.List, finals, syncOptions.Manifest.Stats, err
 }
 
 func TestManifestWindowDestinationParity(t *testing.T) {
@@ -68,11 +70,14 @@ func TestManifestWindowDestinationParity(t *testing.T) {
 				require.NoError(t, os.WriteFile(name, []byte("data"), 0600))
 				require.NoError(t, os.Chtimes(name, stamp, stamp))
 			}
-			var pages, fileHeads atomic.Int32
+			var pages, fileHeads, heads atomic.Int32
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			orders, finals, err := runManifestWindow(t, ctx, root, "selected/", fromTo, func(StoredObject) error { return nil },
+			orders, finals, stats, err := runManifestWindow(t, ctx, root, "selected/", fromTo, func(StoredObject) error { return nil },
 				func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodHead {
+						heads.Add(1)
+					}
 					q := r.URL.Query()
 					if q.Get("comp") != "list" {
 						if r.URL.Path == "/container/root/selected" {
@@ -119,6 +124,15 @@ func TestManifestWindowDestinationParity(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, 1, finals)
 			require.Equal(t, int32(2), pages.Load())
+			require.EqualValues(t, pages.Load(), stats.Lists.Load())
+			require.EqualValues(t, heads.Load(), stats.Heads.Load())
+			require.EqualValues(t, 1, stats.Lookups.Load(), "one selected-root lookup, not one per file")
+			require.EqualValues(t, 1, stats.RootsSubmitted.Load())
+			require.EqualValues(t, 2, stats.SourceFiles.Load())
+			require.EqualValues(t, 1, stats.Unchanged.Load())
+			require.EqualValues(t, 1, stats.PlannedFiles.Load())
+			require.Positive(t, stats.TargetListNS.Load())
+			require.Positive(t, stats.ComparePlanNS.Load())
 			if fromTo == common.EFromTo.LocalFileNFS() {
 				require.Equal(t, int32(1), fileHeads.Load())
 			} else {
@@ -150,7 +164,7 @@ func TestManifestWindowFailureDoesNotScheduleUnmatchedChildren(t *testing.T) {
 			case "partial-files":
 				fromTo = common.EFromTo.LocalFileSMB()
 			}
-			orders, finals, err := runManifestWindow(t, ctx, root, selected, fromTo, func(StoredObject) error { return nil },
+			orders, finals, _, err := runManifestWindow(t, ctx, root, selected, fromTo, func(StoredObject) error { return nil },
 				func(w http.ResponseWriter, r *http.Request) {
 					if r.URL.Query().Get("comp") != "list" {
 						if r.URL.Path != "/container/root/selected" || selected != "selected/" {
@@ -223,7 +237,7 @@ func TestManifestWindowSingleRowProcessesSiblingDirectoriesConcurrently(t *testi
 			return ctx.Err()
 		}
 	}
-	orders, finals, err := runManifestWindow(t, ctx, root, "selected/", common.EFromTo.LocalBlob(), check,
+	orders, finals, _, err := runManifestWindow(t, ctx, root, "selected/", common.EFromTo.LocalBlob(), check,
 		func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == "HEAD" {
 				w.Header().Set("x-ms-error-code", "BlobNotFound")

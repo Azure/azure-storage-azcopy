@@ -719,7 +719,10 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 		// Create source traverser for current directory
 		var pt, st ResourceTraverser
 		var window *manifestTraversalState
+		var stats *common.ManifestStats
+		var stageStart time.Time
 		if m := enumerator.manifest; m != nil {
+			stats = m.comparison.Stats
 			window = &manifestTraversalState{kind: ManifestSubtree, path: dir.relativePath, window: true}
 			pt, st, err = m.directoryTraversers(mainCtx, window)
 			if err != nil {
@@ -771,7 +774,13 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 			targetFilters = ScopeSelectionFilters(enumerator.filters, stra.dir, false)
 		}
 		if pt != nil {
+			if stats != nil {
+				stageStart = time.Now()
+			}
 			err = pt.Traverse(noPreProccessor, stra.processor, sourceFilters)
+			if stats != nil {
+				stats.SourceNS.Add(time.Since(stageStart).Nanoseconds())
+			}
 		}
 		if err == nil && enumerator.selection != nil {
 			err = enumerator.selection.filter.CheckEnumeration(mainCtx)
@@ -850,7 +859,13 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 		if isDestinationPresent && traverseDestination {
 			// Acquire target slot for target traversal
 			if enableThrottling {
+				if stats != nil {
+					stageStart = time.Now()
+				}
 				err = semaphore.AcquireTargetSlot(mainCtx)
+				if stats != nil {
+					stats.TargetWaitNS.Add(time.Since(stageStart).Nanoseconds())
+				}
 				if err != nil {
 					errMsg = fmt.Sprintf("Failed to acquire target slot for dir %s: %s", st_src.Value, err)
 					syncOrchestratorLog(common.LogError, errMsg)
@@ -860,7 +875,13 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 
 			dstDirEnumerating.Add(1) // Increment active destination directory count
 
+			if stats != nil {
+				stageStart = time.Now()
+			}
 			err = st.Traverse(noPreProccessor, stra.customComparator, targetFilters)
+			if stats != nil {
+				stats.TargetListNS.Add(time.Since(stageStart).Nanoseconds())
+			}
 
 			dstDirEnumerating.Add(-1) // Decrement active destination directory count
 
@@ -926,7 +947,13 @@ func (cca *cookedSyncCmdArgs) runSyncOrchestrator(enumerator *syncEnumerator, ct
 		if finalize {
 
 			// Complete processing for this directory and schedule transfers
+			if stats != nil {
+				stageStart = time.Now()
+			}
 			err = stra.finalize(true) // true indicates we want to schedule transfers
+			if stats != nil {
+				stats.ComparePlanNS.Add(time.Since(stageStart).Nanoseconds())
+			}
 
 			if err != nil {
 				if window != nil {

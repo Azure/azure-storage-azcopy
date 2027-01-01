@@ -66,6 +66,7 @@ const (
 
 	// CustomStatsIDOrchestrator represents sync orchestrator stats
 	SyncOrchestratorId CustomStatsID = "so"
+	ManifestId         CustomStatsID = "mf"
 )
 
 // String returns the string representation of the CustomStatsID

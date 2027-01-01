@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Azure/azure-storage-azcopy/v10/common"
 	"github.com/Azure/azure-storage-azcopy/v10/common/parallel"
@@ -55,6 +56,16 @@ func (e *syncEnumerator) crawlManifest(ctx context.Context, syncOneDir func(cont
 			false, common.EDeleteDestination.False(), comparison.IncrementNotTransferred, comparison.SyncOrchOptions)
 		comparator.strictSelection = true
 		window.objectComparator = comparator.processIfNecessary
+		if stats := comparison.Stats; stats != nil {
+			stats.ActiveDirs.Add(1)
+			defer stats.ActiveDirs.Add(-1)
+			window.objectComparator = func(obj StoredObject) error {
+				start := time.Now()
+				err := comparator.processIfNecessary(obj)
+				stats.ComparePlanNS.Add(time.Since(start).Nanoseconds())
+				return err
+			}
+		}
 		err := syncOneDir(d.row.ctx, &window, d.dir, func(child parallel.Directory) {
 			d.row.pending.Add(1)
 			enqueue(directory{d.row, child.(minimalStoredObject)})
@@ -81,8 +92,17 @@ func (e *syncEnumerator) crawlManifest(ctx context.Context, syncOneDir func(cont
 		defer cancel(nil)
 		row := &occurrence{ctx: workCtx, cancel: cancel}
 		row.pending.Add(1)
+		stats := e.manifest.comparison.Stats
+		var queued time.Time
+		if stats != nil {
+			queued = time.Now()
+		}
 		select {
 		case roots <- directory{row, minimalStoredObject{relativePath: name, isPresentAtDestination: true}}:
+			if stats != nil {
+				stats.RootWaitNS.Add(time.Since(queued).Nanoseconds())
+				stats.RootsSubmitted.Add(1)
+			}
 			row.pending.Wait()
 			return context.Cause(workCtx)
 		case <-ctx.Done():
@@ -107,6 +127,10 @@ func (e *syncEnumerator) crawlManifest(ctx context.Context, syncOneDir func(cont
 // including empty directories, without listing any unselected siblings.
 func (e *syncEnumerator) compareManifestRoot(ctx context.Context, name string) error {
 	m := e.manifest
+	var start time.Time
+	if m.comparison.Stats != nil {
+		start = time.Now()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -139,6 +163,9 @@ func (e *syncEnumerator) compareManifestRoot(ctx context.Context, name string) e
 	}
 	if count := m.source.options.IncrementEnumeration; count != nil {
 		count(folder.entityType)
+	}
+	if m.comparison.Stats != nil {
+		m.comparison.Stats.SourceNS.Add(time.Since(start).Nanoseconds())
 	}
 	target, err := m.destination.LookupDestination(ctx, name, m.comparison.FromTo)
 	if err != nil {

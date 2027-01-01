@@ -308,6 +308,9 @@ func (s *copyTransferProcessor) scheduleTransfer(storedObject StoredObject) (err
 	// so that there is at least one transfer for the final part
 	s.copyJobTemplate.Transfers.List = append(s.copyJobTemplate.Transfers.List, copyTransfer)
 	s.copyJobTemplate.Transfers.TotalSizeInBytes += uint64(copyTransfer.SourceSize)
+	if stats := s.copyJobTemplate.ManifestStats; stats != nil {
+		stats.CountPlanned(copyTransfer.EntityType)
+	}
 
 	switch copyTransfer.EntityType {
 	case common.EEntityType.File():

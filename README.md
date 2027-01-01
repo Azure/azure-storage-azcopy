@@ -51,6 +51,19 @@ and overlapping selections have independent indexes but share a single plan.
 No job-root traversal, destination cleanup or change-time shortcut is used.
 Without this opt-in the original selected-pair route remains active.
 
+For optional diagnostics, allocate one `common.ManifestStats` per attempt with
+`Started: time.Now()` and an optional `OnFirstPart` callback. Pass it through
+`ManifestSyncOptions.Stats` for Sync. For Copy, set `ManifestStats` on the
+source traverser options and each job part order; the host's copy planner
+calls `CountPlanned` when appending a transfer. Use a fresh instance on the
+resume request for stored plans. These pointers are in-memory only, excluded
+from JSON and never saved in plan files. A nil pointer disables collection.
+
+The host can sample the atomic counters on the existing stats monitor (`mf`).
+Worker times overlap. Destination scan requests include retries, not payload
+verification. The transfer engine counts successful logical file bytes once,
+separately from metadata updates and folders, and skips restored successes.
+
 Local comparison retains stage2 metadata/symlink behavior. This port does not
 add C2C named credentials, Azure Files source comparison optimizations, flat
 listing, IOPS pacing or asynchronous plan dispatch.

@@ -41,6 +41,37 @@ type selectionCompletionJobMgr struct {
 	release chan struct{}
 }
 
+type manifestCompletionPart struct{ IJobPartMgr }
+
+func (manifestCompletionPart) SendXferDoneMsg(xferDoneMsg)                     {}
+func (manifestCompletionPart) ReportTransferDone(common.TransferStatus) uint32 { return 1 }
+
+func TestManifestCompletionCountsOnlySuccessfulData(t *testing.T) {
+	s := &common.ManifestStats{Started: time.Now()}
+	for _, item := range []struct {
+		kind   common.EntityType
+		size   int64
+		status common.TransferStatus
+	}{
+		{common.EEntityType.File(), 1024, common.ETransferStatus.Success()},
+		{common.EEntityType.File(), 0, common.ETransferStatus.Success()},
+		{common.EEntityType.FileProperties(), 200, common.ETransferStatus.Success()},
+		{common.EEntityType.Folder(), 4096, common.ETransferStatus.Success()},
+		{common.EEntityType.File(), 1024, common.ETransferStatus.Failed()},
+		{common.EEntityType.File(), 1024, common.ETransferStatus.SkippedEntityAlreadyExists()},
+	} {
+		part := &JobPartPlanTransfer{}
+		part.SetTransferStatus(item.status, true)
+		tm := jobPartTransferMgr{jobPartMgr: manifestCompletionPart{}, manifestStats: s, jobPartPlanTransfer: part,
+			transferInfo: &TransferInfo{EntityType: item.kind, SourceSize: item.size}, cancel: func() {}}
+		tm.ReportTransferDone()
+	}
+	require.EqualValues(t, 2, s.FilesDone.Load())
+	require.EqualValues(t, 1024, s.BytesDone.Load())
+	require.EqualValues(t, 1, s.MetadataDone.Load())
+	require.EqualValues(t, 1, s.DirsDone.Load())
+}
+
 func (m *selectionCompletionJobMgr) ReportJobPartDone(jobPartProgressInfo) {
 	close(m.entered)
 	<-m.release
